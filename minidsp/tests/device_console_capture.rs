@@ -226,7 +226,7 @@ fn captured_requests_match_our_encoders_and_hid_framing() {
         if let Some(encoded) = encoded_request(exchange) {
             assert_eq!(encoded, captured, "{}", exchange.id);
             assert_eq!(
-                packet::encode_hid(&encoded).as_slice(),
+                packet::encode_hid(&encoded).unwrap().as_slice(),
                 hex(&exchange.request.hex),
                 "{}",
                 exchange.id
@@ -238,7 +238,7 @@ fn captured_requests_match_our_encoders_and_hid_framing() {
                 [0x31, exchange.arguments["selector"].as_u64().unwrap() as u8]
             );
             assert_eq!(
-                packet::encode_hid(&captured).as_slice(),
+                packet::encode_hid(&captured).unwrap().as_slice(),
                 hex(&exchange.request.hex)
             );
         }

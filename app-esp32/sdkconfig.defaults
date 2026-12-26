@@ -29,8 +29,9 @@ CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT=y
 # WiFi
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
 
-# LwIP — phones open many simultaneous connections during captive portal detection
-CONFIG_LWIP_MAX_SOCKETS=16
+# LwIP: httpd alone can hold 16 (13 sessions and 3 of its own); the TCP bridge,
+# UDP discovery and TLS downloads need the rest.
+CONFIG_LWIP_MAX_SOCKETS=24
 # IPv4 only. mDNS answers AAAA lookups with NSEC instead (components/mdns).
 CONFIG_LWIP_IPV6=n
 

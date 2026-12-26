@@ -66,6 +66,9 @@ pub struct FirmwareStatus {
     pub running_slot: String,
     /// `valid`, `pendingVerify` (just updated, not yet confirmed), or `unknown`.
     pub slot_state: &'static str,
+    pub uptime_sec: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_invalid_slot: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest: Option<ReleaseCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,9 +158,7 @@ fn running_slot() -> (String, &'static str) {
     let Some(partition) = (unsafe { sys::esp_ota_get_running_partition().as_ref() }) else {
         return ("unknown".to_string(), "unknown");
     };
-    let label = unsafe { std::ffi::CStr::from_ptr(partition.label.as_ptr()) }
-        .to_string_lossy()
-        .into_owned();
+    let label = slot_label(partition);
     let mut state: sys::esp_ota_img_states_t = 0;
     let err = unsafe { sys::esp_ota_get_state_partition(partition, &mut state) };
     let state = if err != sys::ESP_OK {
@@ -176,6 +177,16 @@ fn running_slot() -> (String, &'static str) {
     (label, state)
 }
 
+fn slot_label(partition: &sys::esp_partition_t) -> String {
+    unsafe { std::ffi::CStr::from_ptr(partition.label.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn update_in_progress() -> bool {
+    UPDATE_BUSY.load(Ordering::SeqCst)
+}
+
 pub fn status() -> FirmwareStatus {
     let (running_slot, slot_state) = running_slot();
     let state = STATUS.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,6 +195,9 @@ pub fn status() -> FirmwareStatus {
         build: FIRMWARE_BUILD,
         running_slot,
         slot_state,
+        uptime_sec: uptime_sec(),
+        last_invalid_slot: unsafe { sys::esp_ota_get_last_invalid_partition().as_ref() }
+            .map(slot_label),
         latest: state.latest.clone(),
         progress: state.progress.clone(),
     }
@@ -387,15 +401,16 @@ fn write_image_claimed(
     Ok(())
 }
 
-/// Restart shortly, so the HTTP response that triggered it can go out.
+/// Restart shortly, so the HTTP response that triggered it can go out, then
+/// once playback and device operations have finished.
 pub fn schedule_reboot() {
     let spawned = std::thread::Builder::new()
         .name("ota_reboot".into())
         .stack_size(4096)
         .spawn(|| {
             std::thread::sleep(REBOOT_DELAY);
-            info!("rebooting into the new firmware");
-            unsafe { sys::esp_restart() };
+            info!("rebooting");
+            crate::restart_when_idle();
         });
     if let Err(err) = spawned {
         error!("failed to schedule reboot ({err}); rebooting now");

@@ -1,15 +1,65 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>miniDSP-Open Login</title><style>
-:root{color-scheme:light dark;--bg:#f4f5f8;--card:#fff;--text:#182131;--muted:#586477;--border:#d7dce4;--accent:#175cc4}
-@media(prefers-color-scheme:dark){:root{--bg:#10131a;--card:#191f2b;--text:#e8edf6;--muted:#aab6ca;--border:#354054;--accent:#8ab8ff}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}main{max-width:400px;margin:10vh auto 0;padding:1rem}h1{font-size:1.5rem}section{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1rem}label{display:block;font-size:.9rem}input,button{font:inherit;border:1px solid var(--border);border-radius:6px;padding:.6rem;background:var(--card);color:var(--text);width:100%;min-height:44px}input{margin-top:.25rem}button{cursor:pointer;color:var(--accent);font-weight:600;margin-top:1rem}button:disabled{opacity:.45;cursor:default}#message{color:#d43c3c;overflow-wrap:anywhere;min-height:1.5em}@media(prefers-color-scheme:dark){#message{color:#ff9696}}
-</style></head><body><main>
-<h1>miniDSP-Open</h1>
-<section><form id="login"><input name="username" value="admin" autocomplete="username" readonly hidden><label>Password<input id="password" type="password" autocomplete="current-password" required autofocus></label><button id="submit">Log in</button><p id="message" role="alert"></p></form></section>
-</main><script>
+<title>Log in · miniDSP-Open</title>
+<style>
+:root{color-scheme:light;--bg:#f7f6f1;--ink:#20211e;--dim:#565952;--rule:#d2d3cb;--edge:#878980;--field:#fff;--hot:#ae3e10;--on:#fff;--ok:#176a50;--err:#aa3026}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#141513;--ink:#efeee7;--dim:#adb0a6;--rule:#363832;--edge:#70746b;--field:#1e201c;--hot:#ff9160;--on:#221710;--ok:#7ad5ac;--err:#ff998e}}
+*{box-sizing:border-box}
+body{margin:auto;padding:0 clamp(1rem,5vw,3rem) 3rem;background:var(--bg);color:var(--ink);font:1rem/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;border-bottom:1px solid var(--rule)}
+.brand{display:flex;align-items:center;gap:.6rem;font-size:1.16rem;font-weight:670;letter-spacing:-.04em;padding:1.35rem 0}
+.brand svg{width:1.7rem;flex:none;fill:var(--hot)}
+h1,h2,p,dl,dd{margin:0}
+h1{font-size:clamp(1.75rem,5vw,2.25rem);line-height:1.15;letter-spacing:-.045em;font-weight:600}
+a{color:var(--hot);text-underline-offset:.2em}
+:focus-visible{outline:3px solid var(--hot);outline-offset:3px}
+nav{display:flex;flex-wrap:wrap;gap:0 1.6rem}
+nav a{display:flex;align-items:center;min-height:4.45rem;text-decoration:none;color:var(--dim);font-weight:550;font-size:.94rem;border-bottom:2px solid transparent}
+nav a:hover,nav [aria-current]{color:var(--ink);border-color:var(--hot)}
+@media(max-width:36rem){.brand{padding-bottom:0}nav{width:100%;gap:0 .8rem;justify-content:space-between}nav a{min-height:3.35rem}}
+input,button{width:100%;min-width:0;min-height:3.15rem;border-radius:.45rem;border:1px solid var(--edge);font:inherit;color:inherit;padding:.65rem .8rem;background:var(--field)}
+input{margin-top:.4rem;accent-color:var(--hot)}
+button{cursor:pointer;border-color:transparent;color:var(--on);background:var(--hot);font-weight:650}
+button:disabled{background:var(--rule);color:var(--dim);cursor:default}
+button:enabled:hover{filter:brightness(1.06)}
+label{font-size:.94rem;font-weight:550}
+label input{font-size:1rem;font-weight:400}
+.pass{position:relative;margin-top:.4rem}
+.pass input{margin:0;display:block;padding-right:4.5rem}
+.pass button{position:absolute;bottom:0;right:0;min-height:100%;width:4.3rem;font-size:.9rem;color:var(--hot);background:none;padding:.25rem}
+body{max-width:68rem}
+main{max-width:24rem;margin:clamp(2rem,12vh,8rem) auto 0}
+form{margin-top:2rem}
+#submit{margin-top:1.4rem}
+#message{margin-top:1rem;color:var(--err)}
+</style></head>
+<body><header><div class="brand"><svg viewBox="0 0 28 26" aria-hidden="true"><path d="M0 9h4v8H0zm6-5h4v18H6zm6-4h4v26h-4zm6 6h4v14h-4zm6 4h4v6h-4z"/></svg>miniDSP-Open</div><nav aria-label="Main"><a href="/">ezBEQ</a><a href="/status">Status</a><a href="/update">Firmware</a></nav></header>
+<main><h1>Log in</h1>
+<form id="login">
+<input name="username" value="admin" autocomplete="username" readonly hidden>
+<label for="password">Device password</label>
+<div class="pass"><input id="password" type="password" autocomplete="current-password" required autofocus></div>
+<button id="submit">Log in</button>
+<p id="message" role="alert"></p>
+</form></main>
+<script>
+for(const input of document.querySelectorAll('[type=password]')){
+  const b=document.createElement('button');
+  b.type='button';
+  function caption(label) {
+    b.textContent=label;
+    b.setAttribute('aria-label',label+' '+input.labels[0].textContent);
+  }
+  caption('Show');
+  b.setAttribute('aria-controls',input.id);
+  b.onclick=()=>{
+    const show=input.type==='password';
+    input.type=show?'text':'password';
+    caption(show?'Hide':'Show');
+  };
+  input.after(b);
+}
 const path = new URLSearchParams(location.search).get('next') || '/';
-// Mirrors minidsp_protocol::auth::next_path: same-origin paths only.
 const next = path.startsWith('/') && !path.startsWith('//') && !path.startsWith('/login') && path.length <= 512 && !/[\\%\x00-\x20\x7f#]/.test(path) ? path : '/';
 document.getElementById('login').onsubmit = async event => {
   event.preventDefault();
@@ -19,7 +69,7 @@ document.getElementById('login').onsubmit = async event => {
     const response = await fetch('/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:document.getElementById('password').value})});
     if (response.ok || response.status === 400) { location.replace(next); return; }
     message.textContent = response.status === 429 ? 'Too many attempts. Try again in ' + response.headers.get('Retry-After') + ' seconds.' : 'Incorrect password.';
-  } catch (e) { message.textContent = 'Connection failed.'; }
+  } catch (e) { message.textContent = 'Can’t reach the board. Check WiFi and try again.'; }
   submit.disabled = false;
 };
 </script></body></html>

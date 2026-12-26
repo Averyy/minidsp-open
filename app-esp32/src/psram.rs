@@ -5,8 +5,8 @@
 //! also need. HTTP handlers build large structures out of small allocations:
 //! a snapshot restore (about a thousand, held twice) left 16 bytes and hung
 //! USB, and measurement mode starved the WiFi PHY into an abort. The HTTP
-//! server task is registered at startup, so every handler allocates in PSRAM,
-//! and the playback worker registers itself for its per-write statistics.
+//! server task and its worker register at startup, so every handler allocates in
+//! PSRAM, and the playback worker registers itself for its per-write statistics.
 //! The main task builds each connected device's state inside [`external`].
 //! Buffers handed to the flash driver use [`internal`]: it writes a PSRAM
 //! source 32 bytes at a time (reads go through its internal bounce buffer).
@@ -19,7 +19,7 @@ use esp_idf_svc::sys;
 use std::alloc::System;
 
 /// Tasks whose allocations go to PSRAM; null slots are free.
-static PSRAM_TASKS: [AtomicPtr<c_void>; 4] = [const { AtomicPtr::new(ptr::null_mut()) }; 4];
+static PSRAM_TASKS: [AtomicPtr<c_void>; 5] = [const { AtomicPtr::new(ptr::null_mut()) }; 5];
 /// A registered task inside [`internal`], whose allocations stay internal.
 static INTERNAL_TASK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 

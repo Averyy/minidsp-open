@@ -5,7 +5,7 @@
 
 use crate::commands;
 use crate::device::DeviceProfile;
-use crate::dialect::{Dialect, ValueFormat};
+use crate::dialect::{self, AddrLen, Dialect, ValueFormat};
 use std::collections::HashMap;
 
 /// Coefficients and bypass state for a PEQ or crossover biquad.
@@ -73,32 +73,54 @@ pub fn sanitize_shadow_preferred_scalar(raw: u32) -> Option<f32> {
     None
 }
 
-/// Decode the primary coefficients of an unlinked raw biquad write.
-pub fn parse_raw_write_biquad(payload: &[u8], dialect: &Dialect) -> Option<(u16, [f32; 5])> {
-    if payload.first().copied()? != commands::CMD_WRITE_BIQUAD || payload.len() < 26 {
-        return None;
+/// Decode the address and control/flag bit of a raw filter or DSP write.
+/// Legacy frames carry a 2-byte address whose top bit is the flag; modern
+/// frames carry a control byte and then the 2 address bytes.
+fn raw_addr(payload: &[u8], dialect: &Dialect) -> Option<(u16, bool)> {
+    match dialect.addr_len {
+        AddrLen::Two => dialect::decode_addr(payload.get(1..3)?, dialect),
+        AddrLen::Three => {
+            let addr = u16::from_be_bytes([*payload.get(2)?, *payload.get(3)?]);
+            Some((addr, payload[1] & 0x80 != 0))
+        }
     }
-    if payload[1] != 0x80 {
-        return None;
-    }
-    let addr = u16::from_be_bytes([payload[2], payload[3]]);
-    let mut coeffs = [0.0f32; 5];
-    let mut offset = 6;
-    for coeff in &mut coeffs {
-        let bytes: [u8; 4] = payload.get(offset..offset + 4)?.try_into().ok()?;
-        *coeff = crate::dialect::decode_value(&bytes, dialect);
-        offset += 4;
-    }
-    Some((addr, coeffs))
 }
 
-/// Decode the primary address and bypass flag of a raw filter write.
-pub fn parse_raw_bypass_filter(payload: &[u8]) -> Option<(u16, bool)> {
-    if payload.first().copied()? != commands::CMD_BYPASS_FILTER || payload.len() < 6 {
+/// Decode the primary coefficients of an unlinked raw biquad write.
+pub fn parse_raw_write_biquad(payload: &[u8], dialect: &Dialect) -> Option<(u16, [f32; 5])> {
+    let (addr_ok, offset) = match dialect.addr_len {
+        AddrLen::Two => (payload.get(1)? & 0x80 != 0, 5),
+        AddrLen::Three => (*payload.get(1)? == 0x80, 6),
+    };
+    if payload[0] != commands::CMD_WRITE_BIQUAD || !addr_ok {
         return None;
     }
-    let addr = u16::from_be_bytes([payload[2], payload[3]]);
-    Some((addr, payload[1] & 0x80 != 0))
+    let (words, _) = payload.get(offset..offset + 20)?.as_chunks::<4>();
+    let coeffs = std::array::from_fn(|i| dialect::decode_value(&words[i], dialect));
+    Some((raw_addr(payload, dialect)?.0, coeffs))
+}
+
+/// Decode the primary address and bypass flag of a raw filter write:
+/// `19 hi lo` (legacy) or `19 ctrl hi lo`, optionally zero padded (modern).
+pub fn parse_raw_bypass_filter(payload: &[u8], dialect: &Dialect) -> Option<(u16, bool)> {
+    if payload.first().copied()? != commands::CMD_BYPASS_FILTER {
+        return None;
+    }
+    raw_addr(payload, dialect)
+}
+
+/// The word address a raw `WriteDSP` payload changes, whatever its value
+/// format or control byte.
+pub fn parse_raw_dsp_write_addr(payload: &[u8], dialect: &Dialect) -> Option<u16> {
+    let min_len = match dialect.addr_len {
+        AddrLen::Two => 7,
+        AddrLen::Three => 8,
+    };
+    if payload.len() < min_len || payload[0] != commands::CMD_WRITE_DSP {
+        return None;
+    }
+    let (addr, flag) = raw_addr(payload, dialect)?;
+    (flag || dialect.addr_len == AddrLen::Three).then_some(addr)
 }
 
 /// Decode a persisted SHARC selector write with a padded 16-bit value.

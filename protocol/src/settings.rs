@@ -3,6 +3,14 @@
 use crate::commands::CMD_SET_VOLUME;
 use alloc::{format, string::String};
 
+/// The attenuation byte for a master volume in dB, or `None` if it isn't a
+/// number. The sign is ignored as in minidsp-rs, where `gain 20` means -20 dB,
+/// so a missing minus never becomes full volume.
+pub fn volume_to_raw(db: f32) -> Option<u8> {
+    let attenuation = if db < 0.0 { -db } else { db };
+    db.is_finite().then_some((attenuation * 2.0 + 0.5) as u8)
+}
+
 /// Additive controller settings. An absent ceiling preserves existing behavior.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]
@@ -100,6 +108,16 @@ fn deserialize_max_volume<'de, D: serde::Deserializer<'de>>(
 mod tests {
     use super::*;
     use crate::{commands, dialect::Dialect, packet};
+
+    #[test]
+    fn a_volume_without_its_minus_sign_or_value_is_never_loud() {
+        assert_eq!(volume_to_raw(-20.0), Some(40));
+        assert_eq!(volume_to_raw(20.0), Some(40));
+        assert_eq!(volume_to_raw(1e30), Some(255));
+        for db in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(volume_to_raw(db), None);
+        }
+    }
 
     #[test]
     fn validates_exact_half_db_settings() {

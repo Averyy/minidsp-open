@@ -378,6 +378,25 @@ pub struct StatusSummary {
     pub output_levels: Vec<f32>,
 }
 
+/// `GET /devices/{id}`: the minidsp-rs status plus facts about the DSP.
+#[cfg(feature = "std")]
+#[derive(Debug, serde::Serialize)]
+pub struct DeviceStatus<'a> {
+    #[serde(flatten)]
+    pub status: &'a StatusSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dsp: Option<DspInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]
+pub struct DspInfo {
+    /// Rate the filters run at, not the rate of the current source.
+    pub sample_rate: u32,
+    /// `None` when no output has a delay.
+    pub max_output_delay_ms: Option<f32>,
+}
+
 /// View of master status for GET responses — omits null fields.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]

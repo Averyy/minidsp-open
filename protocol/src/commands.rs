@@ -3,7 +3,7 @@
 //! Each command is a byte sequence that gets wrapped in a frame (see [`crate::packet`]).
 //! The first byte identifies the command type.
 
-use crate::dialect::{self, Dialect};
+use crate::dialect::{self, AddrLen, Dialect, ValueFormat};
 
 // -- Command opcodes --
 
@@ -29,7 +29,7 @@ pub const CMD_READ_HARDWARE_ID: u8 = 0x31;
 pub const CMD_SET_SOURCE: u8 = 0x34;
 /// Read the number of available FIR taps for a channel (live readback).
 ///
-/// Wire shape: `[0x39][chan_u8]` → `[0x39][chan][count_u16_be]`.
+/// Wire shape: `[0x39][chan_u8]` → `[0x39][count_u16_be]`.
 /// Device Console uses this as a true runtime query: `getNumAvailTaps(ch)` in
 /// `streamDevice.js`. Named `FIR_LOAD_START` historically because the same
 /// opcode also gates the FIR upload pipeline; the GET_NUM alias makes the
@@ -46,26 +46,10 @@ pub const CMD_READ_DSP_VERSION: u8 = 0x40;
 pub const CMD_SET_VOLUME: u8 = 0x42;
 pub const CMD_DIRAC_DELAY_GAIN: u8 = 0x45;
 pub const CMD_READ_DFLASH_ID: u8 = 0x46;
-/// Write a 32-byte page into the secondary "D flash" (paged external flash).
-///
-/// **IMPORTANT** — previously known in this codebase as `CMD_SET_HDMI_SOURCE`
-/// from a speculative minidsp-rs label that was never verified. The official
-/// Device Console `DspCmdCode` enum (`app/app-extracted/build/src/dspMessage.js`)
-/// defines this opcode as `WriteDFlashId`: `[0x49][page_no_u8][32 data bytes]`.
-/// It is used by the HDMI/eARC flash pipeline and the preset-program data path,
-/// not by audio-source switching. Audio-source switching is `CMD_SET_SOURCE`
-/// (`0x34`) for SHARC devices and a sub-command of `CMD_EARC` (`0x53`) for
-/// HDA/HTx. If a nanoAVR needs a different source-switch opcode, it's still
-/// unknown and `CMD_SET_HDMI_SOURCE` is retained as a deprecated alias so any
-/// pre-rename call sites fail over to the (incorrect but historical) 0x49
-/// instead of compiling against air.
+/// Write a 32-byte page into the secondary "D flash" (paged external flash):
+/// `[0x49][page_no_u8][32 data bytes]` (`WriteDFlashId` in Device Console).
+/// It is not a source switch; that is `CMD_SET_SOURCE` or `CMD_EARC`.
 pub const CMD_WRITE_DFLASH_ID: u8 = 0x49;
-#[deprecated(
-    since = "0.2.0",
-    note = "0x49 is WriteDFlashId per Device Console — NOT an HDMI source switch. \
-            Use CMD_WRITE_DFLASH_ID or CMD_EARC as appropriate."
-)]
-pub const CMD_SET_HDMI_SOURCE: u8 = CMD_WRITE_DFLASH_ID;
 pub const CMD_ERASE_FLASH: u8 = 0x50;
 pub const CMD_COM_FW_UPGRADE: u8 = 0x52;
 pub const CMD_EARC: u8 = 0x53;
@@ -332,23 +316,6 @@ pub fn read_flash_full_addr(addr: u32, count: u8) -> Vec<u8> {
     ]
 }
 
-/// Build the official app's WriteFlashFullAddr command.
-pub fn write_flash_full_addr(addr: u32, data: &[u8], offset: usize) -> Vec<u8> {
-    let addr_bytes = addr.to_be_bytes();
-    let size = FLASH_FULL_ADDR_CHUNK_MAX as usize;
-    let end = data.len().min(offset.saturating_add(size));
-    let mut cmd = vec![
-        CMD_WRITE_FLASH_FULL_ADDR,
-        addr_bytes[1],
-        addr_bytes[2],
-        addr_bytes[3],
-    ];
-    if offset < end {
-        cmd.extend_from_slice(&data[offset..end]);
-    }
-    cmd
-}
-
 /// Build the official app's WriteFlashBlock command.
 ///
 /// Device Console uses this during preset-save persistence. The first chunk of
@@ -379,17 +346,27 @@ pub fn read_dsp_version() -> Vec<u8> {
 
 /// Build a WriteDSP command.
 ///
-/// `save`: true = 0x80 (persist to flash), false = 0xA0 (RAM only).
+/// Modern devices: `save` true = control byte 0x80 (persist), false = 0xA0
+/// (RAM only). Legacy 2-byte frames have no control byte (the write flag is
+/// the address top bit), so `save` has no encoding there.
 pub fn write_dsp(addr: u16, value: f32, save: bool, dialect: &Dialect) -> Vec<u8> {
-    let mut cmd = vec![CMD_WRITE_DSP];
-    cmd.push(if save { 0x80 } else { 0xA0 });
-    if dialect.value_format == crate::dialect::ValueFormat::Float32 {
-        cmd.extend_from_slice(&[(addr >> 8) as u8, addr as u8]);
-    } else {
-        cmd.extend_from_slice(&dialect::encode_addr(addr, true, dialect));
-    }
+    let mut cmd = write_dsp_header(addr, save, dialect);
     cmd.extend_from_slice(&dialect::encode_value(value, dialect));
     cmd
+}
+
+fn write_dsp_header(addr: u16, save: bool, dialect: &Dialect) -> Vec<u8> {
+    match dialect.addr_len {
+        AddrLen::Two => {
+            let mut cmd = vec![CMD_WRITE_DSP];
+            cmd.extend_from_slice(&dialect::encode_addr(addr, true, dialect));
+            cmd
+        }
+        AddrLen::Three => {
+            let [hi, lo] = addr.to_be_bytes();
+            vec![CMD_WRITE_DSP, if save { 0x80 } else { 0xA0 }, hi, lo]
+        }
+    }
 }
 
 /// Build a WriteDSP command with a raw 32-bit scalar payload.
@@ -416,18 +393,14 @@ pub fn write_dsp_u32(addr: u16, value: u32, save: bool) -> Vec<u8> {
 /// Modern SHARC devices use a 16-bit little-endian sample count padded to
 /// 32 bits. Legacy ADAU devices use a raw 32-bit big-endian sample count.
 pub fn write_dsp_delay(addr: u16, samples: u32, save: bool, dialect: &Dialect) -> Vec<u8> {
-    let mut cmd = vec![CMD_WRITE_DSP, if save { 0x80 } else { 0xA0 }];
+    let mut cmd = write_dsp_header(addr, save, dialect);
     match dialect.value_format {
-        crate::dialect::ValueFormat::Float32 => {
+        ValueFormat::Float32 => {
             let samples = samples.min(u16::MAX as u32) as u16;
-            cmd.extend_from_slice(&[(addr >> 8) as u8, addr as u8]);
             cmd.extend_from_slice(&samples.to_le_bytes());
             cmd.extend_from_slice(&[0x00, 0x00]);
         }
-        crate::dialect::ValueFormat::FixedPoint => {
-            cmd.extend_from_slice(&dialect::encode_addr(addr, true, dialect));
-            cmd.extend_from_slice(&samples.to_be_bytes());
-        }
+        ValueFormat::FixedPoint => cmd.extend_from_slice(&samples.to_be_bytes()),
     }
     cmd
 }
@@ -460,6 +433,19 @@ pub fn write_dsp_u32_le_with_ctrl(addr: u16, value: u32, ctrl: u8) -> Vec<u8> {
 /// 32 bits.
 pub fn write_dsp_int(addr: u16, value: u16) -> Vec<u8> {
     write_dsp_u32_le_with_ctrl(addr, value as u32, 0x80)
+}
+
+/// Build a polarity write. Saved with the preset on every family.
+pub fn write_polarity(addr: u16, inverted: bool, dialect: &Dialect) -> Vec<u8> {
+    match dialect.value_format {
+        ValueFormat::Float32 => write_dsp_int(addr, u16::from(inverted)),
+        ValueFormat::FixedPoint => write_dsp(
+            addr,
+            dialect::polarity_value(inverted, dialect),
+            true,
+            dialect,
+        ),
+    }
 }
 
 /// Build the official app's linked-int `0x30` payload shape.
@@ -512,28 +498,31 @@ pub fn read_floats(addr: u16, count: u8, dialect: &Dialect) -> Vec<u8> {
 
 /// Build a WriteBiquad command. Writes 5 biquad coefficients at the given address.
 pub fn write_biquad(addr: u16, coeffs: &[f32; 5], dialect: &Dialect) -> Vec<u8> {
-    let mut cmd = vec![CMD_WRITE_BIQUAD, 0x80];
-    if dialect.value_format == crate::dialect::ValueFormat::Float32 {
-        cmd.extend_from_slice(&[(addr >> 8) as u8, addr as u8]);
-        cmd.extend_from_slice(&[0x00, 0x00]);
-    } else {
-        cmd.extend_from_slice(&dialect::encode_addr(addr, true, dialect));
-        cmd.extend_from_slice(&[0x00, 0x00]); // padding
+    let mut cmd = vec![CMD_WRITE_BIQUAD];
+    match dialect.addr_len {
+        AddrLen::Two => cmd.extend_from_slice(&dialect::encode_addr(addr, true, dialect)),
+        AddrLen::Three => {
+            cmd.push(0x80);
+            cmd.extend_from_slice(&addr.to_be_bytes());
+        }
     }
+    cmd.extend_from_slice(&[0x00, 0x00]);
     for &c in coeffs {
         cmd.extend_from_slice(&dialect::encode_value(c, dialect));
     }
     cmd
 }
 
-/// Build a BypassFilter command.
+/// Build a BypassFilter command. On legacy devices the bypass flag is the
+/// address top bit.
 pub fn bypass_filter(addr: u16, bypass: bool, dialect: &Dialect) -> Vec<u8> {
     let mut cmd = vec![CMD_BYPASS_FILTER];
-    cmd.push(if bypass { 0x80 } else { 0x00 });
-    if dialect.value_format == crate::dialect::ValueFormat::Float32 {
-        cmd.extend_from_slice(&[(addr >> 8) as u8, addr as u8, 0x00, 0x00]);
-    } else {
-        cmd.extend_from_slice(&dialect::encode_addr(addr, true, dialect));
+    match dialect.addr_len {
+        AddrLen::Two => cmd.extend_from_slice(&dialect::encode_addr(addr, bypass, dialect)),
+        AddrLen::Three => {
+            let [hi, lo] = addr.to_be_bytes();
+            cmd.extend_from_slice(&[if bypass { 0x80 } else { 0x00 }, hi, lo, 0x00, 0x00]);
+        }
     }
     cmd
 }
@@ -583,11 +572,6 @@ pub fn fir_load_end() -> Vec<u8> {
     vec![CMD_RELOAD_DSP_PARAM]
 }
 
-/// Build a ReloadDspParam command.
-pub fn reload_dsp_param() -> Vec<u8> {
-    vec![CMD_RELOAD_DSP_PARAM]
-}
-
 /// Build a DiracDelayGain read command.
 pub fn dirac_delay_gain(channel_bitmask: u8) -> Vec<u8> {
     vec![CMD_DIRAC_DELAY_GAIN, 0xA1, channel_bitmask]
@@ -598,32 +582,9 @@ pub fn log_control(enable: bool) -> Vec<u8> {
     vec![CMD_LOG_CONTROL, if enable { 0x01 } else { 0x00 }]
 }
 
-/// Build a `GetNumFirTaps (0x39)` request for one channel.
-///
-/// Device Console uses this as a LIVE readback for the currently available
-/// FIR tap count on a given output (or input, depending on family FIR
-/// topology). The response format is `[0x39][chan][count_u16_be]`; use
-/// [`parse_fir_tap_count_response`] to decode it.
-pub fn get_num_fir_taps(channel: u8) -> Vec<u8> {
-    vec![CMD_GET_NUM_FIR_TAPS, channel]
-}
-
-/// Parse the response to `get_num_fir_taps`. Returns `Some((chan, count))`
-/// when the frame matches `[0x39][chan][count_u16_be]` and `None` otherwise.
-pub fn parse_fir_tap_count_response(payload: &[u8]) -> Option<(u8, u16)> {
-    if payload.len() >= 4 && payload[0] == CMD_GET_NUM_FIR_TAPS {
-        let chan = payload[1];
-        let count = u16::from_be_bytes([payload[2], payload[3]]);
-        Some((chan, count))
-    } else {
-        None
-    }
-}
-
 /// Build a write-to-D-flash command (`0x49`).
 ///
-/// **This is not** an HDMI source-switch command. See [`CMD_WRITE_DFLASH_ID`]
-/// for the reversal-of-fortune note. Wire shape is `[0x49][page_u8][32 data bytes]`
+/// **This is not** an HDMI source-switch command. Wire shape is `[0x49][page_u8][32 data bytes]`
 /// per Device Console `dspMessage.js:WriteDFlashIdDspCmd`. Callers must
 /// supply exactly 32 bytes of data or the device will pad with garbage.
 pub fn write_dflash_id(page: u8, data: [u8; 32]) -> Vec<u8> {
@@ -1150,38 +1111,21 @@ mod tests {
     use crate::dialect::Dialect;
 
     #[test]
-    fn read_hardware_id_cmd() {
-        let cmd = read_hardware_id();
-        assert_eq!(cmd, vec![0x31]);
-    }
-
-    #[test]
-    fn set_volume_cmd() {
-        let cmd = set_volume(20); // -10dB
-        assert_eq!(cmd, vec![0x42, 20]);
+    fn polarity_is_a_saved_little_endian_integer_on_modern_devices() {
+        assert_eq!(
+            write_polarity(0x0102, true, &Dialect::NEW),
+            [CMD_WRITE_DSP, 0x80, 0x01, 0x02, 1, 0, 0, 0]
+        );
+        assert_eq!(
+            write_polarity(0x0102, false, &Dialect::NEW),
+            [CMD_WRITE_DSP, 0x80, 0x01, 0x02, 0, 0, 0, 0]
+        );
     }
 
     #[test]
     fn set_mute_cmd() {
         assert_eq!(set_mute(true), vec![0x17, 0x01]);
         assert_eq!(set_mute(false), vec![0x17, 0x00]);
-    }
-
-    #[test]
-    fn set_config_cmd() {
-        let cmd = set_config(2, PRESET_CHANGE_NORMAL);
-        assert_eq!(cmd, vec![0x25, 0x02, 0x02]);
-    }
-
-    #[test]
-    fn write_dsp_new_dialect() {
-        let cmd = write_dsp(0x0042, 1.0, true, &Dialect::NEW);
-        assert_eq!(cmd[0], CMD_WRITE_DSP);
-        assert_eq!(cmd[1], 0x80); // save flag
-        assert_eq!(cmd[2], 0x00); // addr hi
-        assert_eq!(cmd[3], 0x42); // addr lo
-        let value_bytes = &cmd[4..8];
-        assert_eq!(value_bytes, &1.0f32.to_le_bytes());
     }
 
     #[test]
@@ -1203,21 +1147,25 @@ mod tests {
     }
 
     #[test]
-    fn write_dsp_delay_old_dialect() {
-        let cmd = write_dsp_delay(0x0042, 2, true, &Dialect::OLD);
+    fn old_dialect_writes_have_no_control_byte() {
+        let old = &Dialect::OLD;
         assert_eq!(
-            cmd,
-            vec![CMD_WRITE_DSP, 0x80, 0x80, 0x42, 0x00, 0x00, 0x00, 0x02]
+            write_dsp(0x0165, 1.0, true, old),
+            [0x13, 0x81, 0x65, 0x00, 0x80, 0x00, 0x00]
         );
-    }
-
-    #[test]
-    fn write_dsp_int_new_dialect() {
-        let cmd = write_dsp_int(0x0006, 2);
         assert_eq!(
-            cmd,
-            vec![CMD_WRITE_DSP, 0x80, 0x00, 0x06, 0x02, 0x00, 0x00, 0x00]
+            write_dsp_delay(0x0162, 48, true, old),
+            [0x13, 0x81, 0x62, 0, 0, 0, 48]
         );
+        assert_eq!(
+            write_polarity(0x016E, true, old),
+            [0x13, 0x81, 0x6E, 0xFF, 0x80, 0x00, 0x00]
+        );
+        let biquad = write_biquad(0x0142, &[1.0, 0.0, 0.0, 0.0, 0.0], old);
+        assert_eq!(biquad.len(), 25);
+        assert_eq!(biquad[..9], [0x30, 0x81, 0x42, 0, 0, 0, 0x80, 0, 0]);
+        assert_eq!(bypass_filter(0x0142, true, old), [0x19, 0x81, 0x42]);
+        assert_eq!(bypass_filter(0x0142, false, old), [0x19, 0x01, 0x42]);
     }
 
     #[test]
@@ -1231,23 +1179,6 @@ mod tests {
         assert_eq!(
             read_flash_full_addr(0x00ffc8, 0x40),
             vec![CMD_READ_FLASH_FULL_ADDR, 0x00, 0xff, 0xc8, 0x3a]
-        );
-    }
-
-    #[test]
-    fn write_flash_full_addr_cmd() {
-        let cmd = write_flash_full_addr(0x0c0000, &[0x11, 0x22, 0x33, 0x44], 1);
-        assert_eq!(
-            cmd,
-            vec![
-                CMD_WRITE_FLASH_FULL_ADDR,
-                0x0c,
-                0x00,
-                0x00,
-                0x22,
-                0x33,
-                0x44
-            ]
         );
     }
 

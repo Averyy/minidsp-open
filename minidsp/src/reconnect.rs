@@ -19,7 +19,7 @@ impl Default for ReconnectConfig {
     fn default() -> Self {
         Self {
             base_delay: Duration::from_millis(100),
-            max_delay: Duration::from_secs(10),
+            max_delay: Duration::from_secs(3),
             multiplier: 2.0,
             max_retries: 0, // infinite
         }

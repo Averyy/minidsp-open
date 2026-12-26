@@ -19,6 +19,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 mod cli;
 mod output;
+mod server;
 
 #[derive(Parser)]
 #[command(name = "minidsp", version, about = "MiniDSP controller")]
@@ -105,7 +106,7 @@ fn resolve_authorization(
         }
         Some(text)
     } else {
-        env
+        env.filter(|password| !password.is_empty())
     };
     password
         .map(|password| {
@@ -157,9 +158,9 @@ enum Command {
     },
     /// Start the HTTP API daemon
     Server {
-        /// Bind address
-        #[arg(long, default_value = "0.0.0.0:5380")]
-        bind: String,
+        /// Bind address [default: the config file's, else 0.0.0.0:5380]
+        #[arg(long)]
+        bind: Option<String>,
         /// TOML config file (minidsp-rs compatible)
         #[arg(long = "config", value_name = "FILE")]
         config: Option<String>,
@@ -591,7 +592,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         ref ip,
     }) = cli.command
     {
-        return cli::server(bind, config.as_deref(), advertise.as_deref(), ip.as_deref()).await;
+        return server::server(
+            bind.as_deref(),
+            config.as_deref(),
+            advertise.as_deref(),
+            ip.as_deref(),
+        )
+        .await;
     }
 
     if cli._all_local_devices {
@@ -656,8 +663,11 @@ async fn execute_command(
         }
         Some(Command::Gain { db, relative }) => {
             if *relative {
+                if !db.is_finite() {
+                    return Err(format!("gain must be a number, not {db}").into());
+                }
                 let current = client.get_master_status().await?;
-                let new_vol = current.volume_db() + *db;
+                let new_vol = (current.volume_db() + *db).clamp(-127.5, 0.0);
                 client.set_volume_db(new_vol).await?;
             } else {
                 client.set_volume_db(*db).await?;
@@ -854,16 +864,66 @@ pub(crate) async fn discover_local_clients()
 -> Result<Vec<MiniDspClient>, Box<dyn std::error::Error>> {
     let mut clients = Vec::new();
     for device in minidsp::transport::hid::enumerate()? {
-        match HidTransport::open(&device.path) {
-            Ok(transport) => match MiniDspClient::connect(Box::new(transport)).await {
-                Ok(client) => clients.push(client),
-                Err(error) => tracing::warn!("Device {}: {error}", device.path),
-            },
+        match open_usb(&device.path).await {
+            Ok(client) => clients.push(client),
             Err(error) => tracing::warn!("Device {}: {error}", device.path),
         }
     }
     clients.sort_by_key(MiniDspClient::serial);
     Ok(clients)
+}
+
+pub(crate) async fn open_usb(path: &str) -> Result<MiniDspClient, String> {
+    let owned = path.to_owned();
+    let transport = tokio::task::spawn_blocking(move || HidTransport::open(&owned))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    MiniDspClient::connect(Box::new(transport))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn device_index(cli: &Cli) -> Result<usize, String> {
+    parse_device_index(cli.device_index, std::env::var("MINIDSP_INDEX").ok())
+}
+
+fn parse_device_index(flag: Option<usize>, env: Option<String>) -> Result<usize, String> {
+    match (flag, env) {
+        (Some(index), _) => Ok(index),
+        (None, Some(text)) if !text.is_empty() => text
+            .parse()
+            .map_err(|_| format!("MINIDSP_INDEX must be a device number, not '{text}'")),
+        _ => Ok(0),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) const DEFAULT_SOCKET: &str = "/tmp/minidsp.sock";
+
+#[cfg(unix)]
+pub(crate) async fn daemon_is_listening() -> bool {
+    tokio::net::UnixStream::connect(DEFAULT_SOCKET)
+        .await
+        .is_ok()
+}
+
+#[cfg(unix)]
+async fn connect_daemon_socket(
+    path: &str,
+    device_idx: usize,
+) -> Result<MiniDspClient, Box<dyn std::error::Error>> {
+    let devices = discover_daemon_unix(path).await?;
+    if device_idx >= devices.len() {
+        return Err(format!(
+            "device index {device_idx} out of range (found {} device{})",
+            devices.len(),
+            if devices.len() == 1 { "" } else { "s" }
+        )
+        .into());
+    }
+    let transport = WsTransport::connect_unix(path, device_idx).await?;
+    Ok(MiniDspClient::connect(Box::new(transport)).await?)
 }
 
 pub(crate) async fn connect(cli: &Cli) -> Result<MiniDspClient, Box<dyn std::error::Error>> {
@@ -873,33 +933,17 @@ pub(crate) async fn connect(cli: &Cli) -> Result<MiniDspClient, Box<dyn std::err
     let env_sock = std::env::var("MINIDSP_SOCK").ok();
     let env_tcp = std::env::var("MINIDSP_TCP").ok();
     let env_usb = std::env::var("MINIDSP_USB").ok();
-    let env_index: Option<usize> = std::env::var("MINIDSP_INDEX")
-        .ok()
-        .and_then(|s| s.parse().ok());
 
     // Connection order per ref-compatibility.md:
     // 1. --daemon-sock  2. --tcp  3. --url  4. --daemon-url  5. --usb
-    // 6. Default: try /tmp/minidsp.sock, then USB HID
 
     // Resolve device index from CLI flag or env var (used by WS and USB paths)
-    let device_idx = cli.device_index.or(env_index).unwrap_or(0);
+    let device_idx = device_index(cli)?;
 
     // 1. Explicit daemon socket (or MINIDSP_DAEMON_SOCK env var) — WebSocket over Unix
     if let Some(path) = cli.daemon_sock.as_deref().or(env_sock.as_deref()) {
         #[cfg(unix)]
-        {
-            let devices = discover_daemon_unix(path).await?;
-            if device_idx >= devices.len() {
-                return Err(format!(
-                    "device index {device_idx} out of range (found {} device{})",
-                    devices.len(),
-                    if devices.len() == 1 { "" } else { "s" }
-                )
-                .into());
-            }
-            let transport = WsTransport::connect_unix(path, device_idx).await?;
-            return Ok(MiniDspClient::connect(Box::new(transport)).await?);
-        }
+        return connect_daemon_socket(path, device_idx).await;
         #[cfg(not(unix))]
         return Err("--daemon-sock (Unix socket) is not supported on this platform".into());
     }
@@ -939,20 +983,9 @@ pub(crate) async fn connect(cli: &Cli) -> Result<MiniDspClient, Box<dyn std::err
         return Ok(MiniDspClient::connect(Box::new(transport)).await?);
     }
 
-    // 6. Default: try Unix socket (WebSocket) first, then USB HID
     #[cfg(unix)]
-    {
-        let sock_path = "/tmp/minidsp.sock";
-        if std::path::Path::new(sock_path).exists() {
-            match WsTransport::connect_unix(sock_path, device_idx).await {
-                Ok(transport) => {
-                    return Ok(MiniDspClient::connect(Box::new(transport)).await?);
-                }
-                Err(_) => {
-                    tracing::debug!("Unix socket at {sock_path} not responding, trying USB");
-                }
-            }
-        }
+    if daemon_is_listening().await {
+        return connect_daemon_socket(DEFAULT_SOCKET, device_idx).await;
     }
 
     let mut clients = discover_local_clients().await?;
@@ -1010,12 +1043,13 @@ pub(crate) async fn connect_transport_url(
             Box::new(HidTransport::open(&decoded)?)
         }
     } else {
-        return Err(format!(
-            "unsupported URL scheme in '{url}' (expected tcp://, ws://, http://, usb://, or usb:)"
-        )
-        .into());
+        return Err(unsupported_url(url).into());
     };
     Ok(MiniDspClient::connect(transport).await?)
+}
+
+fn unsupported_url(url: &str) -> String {
+    format!("unsupported URL scheme in '{url}' (expected tcp://, ws://, http://, usb://, or usb:)")
 }
 
 fn tcp_address(addr: &str) -> String {
@@ -1388,7 +1422,11 @@ mod tests {
             result,
             Some(minidsp_protocol::auth::basic_header("file secret"))
         );
-        assert!(resolve_authorization(None, Some(String::new())).is_err());
+        assert!(
+            resolve_authorization(None, Some(String::new()))
+                .unwrap()
+                .is_none()
+        );
         assert!(resolve_authorization(Some(&path), Some("fallback".into())).is_err());
     }
 
@@ -1469,6 +1507,13 @@ mod tests {
         assert_eq!(parse_usb_vid_pid("2752:0011"), Some((0x2752, Some(0x0011))));
         assert_eq!(parse_usb_vid_pid("DevSrvsID%3A1234567890"), None);
         assert_eq!(parse_usb_vid_pid("/dev/hidraw3"), None);
+    }
+
+    #[test]
+    fn a_mistyped_device_index_does_not_mean_the_first_device() {
+        assert!(parse_device_index(None, Some("one".into())).is_err());
+        assert_eq!(parse_device_index(None, None), Ok(0));
+        assert_eq!(parse_device_index(Some(2), Some("one".into())), Ok(2));
     }
 
     #[test]

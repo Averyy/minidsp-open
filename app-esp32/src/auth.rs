@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 /// Matches the HTTP server's `max_open_sockets`.
 const MAX_SOCKETS: usize = 13;
 const MAX_BODY_BYTES: usize = 768;
+const BODY_DEADLINE: Duration = Duration::from_secs(5);
 const RECOVERY_HOLD: Duration = Duration::from_secs(10);
 /// IDF marks a socket as a WebSocket only after sending 101, which follows
 /// the pre-handshake grant; `tick` keeps grants this long meanwhile.
@@ -576,7 +577,11 @@ unsafe fn read_body(req: *mut httpd_req_t) -> Result<Vec<u8>, ()> {
     }
     let mut bytes = vec![0; len];
     let mut used = 0;
+    let started = Instant::now();
     while used < len {
+        if started.elapsed() >= BODY_DEADLINE {
+            return Err(());
+        }
         let count = httpd_req_recv(req, bytes[used..].as_mut_ptr().cast(), len - used);
         if count <= 0 {
             return Err(());

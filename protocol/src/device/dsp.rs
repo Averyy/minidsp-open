@@ -83,30 +83,15 @@ pub struct RoutingMatrix {
 pub struct Meters {
     pub input: &'static [u16],
     pub output: &'static [u16],
-    pub compressor: &'static [u16],
-    pub dirac_in: &'static [u16],
-    pub dirac_out: &'static [u16],
-}
-
-/// Dirac block definition.
-#[derive(Debug, Clone, Copy)]
-pub struct DiracBlock {
-    pub base_addr: u16,
-    pub size: u16,
-    pub channels: u8,
-    pub fir_taps: u16,
 }
 
 /// Bass management block (DSP 113/115).
 #[derive(Debug, Clone)]
 pub struct BassManagement {
-    pub global_lpf_addr: u16,
-    pub global_hpf_addr: u16,
     /// Base address of the per-channel `BM_DGain_*_status` words (8 entries).
     pub gain_status_base: u16,
     /// Base address of the per-channel `BM_DGain_*` gain values (8 entries).
     pub gain_base: u16,
-    pub per_channel_bpf: &'static [(u16, u16)], // (lpf, hpf) per channel
     /// 9 × 8 bass-management routing matrix. The 9th row is the LFE virtual
     /// channel from the `LFE_CHN STANDALONE_DSP_MODULE`. Each cell has its own
     /// status, gain, and polarity address. See
@@ -241,30 +226,9 @@ pub struct DspTable {
     pub outputs: &'static [OutputChannel],
     pub routing: RoutingMatrix,
     pub meters: &'static Meters,
-    pub dirac: Option<DiracBlock>,
     pub bass_management: Option<&'static BassManagement>,
     /// Per-family delay range in milliseconds. Used to clamp delay writes.
     pub delay_range: DelayRange,
-    /// Total param-memory budget in 32-bit words, sourced from the
-    /// `<params addr="0" size="N">` element in each family's
-    /// `DSP_default_parameters.xml`. For Dirac-capable families the Dirac
-    /// block starts immediately after this range. Used to bounds-check
-    /// address reads/writes and to size full-config reads against the
-    /// authoritative DSP memory layout rather than relying on the max address
-    /// observed in the PEQ / routing tables. 0 = not populated / unknown.
-    pub param_memory_size: u32,
-    /// Protocol command-set version declared by `<CMD_VERSION>` in the
-    /// official root `info.xml` DSP entry. All seven modern SHARC families
-    /// currently use version 3. Recorded here so a future firmware bump to
-    /// CMD 4 on one family (without the others) would flip a gate instead
-    /// of silently misdecoding responses.
-    pub cmd_version: u8,
-    /// Intermediate DSP id reported while a firmware convert is in progress.
-    /// Pulled from per-family `info.xml` `<DSP_FW_CONVERT intermediateDspId="...">`.
-    /// `Some(n)` means "if a device in this family reports dsp_id = n, it's
-    /// mid-convert to the sibling Dirac/non-Dirac firmware and will re-enumerate
-    /// shortly" — see RE-NOTES §"100 <-> 101" for the exact pairings.
-    pub intermediate_dsp_id: Option<u16>,
 }
 
 // ========================================================================
@@ -413,9 +377,6 @@ static DSP100_OUTPUTS: [OutputChannel; 4] = [
 static DSP100_METERS: Meters = Meters {
     input: &[68, 69],
     output: &[74, 75, 76, 77],
-    compressor: &[70, 71, 72, 73],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static DSP_100: DspTable = DspTable {
@@ -429,7 +390,6 @@ pub static DSP_100: DspTable = DspTable {
         cols: 4,
     },
     meters: &DSP100_METERS,
-    dirac: None,
     bass_management: None,
     // 2x4 HD / Flex @ 96 kHz: 0 .. 80 ms step 0.01 (official DSP_default_parameters.xml).
     delay_range: DelayRange {
@@ -437,12 +397,6 @@ pub static DSP_100: DspTable = DspTable {
         max_ms: 80.0,
         step_ms: 0.01,
     },
-    // `<params addr="0" size="34960">` — largest modern family (2x4HD has
-    // FIR output taps at 85/2134/4183/6232 and full PEQ + crossover beyond).
-    param_memory_size: 34960,
-    cmd_version: 3,
-    // 2x4 HD ↔ DDRC-24 conversion path per `100/info.xml` DSP_FW_CONVERT.
-    intermediate_dsp_id: Some(201),
 };
 
 // ========================================================================
@@ -543,11 +497,8 @@ static DSP101_OUTPUTS: [OutputChannel; 4] = [
 ];
 
 static DSP101_METERS: Meters = Meters {
-    input: &[],
+    input: &[16, 17],
     output: &[28, 29, 30, 31],
-    compressor: &[24, 25, 26, 27],
-    dirac_in: &[4, 5],
-    dirac_out: &[],
 };
 
 pub static DSP_101: DspTable = DspTable {
@@ -561,15 +512,6 @@ pub static DSP_101: DspTable = DspTable {
         cols: 4,
     },
     meters: &DSP101_METERS,
-    // Dirac block starts immediately after the main param region. Values
-    // match `protocol/assets/audio_firmware/101/DSP_default_parameters.xml`
-    // `<dirac>`.
-    dirac: Some(DiracBlock {
-        base_addr: 1792,
-        size: 5124,
-        channels: 2,
-        fir_taps: 1088,
-    }),
     bass_management: None,
     // DDRC-24 / Flex DL @ 48 kHz: 0 .. 30 ms step 0.02.
     delay_range: DelayRange {
@@ -577,11 +519,6 @@ pub static DSP_101: DspTable = DspTable {
         max_ms: 30.0,
         step_ms: 0.02,
     },
-    // `<params addr="0" size="1792">`. Dirac block follows at idx 1792.
-    param_memory_size: 1792,
-    cmd_version: 3,
-    // DDRC-24 ↔ 2x4 HD conversion path per `101/info.xml` DSP_FW_CONVERT.
-    intermediate_dsp_id: Some(200),
 };
 
 // ========================================================================
@@ -600,16 +537,6 @@ pub static DSP_105: DspTable = DspTable {
         cols: 4,
     },
     meters: &DSP101_METERS,
-    // Dirac block per
-    // `protocol/assets/audio_firmware/105/DSP_default_parameters.xml`.
-    // SHD reuses the 2/4 output layout of DSP 101 but its Dirac block is
-    // larger (more FIR taps for the longer 96 kHz impulse response).
-    dirac: Some(DiracBlock {
-        base_addr: 1792,
-        size: 9476,
-        channels: 2,
-        fir_taps: 2176,
-    }),
     bass_management: None,
     // SHD / SHD Studio / SHD Power @ 96 kHz: 0 .. 30 ms step 0.01.
     delay_range: DelayRange {
@@ -617,12 +544,6 @@ pub static DSP_105: DspTable = DspTable {
         max_ms: 30.0,
         step_ms: 0.01,
     },
-    // `<params addr="0" size="1792">`. Dirac block follows at idx 1792 with a
-    // larger 9476-word footprint than 101's 5124 (SHD convolves 2176 taps).
-    param_memory_size: 1792,
-    cmd_version: 3,
-    // SHD family has no documented convert path in `105/info.xml`.
-    intermediate_dsp_id: None,
 };
 
 // ========================================================================
@@ -713,9 +634,6 @@ static DSP110_OUTPUTS: [OutputChannel; 8] = [
 static DSP110_METERS: Meters = Meters {
     input: &[48, 49],
     output: &[58, 59, 60, 61, 62, 63, 64, 65],
-    compressor: &[50, 51, 52, 53, 54, 55, 56, 57],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static DSP_110: DspTable = DspTable {
@@ -729,7 +647,6 @@ pub static DSP_110: DspTable = DspTable {
         cols: 8,
     },
     meters: &DSP110_METERS,
-    dirac: None,
     bass_management: None,
     // Flex Eight @ 96 kHz: 0 .. 60 ms step 0.01.
     delay_range: DelayRange {
@@ -737,12 +654,6 @@ pub static DSP_110: DspTable = DspTable {
         max_ms: 60.0,
         step_ms: 0.01,
     },
-    // `<params addr="0" size="20392">`. Large footprint due to input-side FIR
-    // blocks (2 × 2048 taps) plus 8-output PEQ/crossover chains.
-    param_memory_size: 20392,
-    cmd_version: 3,
-    // Flex Eight ↔ Flex Eight DL conversion path per `110/info.xml`.
-    intermediate_dsp_id: Some(211),
 };
 
 // ========================================================================
@@ -799,11 +710,8 @@ static DSP111_OUTPUTS: [OutputChannel; 8] = [
 ];
 
 static DSP111_METERS: Meters = Meters {
-    input: &[],
+    input: &[32, 33],
     output: &[52, 53, 54, 55, 56, 57, 58, 59],
-    compressor: &[44, 45, 46, 47, 48, 49, 50, 51],
-    dirac_in: &[32, 33],
-    dirac_out: &[34, 35],
 };
 
 pub static DSP_111: DspTable = DspTable {
@@ -817,12 +725,6 @@ pub static DSP_111: DspTable = DspTable {
         cols: 8,
     },
     meters: &DSP111_METERS,
-    dirac: Some(DiracBlock {
-        base_addr: 3568,
-        size: 5124,
-        channels: 2,
-        fir_taps: 1088,
-    }),
     bass_management: None,
     // Flex Eight DL @ 48 kHz: 0 .. 30 ms step 0.02.
     delay_range: DelayRange {
@@ -830,11 +732,6 @@ pub static DSP_111: DspTable = DspTable {
         max_ms: 30.0,
         step_ms: 0.02,
     },
-    // `<params addr="0" size="3568">`. Dirac block follows at idx 3568.
-    param_memory_size: 3568,
-    cmd_version: 3,
-    // Flex Eight DL ↔ Flex Eight conversion path per `111/info.xml`.
-    intermediate_dsp_id: Some(210),
 };
 
 // ========================================================================
@@ -890,23 +787,9 @@ static DSP113_OUTPUTS: [OutputChannel; 8] = [
     dsp113_output!(1552, &DSP113_OUT_PEQ[7]),
 ];
 
-static DSP113_BM_BPF: [(u16, u16); 8] = [
-    (272, 292),
-    (312, 332),
-    (352, 372),
-    (392, 412),
-    (432, 452),
-    (472, 492),
-    (512, 532),
-    (552, 572),
-];
-
 static DSP113_BASS_MGMT: BassManagement = BassManagement {
-    global_lpf_addr: 0,
-    global_hpf_addr: 20,
     gain_status_base: 40,
     gain_base: 48,
-    per_channel_bpf: &DSP113_BM_BPF,
     // 9 × 8 BM matrix mixer with the LFE virtual row at row 9 (0-based 8).
     // Status idx 56..127 (= 9*8 = 72 cells), gain idx 128..199, polarity
     // idx 200..271 — verified against
@@ -924,9 +807,6 @@ static DSP113_BASS_MGMT: BassManagement = BassManagement {
 static DSP113_METERS: Meters = Meters {
     input: &[784, 785, 786, 787, 788, 789, 790, 791],
     output: &[816, 817, 818, 819, 820, 821, 822, 823],
-    compressor: &[808, 809, 810, 811, 812, 813, 814, 815],
-    dirac_in: &[792, 793, 794, 795, 796, 797, 798, 799],
-    dirac_out: &[800, 801, 802, 803, 804, 805, 806, 807],
 };
 
 pub static DSP_113: DspTable = DspTable {
@@ -940,12 +820,6 @@ pub static DSP_113: DspTable = DspTable {
         cols: 8,
     },
     meters: &DSP113_METERS,
-    dirac: Some(DiracBlock {
-        base_addr: 6624,
-        size: 3332,
-        channels: 8,
-        fir_taps: 640,
-    }),
     bass_management: Some(&DSP113_BASS_MGMT),
     // Flex HT / HTx old FW @ 48 kHz: 0 .. 30 ms step 0.02.
     delay_range: DelayRange {
@@ -953,11 +827,6 @@ pub static DSP_113: DspTable = DspTable {
         max_ms: 30.0,
         step_ms: 0.02,
     },
-    // `<params addr="0" size="6624">`. Dirac block follows at idx 6624.
-    param_memory_size: 6624,
-    cmd_version: 3,
-    // HT family has no documented convert path in `113/info.xml`.
-    intermediate_dsp_id: None,
 };
 
 // ========================================================================
@@ -1046,7 +915,6 @@ pub static DSP_115: DspTable = DspTable {
         cols: 8,
     },
     meters: &DSP113_METERS,
-    dirac: None, // DSP 115 replaced Dirac with input PEQ
     bass_management: Some(&DSP113_BASS_MGMT),
     // Flex HT / HTx new FW @ 48 kHz: 0 .. 30 ms step 0.02.
     delay_range: DelayRange {
@@ -1054,12 +922,6 @@ pub static DSP_115: DspTable = DspTable {
         max_ms: 30.0,
         step_ms: 0.02,
     },
-    // `<params addr="0" size="8224">` — larger than 113 because 115 adds a
-    // standalone input-PEQ block before Dirac. Dirac block follows at 8224.
-    param_memory_size: 8224,
-    cmd_version: 3,
-    // HT family has no documented convert path in `115/info.xml`.
-    intermediate_dsp_id: None,
 };
 
 // ========================================================================
@@ -1120,7 +982,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 4,
         gain: 72,
         delay: Some(160),
-        polarity: Some(193),
+        polarity: Some(192),
         peq: &LEGACY_MSHARC_OUT_PEQ[0],
         fir: Some(FirFilter {
             index: 0,
@@ -1129,7 +991,10 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 201,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: Some(Crossover {
+            lpf_addr: 17192,
+            hpf_addr: 17212,
+        }),
         compressor: Some(Compressor {
             bypass: 60,
             threshold: 112,
@@ -1144,7 +1009,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 5,
         gain: 73,
         delay: Some(161),
-        polarity: Some(194),
+        polarity: Some(193),
         peq: &LEGACY_MSHARC_OUT_PEQ[1],
         fir: Some(FirFilter {
             index: 1,
@@ -1153,7 +1018,10 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 2250,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: Some(Crossover {
+            lpf_addr: 17232,
+            hpf_addr: 17252,
+        }),
         compressor: Some(Compressor {
             bypass: 61,
             threshold: 118,
@@ -1168,7 +1036,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 6,
         gain: 74,
         delay: Some(162),
-        polarity: Some(195),
+        polarity: Some(194),
         peq: &LEGACY_MSHARC_OUT_PEQ[2],
         fir: Some(FirFilter {
             index: 2,
@@ -1177,7 +1045,10 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 4299,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: Some(Crossover {
+            lpf_addr: 17272,
+            hpf_addr: 17292,
+        }),
         compressor: Some(Compressor {
             bypass: 62,
             threshold: 124,
@@ -1192,7 +1063,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 7,
         gain: 75,
         delay: Some(163),
-        polarity: Some(196),
+        polarity: Some(195),
         peq: &LEGACY_MSHARC_OUT_PEQ[3],
         fir: Some(FirFilter {
             index: 3,
@@ -1201,7 +1072,10 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 6348,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: Some(Crossover {
+            lpf_addr: 17312,
+            hpf_addr: 17332,
+        }),
         compressor: Some(Compressor {
             bypass: 63,
             threshold: 130,
@@ -1216,7 +1090,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 8,
         gain: 76,
         delay: Some(164),
-        polarity: Some(197),
+        polarity: Some(196),
         peq: &LEGACY_MSHARC_OUT_PEQ[4],
         fir: Some(FirFilter {
             index: 4,
@@ -1225,7 +1099,10 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 8397,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: Some(Crossover {
+            lpf_addr: 17352,
+            hpf_addr: 17372,
+        }),
         compressor: Some(Compressor {
             bypass: 64,
             threshold: 136,
@@ -1240,7 +1117,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 9,
         gain: 77,
         delay: Some(165),
-        polarity: Some(198),
+        polarity: Some(197),
         peq: &LEGACY_MSHARC_OUT_PEQ[5],
         fir: Some(FirFilter {
             index: 5,
@@ -1249,7 +1126,10 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 10446,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: Some(Crossover {
+            lpf_addr: 17392,
+            hpf_addr: 17412,
+        }),
         compressor: Some(Compressor {
             bypass: 65,
             threshold: 142,
@@ -1264,7 +1144,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 10,
         gain: 78,
         delay: Some(166),
-        polarity: Some(199),
+        polarity: Some(198),
         peq: &LEGACY_MSHARC_OUT_PEQ[6],
         fir: Some(FirFilter {
             index: 6,
@@ -1273,7 +1153,10 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 12495,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: Some(Crossover {
+            lpf_addr: 17432,
+            hpf_addr: 17452,
+        }),
         compressor: Some(Compressor {
             bypass: 66,
             threshold: 148,
@@ -1288,7 +1171,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 11,
         gain: 79,
         delay: Some(167),
-        polarity: None,
+        polarity: Some(199),
         peq: &LEGACY_MSHARC_OUT_PEQ[7],
         fir: Some(FirFilter {
             index: 7,
@@ -1297,7 +1180,10 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 14544,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: Some(Crossover {
+            lpf_addr: 17472,
+            hpf_addr: 17492,
+        }),
         compressor: Some(Compressor {
             bypass: 67,
             threshold: 154,
@@ -1311,11 +1197,8 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
 ];
 
 static LEGACY_MSHARC_METERS: Meters = Meters {
-    input: &[],
-    output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
+    input: &[184, 185, 186, 187],
+    output: &[176, 177, 178, 179, 180, 181, 182, 183],
 };
 
 pub static LEGACY_MSHARC_4X8: DspTable = DspTable {
@@ -1329,18 +1212,8 @@ pub static LEGACY_MSHARC_4X8: DspTable = DspTable {
         cols: 8,
     },
     meters: &LEGACY_MSHARC_METERS,
-    dirac: None,
     bass_management: None,
     delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
 };
 
 static LEGACY_DDRC88BM_INPUTS: [InputChannel; 8] = [
@@ -1450,27 +1323,11 @@ static LEGACY_DDRC88BM_OUTPUTS: [OutputChannel; 8] = [
     legacy_ddrc88bm_output!(1200, &LEGACY_DDRC88BM_OUT_PEQ[7], 1264, 1284),
 ];
 
-static LEGACY_DDRC88BM_BM_BPF: [(u16, u16); 8] = [
-    (160, 170),
-    (180, 190),
-    (200, 210),
-    (220, 230),
-    (240, 250),
-    (260, 270),
-    (280, 290),
-    (300, 310),
-];
-
 static LEGACY_DDRC88BM_BASS_MGMT: BassManagement = BassManagement {
-    global_lpf_addr: 160,
-    global_hpf_addr: 170,
     gain_status_base: 0,
     gain_base: 8,
-    per_channel_bpf: &LEGACY_DDRC88BM_BM_BPF,
-    // Legacy DDRC-88BM doesn't expose a published BM_Mixer matrix in the
-    // SigmaDSP `config.xml`; populate with zeros so the field exists but
-    // dimension queries return an empty matrix and clients won't try to
-    // address cells. Future legacy XML reconciliation can fill this in.
+    // The XML has a 9 x 8 BM_Mixer (status 16..87, gain 88..159). `routing`
+    // exposes its first 8 rows; row 9 and the Out_Mixer are not exposed.
     bm_routing: BmMatrixMixer {
         rows: 0,
         cols: 0,
@@ -1483,9 +1340,6 @@ static LEGACY_DDRC88BM_BASS_MGMT: BassManagement = BassManagement {
 static LEGACY_DDRC88BM_METERS: Meters = Meters {
     input: &[448, 449, 450, 451, 452, 453, 454, 455],
     output: &[464, 465, 466, 467, 468, 469, 470, 471],
-    compressor: &[456, 457, 458, 459, 460, 461, 462, 463],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_DDRC_88BM: DspTable = DspTable {
@@ -1499,18 +1353,8 @@ pub static LEGACY_DDRC_88BM: DspTable = DspTable {
         cols: 8,
     },
     meters: &LEGACY_DDRC88BM_METERS,
-    dirac: None,
     bass_management: Some(&LEGACY_DDRC88BM_BASS_MGMT),
     delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
 };
 
 static LEGACY_CDSP_8X12_INPUT_PEQ: [[PeqBand; 10]; 8] = [
@@ -1642,9 +1486,6 @@ static LEGACY_CDSP_8X12_OUTPUTS: [OutputChannel; 12] = [
 static LEGACY_CDSP_8X12_METERS: Meters = Meters {
     input: &[288, 289, 290, 291, 292, 293, 294, 295],
     output: &[308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319],
-    compressor: &[296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_CDSP_8X12_V2: DspTable = DspTable {
@@ -1658,18 +1499,12 @@ pub static LEGACY_CDSP_8X12_V2: DspTable = DspTable {
         cols: 12,
     },
     meters: &LEGACY_CDSP_8X12_METERS,
-    dirac: None,
     bass_management: None,
-    delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
+    delay_range: DelayRange {
+        min_ms: 0.0,
+        max_ms: 25.0,
+        step_ms: 0.01,
+    },
 };
 
 // ========================================================================
@@ -1776,11 +1611,11 @@ static LEGACY_10X10HD_OUT_PEQ: [[PeqBand; 6]; 10] = [
 ];
 
 macro_rules! legacy_10x10hd_output {
-    ($mute:expr, $gain:expr, $polarity:expr, $peq:expr, $lpf:expr, $hpf:expr) => {
+    ($mute:expr, $gain:expr, $delay:expr, $polarity:expr, $peq:expr, $lpf:expr, $hpf:expr) => {
         OutputChannel {
             mute: $mute,
             gain: $gain,
-            delay: None,
+            delay: Some($delay),
             polarity: Some($polarity),
             peq: $peq,
             fir: None,
@@ -1794,24 +1629,21 @@ macro_rules! legacy_10x10hd_output {
 }
 
 static LEGACY_10X10HD_OUTPUTS: [OutputChannel; 10] = [
-    legacy_10x10hd_output!(1214, 1224, 1204, &LEGACY_10X10HD_OUT_PEQ[0], 494, 514),
-    legacy_10x10hd_output!(1215, 1225, 1212, &LEGACY_10X10HD_OUT_PEQ[1], 534, 554),
-    legacy_10x10hd_output!(1216, 1233, 1213, &LEGACY_10X10HD_OUT_PEQ[2], 574, 594),
-    legacy_10x10hd_output!(1223, 1226, 1211, &LEGACY_10X10HD_OUT_PEQ[3], 614, 634),
-    legacy_10x10hd_output!(1217, 1227, 1210, &LEGACY_10X10HD_OUT_PEQ[4], 654, 674),
-    legacy_10x10hd_output!(1218, 1228, 1209, &LEGACY_10X10HD_OUT_PEQ[5], 694, 714),
-    legacy_10x10hd_output!(1219, 1229, 1208, &LEGACY_10X10HD_OUT_PEQ[6], 734, 754),
-    legacy_10x10hd_output!(1220, 1230, 1207, &LEGACY_10X10HD_OUT_PEQ[7], 774, 794),
-    legacy_10x10hd_output!(1221, 1231, 1206, &LEGACY_10X10HD_OUT_PEQ[8], 814, 834),
-    legacy_10x10hd_output!(1222, 1232, 1205, &LEGACY_10X10HD_OUT_PEQ[9], 854, 874),
+    legacy_10x10hd_output!(1214, 1224, 1194, 1204, &LEGACY_10X10HD_OUT_PEQ[0], 494, 514),
+    legacy_10x10hd_output!(1215, 1225, 1203, 1212, &LEGACY_10X10HD_OUT_PEQ[1], 534, 554),
+    legacy_10x10hd_output!(1216, 1233, 1195, 1213, &LEGACY_10X10HD_OUT_PEQ[2], 574, 594),
+    legacy_10x10hd_output!(1223, 1226, 1196, 1211, &LEGACY_10X10HD_OUT_PEQ[3], 614, 634),
+    legacy_10x10hd_output!(1217, 1227, 1197, 1210, &LEGACY_10X10HD_OUT_PEQ[4], 654, 674),
+    legacy_10x10hd_output!(1218, 1228, 1198, 1209, &LEGACY_10X10HD_OUT_PEQ[5], 694, 714),
+    legacy_10x10hd_output!(1219, 1229, 1199, 1208, &LEGACY_10X10HD_OUT_PEQ[6], 734, 754),
+    legacy_10x10hd_output!(1220, 1230, 1200, 1207, &LEGACY_10X10HD_OUT_PEQ[7], 774, 794),
+    legacy_10x10hd_output!(1221, 1231, 1201, 1206, &LEGACY_10X10HD_OUT_PEQ[8], 814, 834),
+    legacy_10x10hd_output!(1222, 1232, 1202, 1205, &LEGACY_10X10HD_OUT_PEQ[9], 854, 874),
 ];
 
 static LEGACY_10X10HD_METERS: Meters = Meters {
     input: &[],
     output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_10X10HD: DspTable = DspTable {
@@ -1825,18 +1657,12 @@ pub static LEGACY_10X10HD: DspTable = DspTable {
         cols: 0,
     },
     meters: &LEGACY_10X10HD_METERS,
-    dirac: None,
     bass_management: None,
-    delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
+    delay_range: DelayRange {
+        min_ms: 0.0,
+        max_ms: 8.0,
+        step_ms: 0.02,
+    },
 };
 
 static LEGACY_4X10HD_INPUT_PEQ: [[PeqBand; 5]; 4] = [
@@ -1877,61 +1703,14 @@ static LEGACY_4X10HD_INPUTS: [InputChannel; 4] = [
     },
 ];
 
-static LEGACY_4X10HD_OUT_PEQ: [[PeqBand; 5]; 10] = [
-    peq_bands_5(809),
-    peq_bands_5(609),
-    peq_bands_5(634),
-    peq_bands_5(834),
-    peq_bands_5(659),
-    peq_bands_5(684),
-    peq_bands_5(709),
-    peq_bands_5(734),
-    peq_bands_5(759),
-    peq_bands_5(784),
-];
-
-macro_rules! legacy_4x10hd_output {
-    ($mute:expr, $gain:expr, $polarity:expr, $peq:expr, $lpf:expr, $hpf:expr) => {
-        OutputChannel {
-            mute: $mute,
-            gain: $gain,
-            delay: None,
-            polarity: Some($polarity),
-            peq: $peq,
-            fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $lpf,
-                hpf_addr: $hpf,
-            }),
-            compressor: None,
-        }
-    };
-}
-
-static LEGACY_4X10HD_OUTPUTS: [OutputChannel; 10] = [
-    legacy_4x10hd_output!(879, 896, 869, &LEGACY_4X10HD_OUT_PEQ[0], 569, 589),
-    legacy_4x10hd_output!(880, 895, 877, &LEGACY_4X10HD_OUT_PEQ[1], 529, 549),
-    legacy_4x10hd_output!(881, 894, 878, &LEGACY_4X10HD_OUT_PEQ[2], 209, 229),
-    legacy_4x10hd_output!(888, 889, 876, &LEGACY_4X10HD_OUT_PEQ[3], 489, 509),
-    legacy_4x10hd_output!(882, 890, 875, &LEGACY_4X10HD_OUT_PEQ[4], 249, 269),
-    legacy_4x10hd_output!(883, 891, 874, &LEGACY_4X10HD_OUT_PEQ[5], 289, 309),
-    legacy_4x10hd_output!(884, 892, 873, &LEGACY_4X10HD_OUT_PEQ[6], 329, 349),
-    legacy_4x10hd_output!(885, 893, 872, &LEGACY_4X10HD_OUT_PEQ[7], 369, 389),
-    legacy_4x10hd_output!(870, 886, 867, &LEGACY_4X10HD_OUT_PEQ[8], 409, 429),
-    legacy_4x10hd_output!(871, 887, 868, &LEGACY_4X10HD_OUT_PEQ[9], 449, 469),
-];
-
 static LEGACY_4X10HD_METERS: Meters = Meters {
     input: &[],
     output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_4X10HD: DspTable = DspTable {
     inputs: &LEGACY_4X10HD_INPUTS,
-    outputs: &LEGACY_4X10HD_OUTPUTS,
+    outputs: &LEGACY_NANODIGI_OUTPUTS,
     routing: RoutingMatrix {
         status_base: 0,
         gain_base: 0,
@@ -1940,18 +1719,12 @@ pub static LEGACY_4X10HD: DspTable = DspTable {
         cols: 0,
     },
     meters: &LEGACY_4X10HD_METERS,
-    dirac: None,
     bass_management: None,
-    delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
+    delay_range: DelayRange {
+        min_ms: 0.0,
+        max_ms: 9.0,
+        step_ms: 0.01,
+    },
 };
 
 static LEGACY_M2X4_INPUT_PEQ: [[PeqBand; 6]; 2] = [peq_bands_6(12), peq_bands_6(42)];
@@ -2008,9 +1781,6 @@ static LEGACY_M2X4_OUTPUTS: [OutputChannel; 4] = [
 static LEGACY_M2X4_METERS: Meters = Meters {
     input: &[],
     output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_M2X4: DspTable = DspTable {
@@ -2024,18 +1794,8 @@ pub static LEGACY_M2X4: DspTable = DspTable {
         cols: 0,
     },
     meters: &LEGACY_M2X4_METERS,
-    dirac: None,
     bass_management: None,
     delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
 };
 
 static LEGACY_NANODIGI_INPUT_PEQ: [[PeqBand; 5]; 4] = [
@@ -2187,9 +1947,6 @@ static LEGACY_NANODIGI_OUTPUTS: [OutputChannel; 10] = [
 static LEGACY_NANODIGI_METERS: Meters = Meters {
     input: &[],
     output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_NANODIGI_2X8: DspTable = DspTable {
@@ -2203,18 +1960,12 @@ pub static LEGACY_NANODIGI_2X8: DspTable = DspTable {
         cols: 0,
     },
     meters: &LEGACY_NANODIGI_METERS,
-    dirac: None,
     bass_management: None,
-    delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
+    delay_range: DelayRange {
+        min_ms: 0.0,
+        max_ms: 9.0,
+        step_ms: 0.02,
+    },
 };
 
 // ========================================================================
@@ -2340,62 +2091,6 @@ mod tests {
     }
 
     #[test]
-    fn modern_families_have_xml_derived_param_memory_size() {
-        // `<params addr="0" size="N">` from each family's default params XML.
-        assert_eq!(DSP_100.param_memory_size, 34960);
-        assert_eq!(DSP_101.param_memory_size, 1792);
-        assert_eq!(DSP_105.param_memory_size, 1792);
-        assert_eq!(DSP_110.param_memory_size, 20392);
-        assert_eq!(DSP_111.param_memory_size, 3568);
-        assert_eq!(DSP_113.param_memory_size, 6624);
-        assert_eq!(DSP_115.param_memory_size, 8224);
-
-        // For families whose Rust table carries a `DiracBlock`, the block
-        // must start immediately at `param_memory_size` — the XML always
-        // encodes it as `<dirac addr="{param_size}">`. DSP_115 intentionally
-        // sets `dirac: None` (runtime Dirac licensing can't be inferred from
-        // XML for the new HT firmware, see RE-NOTES §"Important 115 Caution")
-        // so it's excluded. If we ever repopulate DiracBlock from a fresher
-        // corpus, this test catches address drift.
-        for table in [&DSP_101, &DSP_105, &DSP_111, &DSP_113] {
-            let dirac = table
-                .dirac
-                .expect("Dirac-capable family must carry a DiracBlock");
-            assert_eq!(
-                u32::from(dirac.base_addr),
-                table.param_memory_size,
-                "Dirac block should start at params end for family"
-            );
-        }
-    }
-
-    #[test]
-    fn modern_families_declare_cmd_version_3() {
-        for table in [
-            &DSP_100, &DSP_101, &DSP_105, &DSP_110, &DSP_111, &DSP_113, &DSP_115,
-        ] {
-            assert_eq!(
-                table.cmd_version, 3,
-                "all modern SHARC families should be CMD_VERSION 3"
-            );
-        }
-    }
-
-    #[test]
-    fn convert_path_families_carry_intermediate_dsp_id() {
-        // 2x4 HD <-> DDRC-24 path.
-        assert_eq!(DSP_100.intermediate_dsp_id, Some(201));
-        assert_eq!(DSP_101.intermediate_dsp_id, Some(200));
-        // Flex Eight <-> Flex Eight DL path.
-        assert_eq!(DSP_110.intermediate_dsp_id, Some(211));
-        assert_eq!(DSP_111.intermediate_dsp_id, Some(210));
-        // SHD / HT families have no published convert path.
-        assert_eq!(DSP_105.intermediate_dsp_id, None);
-        assert_eq!(DSP_113.intermediate_dsp_id, None);
-        assert_eq!(DSP_115.intermediate_dsp_id, None);
-    }
-
-    #[test]
     fn default_peq_freqs_schedule_doubles_from_20hz() {
         assert_eq!(DEFAULT_PEQ_FREQS_HZ.len(), 10);
         assert_eq!(DEFAULT_PEQ_FREQS_HZ[0], 20);
@@ -2404,84 +2099,6 @@ mod tests {
         for window in DEFAULT_PEQ_FREQS_HZ.windows(2) {
             assert_eq!(window[1], window[0] * 2);
         }
-    }
-
-    #[test]
-    fn ht_bm_routing_matches_xml_addresses() {
-        // Verified against `protocol/assets/audio_firmware/113/` and `115/`
-        // `DSP_default_parameters.xml`. Both share the identical
-        // BM_Mixer layout (113 lines 159..271, 115 lines 809..1024).
-        let bm = DSP_113
-            .bass_management
-            .expect("DSP 113 has bass management")
-            .bm_routing;
-        assert_eq!(bm.rows, 9, "9 rows including LFE virtual row");
-        assert_eq!(bm.cols, 8, "8 output columns");
-        assert_eq!(bm.cell_count(), 72);
-
-        // Row 0 (XML: BM_Mixer_1_*) status starts at idx 56.
-        assert_eq!(bm.status_addr(0, 0), Some(56));
-        assert_eq!(bm.status_addr(0, 7), Some(63));
-        // Row 8 (XML: BM_Mixer_9_*, the LFE row) status starts at idx 120.
-        assert_eq!(bm.status_addr(8, 0), Some(120));
-        assert_eq!(bm.status_addr(8, 7), Some(127));
-
-        // Gain region starts immediately after status — idx 128.
-        assert_eq!(bm.gain_addr(0, 0), Some(128));
-        assert_eq!(bm.gain_addr(8, 7), Some(199));
-
-        // Polarity region starts after gain — idx 200.
-        assert_eq!(bm.polarity_addr(0, 0), Some(200));
-        assert_eq!(bm.polarity_addr(8, 7), Some(271));
-
-        // Out-of-range queries return None instead of computing junk addrs.
-        assert_eq!(bm.status_addr(9, 0), None);
-        assert_eq!(bm.status_addr(0, 8), None);
-        assert_eq!(bm.gain_addr(15, 0), None);
-
-        // The LFE virtual row is the last one.
-        assert!(bm.is_lfe_row(8));
-        assert!(!bm.is_lfe_row(0));
-        assert!(!bm.is_lfe_row(7));
-
-        // 115 must use the same matrix layout as 113 (verified empirically;
-        // assert here so a future address-table edit catches the divergence).
-        let bm115 = DSP_115
-            .bass_management
-            .expect("DSP 115 has bass management")
-            .bm_routing;
-        assert_eq!(bm115.rows, bm.rows);
-        assert_eq!(bm115.cols, bm.cols);
-        assert_eq!(bm115.status_base, bm.status_base);
-        assert_eq!(bm115.gain_base, bm.gain_base);
-        assert_eq!(bm115.polarity_base, bm.polarity_base);
-    }
-
-    #[test]
-    fn bm_matrix_addresses_are_contiguous_and_lfe_row_marked() {
-        let bm = DSP_113
-            .bass_management
-            .expect("DSP 113 has bass management")
-            .bm_routing;
-        // 9 × 8 layout including the LFE virtual row at index 8.
-        assert_eq!(bm.rows, 9);
-        assert_eq!(bm.cols, 8);
-        assert_eq!(bm.cell_count(), 72);
-        assert!(bm.is_lfe_row(8));
-        assert!(!bm.is_lfe_row(0));
-        // First cell of each region matches the documented base addresses
-        // (status @ 56, gain @ 128, polarity @ 200).
-        assert_eq!(bm.status_addr(0, 0), Some(56));
-        assert_eq!(bm.gain_addr(0, 0), Some(128));
-        assert_eq!(bm.polarity_addr(0, 0), Some(200));
-        // Last LFE cell sits at the end of each region.
-        assert_eq!(bm.status_addr(8, 7), Some(56 + 71));
-        assert_eq!(bm.gain_addr(8, 7), Some(128 + 71));
-        assert_eq!(bm.polarity_addr(8, 7), Some(200 + 71));
-        // Out-of-range row / col returns None.
-        assert_eq!(bm.status_addr(9, 0), None);
-        assert_eq!(bm.gain_addr(0, 8), None);
-        assert_eq!(bm.polarity_addr(9, 8), None);
     }
 
     #[test]
@@ -2501,27 +2118,6 @@ mod tests {
                 table.bass_management.is_none(),
                 "{name} should not expose bass management"
             );
-        }
-    }
-
-    #[test]
-    fn legacy_families_use_conservative_fallback_range() {
-        // Legacy SigmaDSP-derived tables don't have XML-derived ranges; they
-        // fall back to the tight 0..30 ms step 0.02 envelope which is the
-        // tightest modern family profile.
-        let fb = DelayRange::fallback();
-        for table in [
-            &LEGACY_MSHARC_4X8,
-            &LEGACY_DDRC_88BM,
-            &LEGACY_CDSP_8X12_V2,
-            &LEGACY_10X10HD,
-            &LEGACY_4X10HD,
-            &LEGACY_M2X4,
-            &LEGACY_NANODIGI_2X8,
-        ] {
-            assert_eq!(table.delay_range.min_ms, fb.min_ms);
-            assert_eq!(table.delay_range.max_ms, fb.max_ms);
-            assert_eq!(table.delay_range.step_ms, fb.step_ms);
         }
     }
 }

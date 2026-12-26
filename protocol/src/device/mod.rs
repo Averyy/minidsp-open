@@ -80,6 +80,19 @@ impl DeviceProfile {
             .unwrap_or_else(DelayRange::fallback)
     }
 
+    /// `None` for a model without address tables, whose rate is a guess.
+    pub fn dsp_info(&self) -> Option<crate::status::DspInfo> {
+        let table = self.dsp_table?;
+        Some(crate::status::DspInfo {
+            sample_rate: self.sample_rate,
+            max_output_delay_ms: table
+                .outputs
+                .iter()
+                .any(|output| output.delay.is_some())
+                .then_some(table.delay_range.max_ms),
+        })
+    }
+
     /// Clamp `delay_ms` into the family's supported delay range. NaN and
     /// infinity are forced to the minimum.
     pub fn clamp_delay_ms(&self, delay_ms: f32) -> f32 {
@@ -118,6 +131,21 @@ mod tests {
         assert_eq!(p.delay_ms_to_samples(f32::NAN), 0);
         // +Infinity clamps to max.
         assert_eq!(p.delay_ms_to_samples(f32::INFINITY), 7680);
+    }
+
+    #[test]
+    fn dsp_info_tells_the_96_and_48_khz_2x4_hd_apart() {
+        let hd = identify(10, 100).dsp_info().unwrap();
+        assert_eq!(
+            (hd.sample_rate, hd.max_output_delay_ms),
+            (96_000, Some(80.0))
+        );
+        let ddrc = identify(10, 101).dsp_info().unwrap();
+        assert_eq!(
+            (ddrc.sample_rate, ddrc.max_output_delay_ms),
+            (48_000, Some(30.0))
+        );
+        assert_eq!(identify(250, 250).dsp_info(), None);
     }
 
     #[test]

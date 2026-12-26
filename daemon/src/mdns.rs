@@ -1,4 +1,4 @@
-//! mDNS service advertisement — `_http._tcp.local.` for local network discovery.
+//! mDNS service advertisement for local network discovery.
 //!
 //! Advertises the daemon as a Wi-DG-style HTTP service so Device Console, web
 //! browsers, and other zero-config clients can reach `http://minidsp.local/`
@@ -10,10 +10,10 @@ use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-const SERVICE_TYPE: &str = "_http._tcp.local.";
+const SERVICE_TYPES: [&str; 2] = ["_http._tcp.local.", "_minidsp._tcp.local."];
 const HOSTNAME: &str = "minidsp";
 
-/// Register the daemon's HTTP API as an `_http._tcp` mDNS service.
+/// Register the HTTP API as `_http._tcp` and `_minidsp._tcp`.
 ///
 /// `instance_suffix` is an optional disambiguator appended to the instance
 /// name so multiple daemons on one LAN can coexist in the service browser.
@@ -65,18 +65,21 @@ pub fn advertise(
         mdns.enable_interface(IfKind::Addr(bind))?;
     }
 
-    let service = ServiceInfo::new(
-        SERVICE_TYPE,
-        &instance_name,
-        &format!("{HOSTNAME}.local."),
-        &ipv4s[..],
-        port,
-        properties,
-    )?
-    .enable_addr_auto();
-
-    mdns.register(service)?;
-    tracing::info!("mDNS: advertising {instance_name} as {HOSTNAME}.local:{port} ({SERVICE_TYPE})");
+    for service_type in SERVICE_TYPES {
+        let service = ServiceInfo::new(
+            service_type,
+            &instance_name,
+            &format!("{HOSTNAME}.local."),
+            &ipv4s[..],
+            port,
+            properties.clone(),
+        )?
+        .enable_addr_auto();
+        mdns.register(service)?;
+        tracing::info!(
+            "mDNS: advertising {instance_name} as {HOSTNAME}.local:{port} ({service_type})"
+        );
+    }
 
     Ok(Some(mdns))
 }

@@ -1,11 +1,9 @@
 //! Auto-updater: downloads ezBEQ data from GitHub Pages to LittleFS.
 //!
-//! On boot (after WiFi connects), checks manifest.json for new versions.
+//! After WiFi connects, checks version.txt, then manifest.json when it is newer.
 //! Downloads catalogue.bin (biquad index) and UI files in 4KB streaming chunks.
 //! Tracks installed version in NVS to skip redundant downloads.
 //! Owns the background scheduling policy for periodic update checks.
-
-#![allow(dead_code)] // Public API — used by main.rs and future modules
 
 #[path = "bundle_update.rs"]
 mod bundle;
@@ -33,6 +31,11 @@ const NVS_BASE_URL_KEY: &str = "base_url";
 const DOWNLOAD_CHUNK: usize = 4096;
 const UPDATER_THREAD_STACK_BYTES: usize = 12 * 1024;
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+static LAST_CHECK_FAILED: AtomicBool = AtomicBool::new(false);
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
+const SCHEDULE_POLL: Duration = Duration::from_secs(60);
+const MAX_MANIFEST_BYTES: usize = 32 * 1024;
 
 /// Cooldown between user-triggered refreshes so repeated 404s on a missing
 /// GitHub Pages manifest don't burn TLS handshakes on every page load.
@@ -133,20 +136,10 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
         }
     }
     let installed = storage_installed;
-    let has_catalogue = has_catalogue_data();
 
     let remote_version = match fetch_remote_version(&base_url) {
         Ok(version) => version,
-        Err(err) => {
-            if should_keep_installed_data(installed.as_deref(), has_catalogue) {
-                info!(
-                    "catalogue update unavailable at {base_url}: {err}; keeping installed {}",
-                    installed.as_deref().unwrap_or("(unknown)")
-                );
-                return UpdateResult::Current;
-            }
-            return UpdateResult::Error(format!("version fetch: {err}"));
-        }
+        Err(err) => return UpdateResult::Error(format!("version fetch: {err}")),
     };
 
     if !remote_version_requires_update(installed.as_deref(), &remote_version) {
@@ -189,7 +182,7 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
     let _led = crate::led::begin_background_update();
 
     // Two current bundles exceed the storage partition, so files are replaced
-    // one at a time. The durable journal prevents a partial bundle from ever
+    // in groups. The durable journal prevents a partial bundle from ever
     // appearing current.
     if !manifest.files.contains_key("catalogue.bin") || new_version.trim().is_empty() {
         return UpdateResult::Error("manifest has no catalogue or version".into());
@@ -236,13 +229,6 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
         Ok(plan) => plan,
         Err(e) => return UpdateResult::Error(e),
     };
-    let delete_before_download = plan.delete_before_download;
-    if delete_before_download {
-        warn!(
-            "not enough space to keep old files during the update ({} bytes free); replacing in place",
-            available
-        );
-    }
     if let Err(e) = bundle::begin(std::path::Path::new(&root)) {
         return UpdateResult::Error(format!("begin bundle update: {e}"));
     }
@@ -250,20 +236,36 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
     // Retain obsolete assets until commit so the currently published UI can
     // still load them. The planner accounts only for pending replacements.
     let mut downloaded = 0;
-    for index in plan.order {
-        let (filename, info) = pending[index];
-        if delete_before_download {
-            let _ = std::fs::remove_file(storage::full_path(filename));
-        }
-        match download_file(&base_url, filename, info) {
-            Ok(()) => {
-                info!("  downloaded {filename} ({} bytes)", info.size);
-                downloaded += 1;
+    for step in plan {
+        let result = match step {
+            bundle::Step::Delete(index) => {
+                let path = storage::full_path(pending[index].0);
+                if let Err(e) = std::fs::remove_file(&path) {
+                    warn!("could not free {path} before downloading: {e}");
+                }
+                Ok(())
             }
-            Err(e) => {
-                error!("  failed to download {filename}: {e}");
-                return UpdateResult::Error(format!("download {filename}: {e}"));
+            bundle::Step::Download(index) => {
+                let (filename, info) = pending[index];
+                download_file(&base_url, filename, info)
+                    .map(|()| {
+                        info!("  downloaded {filename} ({} bytes)", info.size);
+                        downloaded += 1;
+                    })
+                    .map_err(|e| format!("download {filename}: {e}"))
             }
+            bundle::Step::Publish(index) => {
+                let filename = pending[index].0;
+                bundle::publish(std::path::Path::new(&storage::full_path(filename)))
+                    .map_err(|e| format!("publish {filename}: {e}"))
+            }
+        };
+        if let Err(e) = result {
+            error!("  {e}");
+            if let Err(e) = bundle::discard_downloads(std::path::Path::new(&root)) {
+                warn!("remove unpublished downloads: {e}");
+            }
+            return UpdateResult::Error(e);
         }
     }
 
@@ -284,7 +286,7 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
         warn!("failed to save version to NVS: {e}");
     }
     // Open ezBEQ pages learn of the new catalogue from the levels worker.
-    crate::http_server::refresh_catalogue_meta();
+    crate::http::refresh_catalogue_meta();
 
     UpdateResult::Updated {
         version: new_version,
@@ -301,8 +303,13 @@ pub fn try_check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> U
         }
     };
 
+    UpdateAttempt::Completed(check_and_record(nvs))
+}
+
+fn check_and_record(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> UpdateResult {
     let result = check_and_update(nvs);
-    UpdateAttempt::Completed(result)
+    LAST_CHECK_FAILED.store(matches!(result, UpdateResult::Error(_)), Ordering::Release);
+    result
 }
 
 /// Return whether an update check is currently running.
@@ -337,7 +344,7 @@ pub fn trigger_background_refresh(
         .spawn(move || {
             info!("starting background catalogue refresh: {reason}");
             let _guard = guard;
-            log_update_result(check_and_update(&nvs));
+            log_update_result(check_and_record(&nvs));
         }) {
         Ok(_) => {
             // Only mark the cooldown consumed once the refresh thread actually
@@ -364,9 +371,28 @@ pub fn start_background_updater(
             // Wait for WiFi to stabilize before hitting the network.
             std::thread::sleep(INITIAL_CHECK_DELAY);
 
+            let mut retry_delay = FIRST_RETRY_DELAY;
             loop {
                 run_scheduled_check(&nvs);
-                std::thread::sleep(PERIODIC_CHECK_INTERVAL);
+                let checked = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(SCHEDULE_POLL);
+                    let failed = LAST_CHECK_FAILED.load(Ordering::Acquire);
+                    if !failed {
+                        retry_delay = FIRST_RETRY_DELAY;
+                    }
+                    let due = if failed {
+                        retry_delay
+                    } else {
+                        PERIODIC_CHECK_INTERVAL
+                    };
+                    if checked.elapsed() >= due {
+                        if failed {
+                            retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+                        }
+                        break;
+                    }
+                }
             }
         })
         .map(|_| ())
@@ -379,10 +405,6 @@ fn run_scheduled_check(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) {
         }
         UpdateAttempt::Completed(result) => log_update_result(result),
     }
-}
-
-fn should_keep_installed_data(installed: Option<&str>, has_catalogue_data: bool) -> bool {
-    installed.is_some() && has_catalogue_data
 }
 
 fn log_update_result(result: UpdateResult) {
@@ -403,7 +425,7 @@ fn log_update_result(result: UpdateResult) {
 /// Fetch and parse the manifest.json.
 fn fetch_manifest(base_url: &str) -> Result<Manifest, Box<dyn std::error::Error>> {
     let url = format!("{base_url}/manifest.json");
-    let body = fetch_to_memory(&url, 8192)?;
+    let body = fetch_to_memory(&url, MAX_MANIFEST_BYTES)?;
     let manifest: Manifest = serde_json::from_slice(&body)?;
     Ok(manifest)
 }
@@ -419,8 +441,8 @@ fn fetch_remote_version(base_url: &str) -> Result<String, Box<dyn std::error::Er
     Ok(trimmed.to_string())
 }
 
-/// Download a file from the catalogue server directly to LittleFS in chunks.
-/// Verifies SHA-256 integrity after download; deletes corrupted files.
+/// Download a file from the catalogue server directly to LittleFS in chunks,
+/// as `<name>.part` for `bundle::publish`. Verifies size and SHA-256.
 fn download_file(
     base_url: &str,
     filename: &str,
@@ -484,13 +506,10 @@ fn download_file(
         Ok(())
     })();
 
-    if let Err(err) = result {
+    if result.is_err() {
         let _ = std::fs::remove_file(&temp_path);
-        return Err(err);
     }
-
-    std::fs::rename(&temp_path, &path)?;
-    Ok(())
+    result
 }
 
 /// True if `path` already holds exactly the file `info` describes.
@@ -673,13 +692,6 @@ mod tests {
         };
 
         assert_eq!(manifest.combined_version(), "2026.04.13");
-    }
-
-    #[test]
-    fn keep_installed_data_requires_version_and_catalogue() {
-        assert!(should_keep_installed_data(Some("2026.04.13"), true));
-        assert!(!should_keep_installed_data(Some("2026.04.13"), false));
-        assert!(!should_keep_installed_data(None, true));
     }
 
     #[test]

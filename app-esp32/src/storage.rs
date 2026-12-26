@@ -3,8 +3,6 @@
 //! Mounts the "storage" partition at `/data` via ESP-IDF VFS.
 //! After mounting, all file I/O uses standard `std::fs`.
 
-#![allow(dead_code)] // Public API — used by upcoming ezBEQ modules
-
 use esp_idf_svc::sys;
 use log::info;
 use std::ffi::CString;
@@ -84,16 +82,6 @@ pub fn file_exists(path: &str) -> bool {
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
     let full = format!("{MOUNT_POINT}/{path}");
     std::fs::read(&full).ok()
-}
-
-/// Write a file to the data partition, creating parent directories as needed.
-pub fn write_file(path: &str, data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    let full = format!("{MOUNT_POINT}/{path}");
-    if let Some(parent) = std::path::Path::new(&full).parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&full, data)?;
-    Ok(())
 }
 
 /// Full path on the VFS for a relative path within the data partition.

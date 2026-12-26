@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WiFi setup · miniDSP-Open</title>
+<style>
+:root{color-scheme:light;--bg:#f7f6f1;--ink:#20211e;--dim:#565952;--rule:#d2d3cb;--edge:#878980;--field:#fff;--hot:#ae3e10;--on:#fff;--ok:#176a50;--err:#aa3026}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#141513;--ink:#efeee7;--dim:#adb0a6;--rule:#363832;--edge:#70746b;--field:#1e201c;--hot:#ff9160;--on:#221710;--ok:#7ad5ac;--err:#ff998e}}
+*{box-sizing:border-box}
+body{margin:auto;padding:0 clamp(1rem,5vw,3rem) 3rem;background:var(--bg);color:var(--ink);font:1rem/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;border-bottom:1px solid var(--rule)}
+.brand{display:flex;align-items:center;gap:.6rem;font-size:1.16rem;font-weight:670;letter-spacing:-.04em;padding:1.35rem 0}
+.brand svg{width:1.7rem;flex:none;fill:var(--hot)}
+h1,h2,p,dl,dd{margin:0}
+h1{font-size:clamp(1.75rem,5vw,2.25rem);line-height:1.15;letter-spacing:-.045em;font-weight:600}
+a{color:var(--hot);text-underline-offset:.2em}
+:focus-visible{outline:3px solid var(--hot);outline-offset:3px}
+input,button{width:100%;min-width:0;min-height:3.15rem;border-radius:.45rem;border:1px solid var(--edge);font:inherit;color:inherit;padding:.65rem .8rem;background:var(--field)}
+input{margin-top:.4rem;accent-color:var(--hot)}
+button{cursor:pointer;border-color:transparent;color:var(--on);background:var(--hot);font-weight:650}
+button:disabled{background:var(--rule);color:var(--dim);cursor:default}
+button:enabled:hover{filter:brightness(1.06)}
+label{font-size:.94rem;font-weight:550}
+label input{font-size:1rem;font-weight:400}
+.pass{position:relative;margin-top:.4rem}
+.pass input{margin:0;display:block;padding-right:4.5rem}
+.pass button{position:absolute;bottom:0;right:0;min-height:100%;width:4.3rem;font-size:.9rem;color:var(--hot);background:none;padding:.25rem}
+summary{display:flex;align-items:center;justify-content:space-between;gap:.5rem;cursor:pointer;list-style:none;font-weight:560;min-height:3.6rem;border-top:1px solid var(--rule)}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"";width:.5rem;height:.5rem;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);margin:0 .4rem .25rem;flex:none}
+details[open]>summary:after{transform:rotate(225deg);margin-top:.45rem}
+body{max-width:35rem}
+main{margin-top:2rem}
+p{color:var(--dim);margin:.55rem 0 1rem}
+#nets label,#switch{display:flex;align-items:center;gap:min(3vw,.75rem);min-height:3.55rem;cursor:pointer;border-top:1px solid var(--rule);font-size:1rem}
+#nets span{flex:1;white-space:pre-wrap}
+#nets svg{width:min(6vw,1.25rem);height:min(6vw,1.25rem);flex:none;fill:none;stroke:currentColor;stroke-width:1.8}
+#nets input{width:min(6vw,1.25rem);height:min(6vw,1.25rem);min-height:0;margin:0;flex:none}
+#nets label:has(:checked){color:var(--hot)}
+#switch{color:var(--hot);border-bottom:1px solid var(--rule)}
+#switch svg{width:1.25rem;stroke:currentColor;stroke-width:2;flex:none}
+#switch span:last-child,#other:checked+label span:first-of-type{display:none}
+#other:checked+label span:last-child{display:inline}
+#other:checked+label svg{transform:rotate(45deg)}
+#other{position:absolute;width:1px;min-height:0;height:1px;padding:0;opacity:0}
+#other:focus-visible+label{outline:3px solid var(--hot)}
+#manual,#other:checked~#known,#nets:empty~#known,#nets:empty~#other,#nets:empty~#switch,#none{display:none}
+#nets:has(+ :checked),main:has(#nets:empty) #choose{display:none}
+#other:checked~#manual,#nets:empty~#manual,#nets:empty~#none{display:block}
+form,details{margin-top:1.5rem}
+details{margin-bottom:1rem}
+#ssid{margin-bottom:1rem}
+</style></head>
+<body><header><div class="brand"><svg viewBox="0 0 28 26" aria-hidden="true"><path d="M0 9h4v8H0zm6-5h4v18H6zm6-4h4v26h-4zm6 6h4v14h-4zm6 4h4v6h-4z"/></svg>miniDSP-Open</div></header>
+<main><h1>WiFi setup</h1>
+<p id="choose">Choose a network for the board.</p>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<g id="lock"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></g>
+<g id="open"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0"/></g>
+<path id="weak" d="M9 16q3-3 6 0M11 19h2"/>
+<g id="fair"><use href="#weak"/><path d="M5 12q7-6 14 0"/></g>
+<g id="strong"><use href="#fair"/><path d="M2 8q10-9 20 0"/></g>
+</svg>
+<!-- <label><input type="radio" name="ssid" form="known" value="Studio" required><span>Studio</span><svg viewBox="0 0 24 24" role="img" aria-label="Secured"><use href="#lock"/></svg><svg viewBox="0 0 24 24" role="img" aria-label="Strong signal"><use href="#strong"/></svg></label> -->
+<div id="nets">{{networks}}</div>
+<input id="other" type="checkbox"><label id="switch" for="other"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10h16M10 2v16"/></svg><span>Another network</span><span>Choose from list</span></label>
+<p id="none">No networks found. Enter the name below.</p>
+<form id="known" method="POST" action="/api/wifi/connect">
+<label for="password">WiFi password</label>
+<div class="pass"><input id="password" name="password" type="password" autocomplete="off"></div>
+<details><summary>Device password (optional)</summary>
+<p>On first setup, limit access to people with this password.</p>
+<label for="board-password">New device password</label>
+<div class="pass"><input id="board-password" name="board_password" type="password" autocomplete="new-password"></div>
+</details>
+<button type="submit">Connect</button>
+</form>
+<form id="manual" method="POST" action="/api/wifi/connect">
+<label for="ssid">Network name</label>
+<input id="ssid" name="ssid" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+<label for="password-other">WiFi password</label>
+<div class="pass"><input id="password-other" name="password" type="password" autocomplete="off"></div>
+<details><summary>Device password (optional)</summary>
+<p>On first setup, limit access to people with this password.</p>
+<label for="board-password-other">New device password</label>
+<div class="pass"><input id="board-password-other" name="board_password" type="password" autocomplete="new-password"></div>
+</details>
+<button type="submit">Connect</button>
+</form>
+</main><script>
+for(const input of document.querySelectorAll('[type=password]')){
+  const b=document.createElement('button');
+  b.type='button';
+  function caption(label) {
+    b.textContent=label;
+    b.setAttribute('aria-label',label+' '+input.labels[0].textContent);
+  }
+  caption('Show');
+  b.setAttribute('aria-controls',input.id);
+  b.onclick=()=>{
+    const show=input.type==='password';
+    input.type=show?'text':'password';
+    caption(show?'Hide':'Show');
+  };
+  input.after(b);
+}
+</script></body></html>

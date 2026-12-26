@@ -1,6 +1,6 @@
 //! Browser-origin policy shared by the blocking and async HTTP servers.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Native clients omit Origin. Browser requests pass when their origin is a
 /// local UI, an IP-literal origin addresses the same IP literal, or the origin
@@ -30,7 +30,7 @@ pub fn origin_allowed(origin: Option<&str>, host: Option<&str>, configured: Opti
         return true;
     }
     match origin_host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) if ip.is_loopback() || ip.is_private() || ip.is_link_local() => true,
+        Ok(IpAddr::V4(ip)) if local_ipv4(ip) => true,
         Ok(IpAddr::V6(ip)) if local_ipv6(ip) => true,
         // Any IP literal may talk to itself: no DNS, so no rebinding.
         Ok(origin_ip) => host
@@ -62,13 +62,19 @@ fn local_name(host: &str) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
+/// Private ranges plus 100.64.0.0/10, which Tailscale gives its devices.
+fn local_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+}
+
 fn local_ipv6(ip: Ipv6Addr) -> bool {
     ip.is_loopback()
         || ip.segments()[0] & 0xfe00 == 0xfc00
         || ip.segments()[0] & 0xffc0 == 0xfe80
-        || ip
-            .to_ipv4_mapped()
-            .is_some_and(|ip| ip.is_loopback() || ip.is_private() || ip.is_link_local())
+        || ip.to_ipv4_mapped().is_some_and(local_ipv4)
 }
 
 fn parse_authority(authority: &str, default_port: u16) -> Option<(&str, u16)> {
@@ -199,6 +205,8 @@ mod tests {
             "172.31.255.255",
             "192.168.0.1",
             "169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
             "[::1]",
             "[fc00::1]",
             "[fdff::1]",
@@ -226,6 +234,8 @@ mod tests {
             "http://board.local.evil.example",
             "http://192.168.1.1.evil.example",
             "http://172.32.0.1",
+            "http://100.63.255.255",
+            "http://100.128.0.1",
             "http://8.8.8.8",
             "http://[2001:db8::1]",
             "http://[fec0::1]",

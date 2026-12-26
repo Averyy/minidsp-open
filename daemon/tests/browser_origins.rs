@@ -19,7 +19,9 @@ impl axum::serve::Listener for MemoryListener {
 }
 
 async fn request(configured: Option<&str>, method: &str, path: &str, headers: &str) -> String {
-    let app = routes::router_with_origins(Arc::new(DaemonState::new()), configured).unwrap();
+    let folder = std::env::temp_dir().join(format!("minidsp-origins-{}", std::process::id()));
+    let state = DaemonState::with_cache_path(folder.join("shadow-cache.json"));
+    let app = routes::router_with_origins(Arc::new(state), configured).unwrap();
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         axum::serve(MemoryListener(receiver), app).await.unwrap();

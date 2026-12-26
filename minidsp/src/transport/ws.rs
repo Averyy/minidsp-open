@@ -4,7 +4,7 @@
 //! HTTP+WS on port 5380 and Unix socket. This transport upgrades to WebSocket
 //! and sends/receives binary MiniDSP protocol frames.
 
-use super::{Transport, TransportError};
+use super::{ReconnectFuture, Transport, TransportError};
 use futures_util::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
 use minidsp_protocol::packet;
 use std::future::Future;
@@ -14,6 +14,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 type WsStream = WebSocketStream<Box<dyn AsyncRw>>;
 type SharedWsSink = Arc<Mutex<SplitSink<WsStream, Message>>>;
@@ -25,6 +27,7 @@ pub struct WsTransport {
     sink: SharedWsSink,
     stream: SharedWsStream,
     url: String,
+    authorization: Option<String>,
 }
 
 /// Helper trait alias for async read+write+send+unpin.
@@ -71,22 +74,25 @@ impl WsTransport {
 
         let stripped = ws_url.trim_start_matches("ws://");
         let host_port = stripped.split('/').next().unwrap_or(stripped);
-        let tcp_stream = tokio::net::TcpStream::connect(host_port)
-            .await
-            .map_err(|e| TransportError::Io(format!("TCP connect to {host_port}: {e}")))?;
-
         let request = handshake_request(&ws_url, authorization)?;
-
-        let boxed: Box<dyn AsyncRw> = Box::new(tcp_stream);
-        let (ws_stream, _) = tokio_tungstenite::client_async(request, boxed)
-            .await
-            .map_err(|e| TransportError::Io(format!("WebSocket upgrade: {e}")))?;
+        let (ws_stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let tcp_stream = tokio::net::TcpStream::connect(host_port)
+                .await
+                .map_err(|e| TransportError::Io(format!("TCP connect to {host_port}: {e}")))?;
+            let boxed: Box<dyn AsyncRw> = Box::new(tcp_stream);
+            tokio_tungstenite::client_async(request, boxed)
+                .await
+                .map_err(|e| TransportError::Io(format!("WebSocket upgrade: {e}")))
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)??;
 
         let (sink, stream) = ws_stream.split();
         Ok(Self {
             sink: Arc::new(Mutex::new(sink)),
             stream: Arc::new(Mutex::new(stream)),
             url: ws_url,
+            authorization: authorization.map(str::to_owned),
         })
     }
 
@@ -115,6 +121,7 @@ impl WsTransport {
             sink: Arc::new(Mutex::new(sink)),
             stream: Arc::new(Mutex::new(stream)),
             url: format!("ws+unix:{path}/devices/{device_id}/ws"),
+            authorization: None,
         })
     }
 }
@@ -230,6 +237,18 @@ impl Transport for WsTransport {
                 .await
                 .map_err(map_ws_error)?;
             Ok(())
+        })
+    }
+
+    fn reconnect(&self, _: Option<u32>) -> ReconnectFuture<'_> {
+        Box::pin(async move {
+            let _ = self.close().await;
+            match &self.authorization {
+                Some(authorization) => Ok(Box::new(
+                    Self::connect_authenticated(&self.url, 0, Some(authorization)).await?,
+                ) as Box<dyn Transport>),
+                None => crate::queue::open_transport(&self.url).await,
+            }
         })
     }
 

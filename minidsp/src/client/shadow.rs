@@ -1,85 +1,8 @@
 use super::*;
 use minidsp_protocol::shadow::{
-    parse_raw_bypass_filter, parse_raw_linked_selector_write, parse_raw_selector_write,
-    parse_raw_write_biquad,
+    parse_raw_bypass_filter, parse_raw_dsp_write_addr, parse_raw_linked_selector_write,
+    parse_raw_selector_write, parse_raw_write_biquad,
 };
-
-type CommandBatch = Vec<Vec<u8>>;
-type MeasurementRestoreBatches = (CommandBatch, CommandBatch, CommandBatch);
-
-pub(super) async fn execute_peq_batch(
-    queue: &Arc<CommandQueue>,
-    dialect: &minidsp_protocol::dialect::Dialect,
-    peq_shadow: &Arc<Mutex<HashMap<u16, PeqShadow>>>,
-    bands: &[(u16, [f32; 5], bool)],
-) -> Result<(), ClientError> {
-    let mut phase1_cmds = Vec::with_capacity(bands.len());
-    for &(addr, _, _) in bands {
-        phase1_cmds.push(commands::bypass_filter(addr, true, dialect));
-    }
-    ensure_write_batch(
-        queue.execute_batch(phase1_cmds, Priority::Critical).await?,
-        "set peq bypass before batch write",
-    )?;
-
-    let mut phase2_cmds = Vec::with_capacity(bands.len());
-    for &(addr, ref coeffs, _) in bands {
-        phase2_cmds.push(commands::write_biquad(addr, coeffs, dialect));
-    }
-    ensure_write_batch(
-        queue.execute_batch(phase2_cmds, Priority::Critical).await?,
-        "write peq batch coefficients",
-    )?;
-
-    let mut phase3_cmds = Vec::with_capacity(bands.len());
-    for &(addr, _, bypass) in bands {
-        phase3_cmds.push(commands::bypass_filter(addr, bypass, dialect));
-    }
-    ensure_write_batch(
-        queue.execute_batch(phase3_cmds, Priority::Critical).await?,
-        "restore peq bypass after batch write",
-    )?;
-
-    let mut shadow = peq_shadow.lock().await;
-    for &(addr, coeffs, bypass) in bands {
-        shadow.insert(addr, PeqShadow { coeffs, bypass });
-    }
-
-    Ok(())
-}
-
-pub(super) fn build_measurement_restore_batches(
-    current_shadow: &HashMap<u16, PeqShadow>,
-    saved: &[(u16, [f32; 5], bool)],
-    dialect: &minidsp_protocol::dialect::Dialect,
-) -> MeasurementRestoreBatches {
-    let mut phase1_cmds = Vec::new();
-    let mut phase2_cmds = Vec::new();
-    let mut phase3_cmds = Vec::new();
-
-    for &(addr, coeffs, bypass) in saved {
-        let current = current_shadow.get(&addr).copied();
-        let coeffs_changed = current
-            .map(|shadow| shadow.coeffs != coeffs)
-            .unwrap_or(true);
-        let bypass_changed = current
-            .map(|shadow| shadow.bypass != bypass)
-            .unwrap_or(true);
-
-        if coeffs_changed {
-            if !current.map(|shadow| shadow.bypass).unwrap_or(false) {
-                phase1_cmds.push(commands::bypass_filter(addr, true, dialect));
-            }
-            phase2_cmds.push(commands::write_biquad(addr, &coeffs, dialect));
-        }
-
-        if coeffs_changed || bypass_changed {
-            phase3_cmds.push(commands::bypass_filter(addr, bypass, dialect));
-        }
-    }
-
-    (phase1_cmds, phase2_cmds, phase3_cmds)
-}
 
 pub(super) fn ensure_write_batch(
     responses: Vec<Response>,
@@ -91,16 +14,18 @@ pub(super) fn ensure_write_batch(
     Ok(())
 }
 
-pub(super) async fn apply_peq_shadow_bypass(
-    peq_shadow: &Arc<Mutex<HashMap<u16, PeqShadow>>>,
-    bands: &[(u16, [f32; 5], bool)],
-    bypass: bool,
-) {
-    let mut shadow = peq_shadow.lock().await;
-    for &(addr, _, _) in bands {
-        if let Some(entry) = shadow.get_mut(&addr) {
-            entry.bypass = bypass;
-        }
+/// The other destinations of a `[0x30][0x80 + count][addr][linked...][word]`
+/// write.
+fn linked_addresses(payload: &[u8]) -> Vec<u16> {
+    match payload {
+        [commands::CMD_WRITE_BIQUAD, ctrl, _, _, rest @ ..] if *ctrl > 0x80 => rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(usize::from(ctrl - 0x80))
+            .map(|&addr| u16::from_be_bytes(addr))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -133,7 +58,7 @@ pub(super) async fn mirror_raw_command_to_shadow<F>(
         return;
     }
 
-    if let Some((addr, bypass)) = parse_raw_bypass_filter(payload) {
+    if let Some((addr, bypass)) = parse_raw_bypass_filter(payload, dialect) {
         let mut shadow = peq_shadow.lock().await;
         if let Some(entry) = shadow.get_mut(&addr) {
             entry.bypass = bypass;
@@ -144,10 +69,12 @@ pub(super) async fn mirror_raw_command_to_shadow<F>(
     if let Some((addr, value)) = parse_raw_selector_write(payload, dialect)
         .or_else(|| parse_raw_linked_selector_write(payload, dialect))
     {
-        if prefer_scalar_shadow_for_addr(addr) {
-            scalar_shadow.lock().await.insert(addr, value as u32);
-        } else {
-            selector_shadow.lock().await.insert(addr, value);
+        for addr in std::iter::once(addr).chain(linked_addresses(payload)) {
+            if prefer_scalar_shadow_for_addr(addr) {
+                scalar_shadow.lock().await.insert(addr, value as u32);
+            } else {
+                selector_shadow.lock().await.insert(addr, value);
+            }
         }
         return;
     }
@@ -162,7 +89,37 @@ pub(super) async fn mirror_raw_command_to_shadow<F>(
     }
 }
 
+fn restore_saved_scalars(scalars: &mut HashMap<u16, u32>, volatile: &HashMap<u16, Option<u32>>) {
+    for (&addr, saved) in volatile {
+        match saved {
+            Some(raw) => scalars.insert(addr, *raw),
+            None => scalars.remove(&addr),
+        };
+    }
+}
+
 impl MiniDspClient {
+    /// Record a scalar the device acknowledged. `saved` is false for a value
+    /// that only lives in the device's RAM.
+    pub(super) async fn note_scalar_write(&self, addr: u16, raw: u32, saved: bool) {
+        let previous = self.scalar_shadow.lock().await.insert(addr, raw);
+        let mut volatile = self.volatile_scalars.lock().await;
+        if saved {
+            volatile.remove(&addr);
+        } else {
+            volatile.entry(addr).or_insert(previous);
+        }
+        drop(volatile);
+        self.scalar_readback_known.lock().await.insert(addr);
+    }
+
+    /// A reload, restart or preset switch brings the saved values back.
+    pub(super) async fn forget_volatile_scalars(&self) {
+        let volatile = std::mem::take(&mut *self.volatile_scalars.lock().await);
+        restore_saved_scalars(&mut *self.scalar_shadow.lock().await, &volatile);
+    }
+
+    /// The active preset as saved on the device, without RAM-only values.
     async fn capture_active_shadow(&self) -> PresetShadowState {
         let peq = self
             .peq_shadow
@@ -180,7 +137,8 @@ impl MiniDspClient {
             })
             .collect();
         let selector = self.selector_shadow.lock().await.clone();
-        let scalar = self.scalar_shadow.lock().await.clone();
+        let mut scalar = self.scalar_shadow.lock().await.clone();
+        restore_saved_scalars(&mut scalar, &*self.volatile_scalars.lock().await);
         let fir_blocks = self.fir_shadow.lock().await.clone();
         PresetShadowState {
             peq,
@@ -193,6 +151,7 @@ impl MiniDspClient {
     async fn apply_active_shadow_snapshot(&self, snapshot: Option<PresetShadowState>) {
         // Older persisted shadows include seeded identities without provenance.
         self.invalidate_readback_knowledge().await;
+        self.volatile_scalars.lock().await.clear();
         {
             let mut peq_shadow = self.peq_shadow.lock().await;
             *peq_shadow = build_peq_shadow(&self.profile);
@@ -241,7 +200,14 @@ impl MiniDspClient {
         }
     }
 
-    pub(super) async fn update_active_preset(&self, preset: u8) {
+    /// `sequence` orders status answers whose callers may run out of order: an
+    /// older one must not switch the preset back.
+    pub(super) async fn update_active_preset(&self, preset: u8, sequence: u64) {
+        let mut seen = self.status_sequence.lock().await;
+        if sequence < *seen {
+            return;
+        }
+        *seen = sequence;
         let previous = {
             let mut active_preset = self.active_preset.lock().await;
             if *active_preset == Some(preset) {
@@ -254,6 +220,7 @@ impl MiniDspClient {
 
         if let Some(previous) = previous {
             self.queue.invalidate_snapshot_context();
+            self.forget_volatile_scalars().await;
             let skip_capture = {
                 self.skip_trusted_shadow_capture_once
                     .lock()
@@ -318,11 +285,6 @@ impl MiniDspClient {
         }
     }
 
-    /// Drop trust without marking the preset's contents uncertain.
-    pub(crate) async fn untrust_snapshot(&self, preset: u8) {
-        self.trusted_snapshot_presets.lock().await.remove(&preset);
-    }
-
     /// The preset's stored contents are uncertain: drop its trust and keep the
     /// token and default-image paths from vouching for it.
     pub(crate) async fn revoke_snapshot_trust(&self, preset: u8) {
@@ -353,10 +315,11 @@ impl MiniDspClient {
     /// Reconnection can replace volatile state without changing the preset number.
     pub(super) async fn synchronize_readback_epoch(&self) -> u64 {
         let mut observed = self.readback_epoch.lock().await;
-        let current = self.queue.reconnect_epoch();
+        let current = self.queue.volatile_epoch();
         // Stored presets survive a reconnect, so snapshot trust stays; only
         // this session's acknowledged-field knowledge is lost.
         if *observed != current {
+            self.forget_volatile_scalars().await;
             self.invalidate_readback_knowledge().await;
             *observed = current;
         }
@@ -384,7 +347,7 @@ impl MiniDspClient {
                 .or_default()
                 .0 = false;
         }
-        if let Some((addr, _)) = parse_raw_bypass_filter(payload) {
+        if let Some((addr, _)) = parse_raw_bypass_filter(payload, &self.profile.dialect) {
             self.peq_readback_known
                 .lock()
                 .await
@@ -397,31 +360,18 @@ impl MiniDspClient {
         {
             self.scalar_readback_known.lock().await.remove(&addr);
             self.selector_readback_known.lock().await.remove(&addr);
-        } else if payload.first().copied() == Some(commands::CMD_WRITE_DSP) && payload.len() >= 8 {
+        } else if let Some(addr) = parse_raw_dsp_write_addr(payload, &self.profile.dialect) {
             // Any control byte: a RAM-only write (0xA0) is not parsed as a
             // selector write, but it still changes the selector's value.
-            let addr = u16::from_be_bytes([payload[2], payload[3]]);
             self.scalar_readback_known.lock().await.remove(&addr);
             self.selector_readback_known.lock().await.remove(&addr);
         }
         // Linked integer writes can change destinations even if their ACK is lost.
-        if payload.first().copied() == Some(commands::CMD_WRITE_BIQUAD)
-            && payload.get(1).is_some_and(|ctrl| *ctrl > 0x80)
-        {
-            let count = usize::from(payload[1] - 0x80);
-            for bytes in payload
-                .get(4..4 + count * 2)
-                .unwrap_or(&[])
-                .as_chunks::<2>()
-                .0
-            {
-                let addr = u16::from_be_bytes([bytes[0], bytes[1]]);
-                self.scalar_readback_known.lock().await.remove(&addr);
-                self.selector_readback_known.lock().await.remove(&addr);
-            }
+        for addr in linked_addresses(payload) {
+            self.scalar_readback_known.lock().await.remove(&addr);
+            self.selector_readback_known.lock().await.remove(&addr);
         }
-        if payload.first().copied() == Some(commands::CMD_WRITE_DSP) && payload.len() >= 8 {
-            let addr = u16::from_be_bytes([payload[2], payload[3]]);
+        if let Some(addr) = parse_raw_dsp_write_addr(payload, &self.profile.dialect) {
             for (&base, known) in self.peq_readback_known.lock().await.iter_mut() {
                 if minidsp_protocol::shadow::coefficient_span_contains(base, addr) {
                     known.0 = false;
@@ -448,6 +398,9 @@ impl MiniDspClient {
     /// client's shadow state so `/config` can reflect raw WS/TCP activity.
     pub async fn mirror_raw_command_if_success(&self, payload: &[u8], raw_response: &[u8]) {
         self.invalidate_config_readback_for_write(payload).await;
+        if payload.first() == Some(&commands::CMD_FIR_LOAD_DATA) {
+            self.invalidate_active_snapshot_readback().await;
+        }
         let parsed =
             commands::parse_response_for_request(payload, raw_response, &self.profile.dialect);
         if matches!(
@@ -470,30 +423,36 @@ impl MiniDspClient {
                     .or_default()
                     .0 = true;
             }
-            if let Some((addr, _)) = parse_raw_bypass_filter(payload) {
+            if let Some((addr, _)) = parse_raw_bypass_filter(payload, &self.profile.dialect) {
                 self.peq_readback_known
                     .lock()
                     .await
                     .entry(addr)
                     .or_default()
                     .1 = true;
+                self.keep_out_of_measurement(addr).await;
             }
             if let Some((addr, _)) = parse_raw_selector_write(payload, &self.profile.dialect)
                 .or_else(|| parse_raw_linked_selector_write(payload, &self.profile.dialect))
             {
-                if self.prefers_scalar_shadow_for_addr(addr) {
-                    self.scalar_readback_known.lock().await.insert(addr);
-                } else {
-                    self.selector_readback_known.lock().await.insert(addr);
+                for addr in std::iter::once(addr).chain(linked_addresses(payload)) {
+                    if self.prefers_scalar_shadow_for_addr(addr) {
+                        self.volatile_scalars.lock().await.remove(&addr);
+                        self.scalar_readback_known.lock().await.insert(addr);
+                    } else {
+                        self.selector_readback_known.lock().await.insert(addr);
+                    }
                 }
             } else if self.profile.dialect.value_format == ValueFormat::Float32
                 && payload.first().copied() == Some(commands::CMD_WRITE_DSP)
                 && payload.len() >= 8
             {
-                self.scalar_readback_known
-                    .lock()
-                    .await
-                    .insert(u16::from_be_bytes([payload[2], payload[3]]));
+                self.note_scalar_write(
+                    u16::from_be_bytes([payload[2], payload[3]]),
+                    u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]),
+                    payload[1] == 0x80,
+                )
+                .await;
             }
             mirror_raw_command_to_shadow(
                 payload,
@@ -526,6 +485,7 @@ impl MiniDspClient {
             scalar: active_shadow.scalar,
             preset_tokens,
             trusted_snapshot_presets,
+            measurement: self.saved_peq.lock().await.clone(),
         }
     }
 
@@ -562,6 +522,7 @@ impl MiniDspClient {
         {
             self.skip_trusted_shadow_capture_once.lock().await.clear();
         }
+        *self.saved_peq.lock().await = state.measurement.clone();
 
         let snapshot = if let Some(active_preset) = active_preset {
             self.preset_shadows

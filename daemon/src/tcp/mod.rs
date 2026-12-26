@@ -19,6 +19,7 @@
 //! mutex is belt-and-braces so we never trust that layering alone.
 
 use crate::state::DaemonState;
+use minidsp_protocol::commands::RESP_ERROR;
 use minidsp_protocol::packet;
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use std::sync::Arc;
@@ -40,26 +41,36 @@ const MAX_TCP_CLIENTS: usize = 8;
 
 /// Keepalive idle before the OS sends the first probe.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(120);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const KEEPALIVE_PROBES: u32 = 6;
 
-/// Run the TCP bridge server on the given address.
-pub async fn serve(addr: &str, state: Arc<DaemonState>) -> std::io::Result<()> {
-    serve_device(addr, state, None, None).await
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
+pub fn bind(addr: &str) -> std::io::Result<TcpListener> {
+    let listener = listen_reuseaddr(addr)?;
+    tracing::info!("TCP bridge listening on {addr}");
+    Ok(listener)
 }
 
-pub async fn serve_device(
-    addr: &str,
+pub async fn serve_listener(
+    listener: TcpListener,
     state: Arc<DaemonState>,
     index: Option<usize>,
     serial: Option<u32>,
-) -> std::io::Result<()> {
-    let listener = listen_reuseaddr(addr)?;
-    tracing::info!("TCP bridge listening on {addr}");
-
+) {
     let bridge_mutex = Arc::new(Mutex::new(()));
     let active_clients = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_CLIENTS));
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                tracing::warn!("TCP bridge: accept failed: {err}");
+                tokio::time::sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
 
         // Apply per-connection sockopts before handing off to the worker.
         if let Err(e) = stream.set_nodelay(true) {
@@ -116,35 +127,38 @@ pub async fn serve_connection<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
                     if payload.is_empty() {
                         continue;
                     }
-                    if let Some(client) = state.bridge_device(index, serial).await {
-                        let tcp_request = payload.clone();
-                        let result = {
+                    let client = state.bridge_device(index, serial).await;
+                    let result = match &client {
+                        Some(client) => {
                             let _guard = bridge_mutex.lock().await;
-                            crate::bridge::execute_raw_bridge_command(&state, &client, payload)
-                                .await
-                        };
-                        match result {
-                            Ok(raw_resp) => {
-                                let frame = if chunked_mode {
-                                    let mut frame = packet::encode_tcp_response(&raw_resp);
-                                    frame.resize(64.max(frame.len()), 0);
-                                    frame
-                                } else {
-                                    packet::encode_device_console_tcp_response(
-                                        &tcp_request,
-                                        &raw_resp,
-                                        &client.profile().dialect,
-                                    )
-                                };
-                                if let Err(e) = stream.write_all(&frame).await {
-                                    tracing::warn!("TCP bridge write error ({peer}): {e}");
-                                    return;
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("TCP bridge command error ({peer}): {e}");
-                            }
+                            crate::bridge::execute_raw_bridge_command(
+                                &state,
+                                client,
+                                payload.clone(),
+                            )
+                            .await
+                            .map(|raw_resp| {
+                                packet::encode_device_console_tcp_response(
+                                    &payload,
+                                    &raw_resp,
+                                    &client.profile().dialect,
+                                )
+                            })
                         }
+                        None => Err("no device".into()),
+                    };
+                    let mut frame = result.unwrap_or_else(|err| {
+                        tracing::warn!("TCP bridge command error ({peer}): {err}");
+                        // With a length byte, `02 00` would mean "flash block
+                        // 0 finished" to Device Console.
+                        vec![RESP_ERROR]
+                    });
+                    if chunked_mode {
+                        frame.resize(64.max(frame.len()), 0);
+                    }
+                    if let Err(e) = stream.write_all(&frame).await {
+                        tracing::warn!("TCP bridge write error ({peer}): {e}");
+                        return;
                     }
                 }
                 None => break,
@@ -193,11 +207,13 @@ fn listen_reuseaddr(addr: &str) -> std::io::Result<TcpListener> {
 
 fn enable_keepalive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
     let sock = SockRef::from(stream);
-    let keepalive = TcpKeepalive::new().with_time(KEEPALIVE_IDLE);
+    let keepalive = TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    #[cfg(unix)]
+    let keepalive = keepalive.with_retries(KEEPALIVE_PROBES);
     sock.set_tcp_keepalive(&keepalive)
 }
-
-const MAX_HID_FRAME_LEN: usize = 64;
 
 /// Recognize padding by frame shape, never by the size of a socket read.
 fn is_padded_tcp_chunk(data: &[u8]) -> bool {
@@ -213,28 +229,12 @@ fn is_padded_tcp_chunk(data: &[u8]) -> bool {
     })
 }
 
-/// Empty payloads indicate discarded padding. An incomplete candidate must
-/// stay buffered so a checksum-valid sequence inside its payload cannot run.
 fn decode_tcp_frame_skip_padding(data: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let mut offset = 0;
-    while offset < data.len() {
-        let len = data[offset] as usize;
-        // A request frame (length + payload + checksum) must fit one 64-byte
-        // HID report, so any other length byte is padding (0x00 or 0xFF), not
-        // a frame start worth waiting for.
-        if !(2..MAX_HID_FRAME_LEN).contains(&len) {
-            offset += 1;
-            continue;
-        }
-        if data.len() - offset < len + 1 {
-            return (offset > 0).then(|| (vec![], offset));
-        }
-        if let Some((payload, consumed)) = packet::decode_tcp_frame(&data[offset..]) {
-            return Some((payload, offset + consumed));
-        }
-        offset += 1;
+    match packet::decode_tcp_frame(data) {
+        packet::TcpDecode::Incomplete => None,
+        packet::TcpDecode::Discard(count) => Some((vec![], count)),
+        packet::TcpDecode::Frame(payload, consumed) => Some((payload, consumed)),
     }
-    (offset > 0).then(|| (vec![], offset))
 }
 
 #[cfg(test)]

@@ -3,20 +3,13 @@
 //! USB Host HID -> MiniDSP protocol -> WiFi HTTP API.
 //! Blocking architecture on ESP-IDF std.
 //!
-//! Boot sequence:
-//! 1. Ring buffer logger initialization
-//! 2. NVS + WiFi (STA or SoftAP provisioning)
-//! 3. USB Host HID (blocks up to 30s for device)
-//! 4. Device probe + state
-//! 5. mDNS advertisement
-//! 6. HTTP server (+ WebSocket if configured)
-//! 7. WiFi monitor thread (auto-reconnect)
-//! 8. Main loop: diagnostics tick + USB reconnect
+//! Boot sequence: docs/ref-esp32-boot.md. HTTP starts before USB, so a stuck
+//! MiniDSP can't keep the board off the network.
 
 use esp_idf_svc::sys;
 use log::{error, info, warn};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -32,6 +25,33 @@ const MAIN_LOOP_STALL_SECS: u32 = 300;
 const USB_CLEANUP_STALL_SECS: u32 = 30;
 /// A healthy endpoint halt finishes within a frame or two.
 const HALT_DUMP_AFTER_MS: u32 = 2_000;
+
+/// Longer than a snapshot restore that has to wait for the MiniDSP once.
+const RESTART_WAIT: Duration = Duration::from_secs(180);
+const WIFI_RETRY: Duration = Duration::from_secs(5 * 60);
+
+static RUNTIME: OnceLock<(http::SharedDeviceState, usb_audio::SharedAudioState)> = OnceLock::new();
+static USB_HOST_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn usb_host_started() -> bool {
+    USB_HOST_STARTED.load(Ordering::Acquire)
+}
+
+pub(crate) fn restart_when_idle() -> ! {
+    let deadline = Instant::now() + RESTART_WAIT;
+    let mut device = None;
+    http::finish_requests(deadline);
+    if let Some((devices, audio)) = RUNTIME.get() {
+        while audio.is_playing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        device = http::get_device(devices);
+    }
+    let _operation = device.as_ref().and_then(|dev| {
+        dev.begin_operation_with_wait(deadline.saturating_duration_since(Instant::now()))
+    });
+    unsafe { sys::esp_restart() };
+}
 
 fn uptime_secs() -> u32 {
     (unsafe { sys::esp_timer_get_time() } / 1_000_000) as u32
@@ -95,10 +115,12 @@ mod auth;
 mod device;
 mod diagnostics;
 mod ezbeq;
-mod http_server;
+mod http;
 mod led;
 mod ota;
+mod playback_cleanup;
 mod psram;
+mod service_input;
 mod settings;
 mod snapshot;
 mod storage;
@@ -140,7 +162,7 @@ fn reset_reason_label(reason: sys::esp_reset_reason_t) -> &'static str {
 fn main() {
     sys::link_patches();
 
-    // Step 0: Initialize ring buffer logger (before EspLogger so we capture everything)
+    // Initialize ring buffer logger (before EspLogger so we capture everything)
     diagnostics::init_logger();
 
     match led::start_global_controller() {
@@ -175,9 +197,9 @@ fn main() {
         Err(e) => error!("LittleFS mount failed: {e} — data partition unavailable"),
     }
 
-    // Step 1: WiFi connection (or provisioning)
+    // WiFi connection (or provisioning)
     diagnostics::log_internal_heap("before WiFi");
-    info!("step 1: WiFi setup");
+    info!("WiFi setup");
     led::set_mode(led::LedMode::WifiConnecting);
     let wifi_handle = match wifi::connect_or_provision(nvs.clone()) {
         Ok(handle) => {
@@ -207,7 +229,7 @@ fn main() {
     }
 
     // Shared device state (None until USB device is probed)
-    let device_state: http_server::SharedDeviceState = Arc::new(Mutex::new(None));
+    let device_state: http::SharedDeviceState = Arc::new(Mutex::new(None));
     let audio_state = usb_audio::AudioState::new();
 
     // Shared ezBEQ slot state (initialized when device is probed, used in STA mode only)
@@ -215,42 +237,69 @@ fn main() {
         ezbeq::EzBeqState::new(2, 4), // Default 2-in/4-out, updated on device probe
     ));
 
-    // In SoftAP mode, start captive portal BEFORE USB init.
-    // Phone captive portal detection has a ~5s timeout — USB blocks up to 30s.
-    if !wifi_is_sta && wifi_handle.is_some() {
-        let ap_ip = wifi::get_softap_ip();
-        info!("step 2: starting captive portal at {ap_ip}");
-        wifi::configure_dhcp_for_captive_portal(ap_ip);
-        wifi::start_captive_dns(ap_ip);
-        match http_server::start(
+    let _ = RUNTIME.set((device_state.clone(), audio_state.clone()));
+    let setup_ap = wifi_handle.as_ref().is_some_and(|h| !h.is_sta);
+    let retry_from_setup_ap = setup_ap && wifi::has_saved_credentials(&nvs);
+    let wifi_failed = wifi_handle.is_none();
+
+    // HTTP server, before USB init: phone captive portal detection has
+    // a ~5s timeout, and USB discovery can block far longer.
+    if wifi_handle.is_some() {
+        diagnostics::log_internal_heap("before HTTP");
+        let ap_ip = setup_ap.then(|| {
+            let ap_ip = wifi::get_softap_ip();
+            wifi::configure_dhcp_for_captive_portal(ap_ip);
+            wifi::start_captive_dns(ap_ip);
+            ap_ip
+        });
+        let port = if setup_ap { 80 } else { 5380 };
+        info!("starting HTTP server on port {port}");
+        match http::start(
             device_state.clone(),
             audio_state.clone(),
-            80,
+            port,
             nvs.clone(),
-            Some(ap_ip),
-            None,
+            ap_ip,
+            (!setup_ap).then(|| beq_state.clone()),
         ) {
             Ok(server) => {
-                info!("captive portal running on port 80");
+                info!("HTTP server running on port {port}");
+                // Handlers build large structures from small allocations.
+                if !psram::prefer_for_task(c"httpd") {
+                    warn!("HTTP handlers allocate in internal RAM: no httpd task to move to PSRAM");
+                }
                 Box::leak(Box::new(server));
                 ota::mark_http_ready();
             }
-            Err(e) => error!("captive portal HTTP failed: {e}"),
+            Err(e) => error!("HTTP server failed: {e}"),
         }
     }
 
-    // Step 3: USB Host HID initialization (sets up host library + background threads)
-    diagnostics::log_internal_heap("after WiFi");
-    info!("step 3: USB Host HID setup");
+    if let Some(handle) = wifi_handle {
+        if handle.is_sta {
+            if let Err(e) = wifi::start_monitor(handle) {
+                error!("failed to spawn WiFi monitor thread: {e}");
+            }
+        } else {
+            Box::leak(Box::new(handle));
+        }
+    }
+
+    // USB Host HID initialization (sets up host library + background threads)
+    diagnostics::log_internal_heap("after HTTP");
+    info!("USB Host HID setup");
     let bus = match usb_hid::UsbHidBus::init() {
-        Ok(bus) => Some(Arc::new(bus)),
+        Ok(bus) => {
+            USB_HOST_STARTED.store(true, Ordering::Release);
+            Some(Arc::new(bus))
+        }
         Err(e) => {
             error!("USB HID init failed: {e} — USB will not be available");
             led::set_mode(led::LedMode::Fatal);
             None
         }
     };
-    // Step 4: Wait for MiniDSP device (up to 30s)
+    // Wait for MiniDSP device (up to 30s)
     let mut usb_state = UsbState::Absent;
     let mut audio_driver_installed = false;
     if bus.is_some() {
@@ -280,46 +329,19 @@ fn main() {
         }
     }
 
-    // Step 5: mDNS advertisement (only in STA mode with a device)
+    // mDNS advertisement (only in STA mode)
     #[cfg(any(esp_idf_comp_mdns_enabled, esp_idf_comp_espressif__mdns_enabled))]
-    let _mdns = if wifi_is_sta {
-        start_mdns(&device_state)
-    } else {
-        None
-    };
+    let mut mdns = wifi_is_sta.then(Mdns::start).flatten();
+    #[cfg(any(esp_idf_comp_mdns_enabled, esp_idf_comp_espressif__mdns_enabled))]
+    if let Some(mdns) = mdns.as_mut() {
+        mdns.advertise(&device_state);
+    }
     #[cfg(not(any(esp_idf_comp_mdns_enabled, esp_idf_comp_espressif__mdns_enabled)))]
     if wifi_is_sta {
         warn!("mDNS not available (component not enabled in ESP-IDF build)");
     }
 
-    // Step 6: Start HTTP server (STA mode — SoftAP portal already started above)
-    if wifi_is_sta && wifi_handle.is_some() {
-        diagnostics::log_internal_heap("after USB");
-        info!("step 6: starting HTTP server on port 5380");
-        match http_server::start(
-            device_state.clone(),
-            audio_state.clone(),
-            5380,
-            nvs.clone(),
-            None,
-            Some(beq_state.clone()),
-        ) {
-            Ok(server) => {
-                info!("HTTP server running on port 5380");
-                // Handlers build large structures from small allocations.
-                if !psram::prefer_for_task(c"httpd") {
-                    warn!("HTTP handlers allocate in internal RAM: no httpd task to move to PSRAM");
-                }
-                Box::leak(Box::new(server));
-                ota::mark_http_ready();
-            }
-            Err(e) => error!("HTTP server failed: {e}"),
-        }
-    }
-
-    diagnostics::log_internal_heap("after HTTP");
-
-    // Step 7: TCP bridge (port 5333) — Device Console compatibility
+    // TCP bridge (port 5333) — Device Console compatibility
     if wifi_is_sta {
         let tcp_state = device_state.clone();
         let tcp_audio = audio_state.clone();
@@ -334,7 +356,7 @@ fn main() {
         }
     }
 
-    // Step 8: UDP discovery broadcast (port 3999)
+    // UDP discovery broadcast (port 3999)
     if wifi_is_sta {
         let udp_state = device_state.clone();
         // Sockets only, never flash: its stack can live in PSRAM.
@@ -345,25 +367,14 @@ fn main() {
         }
     }
 
-    // Step 9: Start WiFi monitor thread (auto-reconnect on disconnect)
-    if let Some(handle) = wifi_handle {
-        if handle.is_sta {
-            let wifi_mutex = Arc::new(std::sync::Mutex::new(handle.wifi));
-            if let Err(e) = wifi::start_monitor(wifi_mutex, nvs.clone()) {
-                error!("failed to spawn WiFi monitor thread: {e}");
-            }
-
-            // The WiFi monitor is required for reconnect stability; start the
-            // catalogue updater only after the monitor has claimed its task.
-            if let Err(e) = updater::start_background_updater(nvs.clone()) {
-                error!("failed to spawn update thread: {e}");
-            }
-            if let Err(e) = ota::start_background_checker() {
-                error!("failed to spawn firmware check thread: {e}");
-            }
-        } else {
-            // SoftAP mode — keep the wifi handle alive but no monitor
-            Box::leak(Box::new(handle.wifi));
+    // Background updaters. They start after the WiFi monitor, which
+    // reconnect stability depends on, has claimed its task.
+    if wifi_is_sta {
+        if let Err(e) = updater::start_background_updater(nvs.clone()) {
+            error!("failed to spawn update thread: {e}");
+        }
+        if let Err(e) = ota::start_background_checker() {
+            error!("failed to spawn firmware check thread: {e}");
         }
     }
 
@@ -377,6 +388,7 @@ fn main() {
     let mut usb_backoff = Duration::from_secs(5);
     let mut next_diagnostics = Instant::now();
     let mut next_usb_scan = Instant::now();
+    let mut setup_ap_idle_since = Instant::now();
     MAIN_LOOP_ALIVE.store(uptime_secs(), Ordering::Relaxed);
     if let Err(e) = start_stall_supervisor() {
         error!("failed to spawn the stall supervisor: {e}");
@@ -388,6 +400,19 @@ fn main() {
         if Instant::now() >= next_diagnostics {
             diagnostics::tick();
             next_diagnostics = Instant::now() + Duration::from_secs(5);
+        }
+
+        if wifi_failed && uptime_secs() >= WIFI_RETRY.as_secs() as u32 {
+            warn!("WiFi did not start; restarting to try again");
+            restart_when_idle();
+        }
+        if retry_from_setup_ap {
+            if wifi::softap_station_count() > 0 {
+                setup_ap_idle_since = Instant::now();
+            } else if setup_ap_idle_since.elapsed() >= WIFI_RETRY {
+                info!("WiFi: nobody on the setup AP; restarting to retry the saved network");
+                restart_when_idle();
+            }
         }
 
         // Check for USB device — handles both initial detection and reconnection
@@ -405,6 +430,12 @@ fn main() {
                 audio_state.pause_opening("HID session lost");
                 led::set_device_ready(false);
                 next_usb_scan = Instant::now();
+            }
+
+            if !audio_state.is_playing() {
+                if let Some(dev) = http::get_device(&device_state) {
+                    psram::external(|| dev.poll_active_preset());
+                }
             }
 
             // Scan if we don't have a working device (regardless of is_connected,
@@ -428,6 +459,13 @@ fn main() {
                         });
                         ensure_audio_driver_installed(&audio_state, &mut audio_driver_installed);
                         audio_state.resume_opening("HID protocol ready");
+                        #[cfg(any(
+                            esp_idf_comp_mdns_enabled,
+                            esp_idf_comp_espressif__mdns_enabled
+                        ))]
+                        if let Some(mdns) = mdns.as_mut() {
+                            mdns.advertise(&device_state);
+                        }
                         led::set_device_ready(true);
                     }
                     Err(_) => {
@@ -598,7 +636,7 @@ fn probe_device_with_retries(
 
 fn on_device_activated(
     state: device::DeviceState,
-    device_state: &http_server::SharedDeviceState,
+    device_state: &http::SharedDeviceState,
     beq_state: &ezbeq::SharedEzBeqState,
     nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition,
 ) {
@@ -612,7 +650,10 @@ fn on_device_activated(
     if let Some(table) = state.profile().dsp_table {
         let inputs = table.inputs.len() as u8;
         let outputs = table.outputs.len() as u8;
-        *beq_state.lock().unwrap() = ezbeq::EzBeqState::new(inputs, outputs);
+        beq_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_connected(state.serial(), inputs, outputs);
     }
 
     // Restore any persisted PEQ shadow from NVS before publishing the device
@@ -638,72 +679,77 @@ fn log_usb_state_transition(current: &mut UsbState, next: UsbState, reason: &str
     }
 }
 
-/// Start mDNS advertisement for the MiniDSP service.
 #[cfg(any(esp_idf_comp_mdns_enabled, esp_idf_comp_espressif__mdns_enabled))]
-fn start_mdns(device_state: &http_server::SharedDeviceState) -> Option<esp_idf_svc::mdns::EspMdns> {
-    use esp_idf_svc::mdns::EspMdns;
+struct Mdns {
+    mdns: esp_idf_svc::mdns::EspMdns,
+    hostname: String,
+}
 
-    let mut mdns = match EspMdns::take() {
-        Ok(m) => m,
-        Err(e) => {
-            warn!("mDNS init failed: {e}");
-            return None;
+#[cfg(any(esp_idf_comp_mdns_enabled, esp_idf_comp_espressif__mdns_enabled))]
+impl Mdns {
+    fn start() -> Option<Self> {
+        match esp_idf_svc::mdns::EspMdns::take() {
+            Ok(mdns) => Some(Self {
+                mdns,
+                hostname: String::new(),
+            }),
+            Err(e) => {
+                warn!("mDNS init failed: {e}");
+                None
+            }
         }
-    };
+    }
 
-    // Set hostname based on device serial, or fallback
-    let (hostname, txt_records) = {
-        let guard = device_state.lock().unwrap();
-        match guard.as_ref() {
+    fn advertise(&mut self, device_state: &http::SharedDeviceState) {
+        let (hostname, txt_records) = match http::get_device(device_state) {
             Some(dev) => {
                 let serial = dev.serial();
-                let hostname = format!("minidsp-{serial}");
                 let txt = vec![
-                    ("hw_id".to_string(), dev.hw_id().hw_id.to_string()),
-                    ("dsp_version".to_string(), dev.dsp_version().to_string()),
-                    ("serial".to_string(), serial.to_string()),
-                    ("product".to_string(), dev.product_name().to_string()),
+                    ("hw_id", dev.hw_id().hw_id.to_string()),
+                    ("dsp_version", dev.dsp_version().to_string()),
+                    ("serial", serial.to_string()),
+                    ("product", dev.product_name().to_string()),
                 ];
-                (hostname, txt)
+                (format!("minidsp-{serial}"), txt)
             }
-            None => ("minidsp".to_string(), vec![]),
+            None if self.hostname.is_empty() => ("minidsp".to_string(), vec![]),
+            None => return,
+        };
+        if hostname == self.hostname {
+            return;
         }
-    };
-
-    if let Err(e) = mdns.set_hostname(&hostname) {
-        warn!("mDNS set_hostname failed: {e}");
-        return Some(mdns);
+        if let Err(e) = self.mdns.set_hostname(&hostname) {
+            warn!("mDNS set_hostname failed: {e}");
+            return;
+        }
+        if !self.hostname.is_empty() {
+            if let Err(e) = self.mdns.remove_service("_minidsp", "_tcp") {
+                warn!("mDNS remove_service failed: {e}");
+            }
+        }
+        let txt: Vec<(&str, &str)> = txt_records.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        match self.mdns.add_service(
+            Some(&format!("{hostname}-http")),
+            "_minidsp",
+            "_tcp",
+            5380,
+            &txt,
+        ) {
+            Ok(()) => info!("mDNS: advertising {hostname}.local _minidsp._tcp:5380"),
+            Err(e) => warn!("mDNS add_service failed: {e}"),
+        }
+        self.hostname = hostname;
     }
-
-    // Build TXT records as slice of (&str, &str) pairs
-    let txt_refs: Vec<(&str, &str)> = txt_records
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-
-    if let Err(e) = mdns.add_service(
-        Some(&format!("{hostname}-http")),
-        "_minidsp",
-        "_tcp",
-        5380,
-        &txt_refs,
-    ) {
-        warn!("mDNS add_service failed: {e}");
-    } else {
-        info!("mDNS: advertising {hostname}.local _minidsp._tcp:5380");
-    }
-
-    Some(mdns)
 }
 
 /// TCP bridge server on port 5333 — Device Console compatibility.
 /// Accepts one connection at a time, forwards length-prefixed frames to/from the device.
 /// Wire format: client sends [len][payload][checksum], server responds [len][payload] (no checksum).
-fn tcp_bridge(state: http_server::SharedDeviceState, audio_state: usb_audio::SharedAudioState) {
+fn tcp_bridge(state: http::SharedDeviceState, audio_state: usb_audio::SharedAudioState) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    const TCP_BRIDGE_BUSY_FRAME: [u8; 1] = [minidsp_protocol::commands::RESP_ERROR];
+    const ERROR_REPLY: [u8; 1] = [minidsp_protocol::commands::RESP_ERROR];
 
     // The optional password has no TCP equivalent, so the bridge stops
     // listening while one is set and the listener polls to notice changes.
@@ -744,8 +790,10 @@ fn tcp_bridge(state: http_server::SharedDeviceState, audio_state: usb_audio::Sha
             let _ = stream.set_nonblocking(false);
             log::info!("TCP bridge: client connected from {:?}", stream.peer_addr());
 
-            // Set read timeout to detect disconnects
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+            // Timeouts drop a client that went away or stopped reading; the
+            // bridge serves only one.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
             // Persistent read buffer for TCP stream reassembly (handles zero-padding from WI-DG)
             let mut read_buf = Vec::with_capacity(256);
@@ -756,29 +804,35 @@ fn tcp_bridge(state: http_server::SharedDeviceState, audio_state: usb_audio::Sha
                     break;
                 }
                 // Try to decode a frame from buffered data first
-                if let Some((payload, consumed)) =
-                    minidsp_protocol::packet::decode_tcp_frame(&read_buf)
-                {
+                let decoded = minidsp_protocol::packet::decode_tcp_frame(&read_buf);
+                if let minidsp_protocol::packet::TcpDecode::Discard(count) = decoded {
+                    read_buf.drain(..count);
+                    continue;
+                }
+                if let minidsp_protocol::packet::TcpDecode::Frame(payload, consumed) = decoded {
                     read_buf.drain(..consumed);
 
                     if audio_state.is_playing() {
                         log::warn!("TCP bridge: rejecting command during playback");
-                        if stream.write_all(&TCP_BRIDGE_BUSY_FRAME).is_err() {
+                        if stream.write_all(&ERROR_REPLY).is_err() {
                             break;
                         }
                         continue;
                     }
 
                     // Forward to device
-                    let dev = match http_server::get_device(&state) {
+                    let dev = match http::get_device(&state) {
                         Some(d) => d,
                         None => {
                             log::warn!("TCP bridge: no device connected");
-                            // Don't break — keep connection alive, device may reconnect
+                            // Keep the connection, the device may reconnect.
+                            if stream.write_all(&ERROR_REPLY).is_err() {
+                                break;
+                            }
                             continue;
                         }
                     };
-                    let response = http_server::tcp_bridge_command_with_audio_coordination(
+                    let response = http::tcp_bridge_command_with_audio_coordination(
                         &state,
                         &audio_state,
                         &dev,
@@ -792,14 +846,10 @@ fn tcp_bridge(state: http_server::SharedDeviceState, audio_state: usb_audio::Sha
                             }
                         }
                         Err(e) => {
-                            if http_server::is_device_busy_error(&e) {
-                                if stream.write_all(&TCP_BRIDGE_BUSY_FRAME).is_err() {
-                                    break;
-                                }
-                            } else {
-                                log::warn!("TCP bridge: device error: {e}");
+                            log::warn!("TCP bridge: device error: {e}");
+                            if stream.write_all(&ERROR_REPLY).is_err() {
+                                break;
                             }
-                            // Don't break — keep connection alive
                         }
                     }
                     continue;
@@ -827,7 +877,7 @@ fn tcp_bridge(state: http_server::SharedDeviceState, audio_state: usb_audio::Sha
 
 /// UDP discovery broadcaster on port 3999.
 /// Broadcasts device info every 1 second, matching minidsp-rs format.
-fn udp_discovery(state: http_server::SharedDeviceState) {
+fn udp_discovery(state: http::SharedDeviceState) {
     use std::net::UdpSocket;
 
     let socket = match UdpSocket::bind("0.0.0.0:0") {
@@ -863,12 +913,12 @@ fn udp_discovery(state: http_server::SharedDeviceState) {
 }
 
 fn discovery_packet_for_state(
-    state: &http_server::SharedDeviceState,
+    state: &http::SharedDeviceState,
 ) -> Option<minidsp_protocol::discovery::DiscoveryPacket> {
     let ip = get_sta_ip()?;
     let mac = get_sta_mac().unwrap_or([0; 6]);
 
-    if let Some(dev) = http_server::get_device(state) {
+    if let Some(dev) = http::get_device(state) {
         let hw = dev.hw_id();
         return Some(minidsp_protocol::discovery::DiscoveryPacket::from_device(
             mac,

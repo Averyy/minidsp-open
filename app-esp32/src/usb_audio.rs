@@ -96,12 +96,27 @@ pub struct AudioState {
     connected_flag: Mutex<bool>,
     pub connected: Condvar,
     pub playing: AtomicBool,
-    last_run: Mutex<Option<PlaybackRunStatus>>,
+    play: Mutex<PlaySession>,
     rattle: Mutex<RattleSessionState>,
     open_gate: Mutex<AudioOpenGate>,
     open_gate_changed: Condvar,
     open_tx: mpsc::Sender<(u8, u8)>,
     cleanup_tx: mpsc::Sender<Arc<Uac2Device>>,
+}
+
+/// What holds the audio output busy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AudioSession {
+    Play,
+    Rattle,
+}
+
+#[derive(Default)]
+struct PlaySession {
+    /// A `/play` signal is being prepared or streamed.
+    active: bool,
+    stop_requested: bool,
+    last: Option<PlaybackRunStatus>,
 }
 
 #[derive(Default)]
@@ -182,7 +197,7 @@ impl AudioState {
                 connected_flag: Mutex::new(false),
                 connected: Condvar::new(),
                 playing: AtomicBool::new(false),
-                last_run: Mutex::new(None),
+                play: Mutex::new(PlaySession::default()),
                 rattle: Mutex::new(RattleSessionState::default()),
                 open_gate: Mutex::new(AudioOpenGate {
                     enabled: false,
@@ -291,17 +306,24 @@ impl AudioState {
         }
     }
 
-    // The busy flag only changes under the last_run lock, so a status
-    // snapshot never pairs one run's flag with another run's record.
-    pub fn try_begin_playback(&self) -> bool {
-        let _last_run = self.last_run.lock().unwrap();
-        self.playing
+    // The busy flag only changes under the play lock, so a status snapshot
+    // never pairs one run's flag with another run's record.
+    pub fn try_begin_playback(&self, session: AudioSession) -> bool {
+        let mut play = self.play.lock().unwrap();
+        let begun = self
+            .playing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+            .is_ok();
+        if begun {
+            play.active = session == AudioSession::Play;
+            play.stop_requested = false;
+        }
+        begun
     }
 
     pub fn finish_playback(&self) {
-        let _last_run = self.last_run.lock().unwrap();
+        let mut play = self.play.lock().unwrap();
+        play.active = false;
         self.rattle.lock().unwrap().active = false;
         self.playing.store(false, Ordering::SeqCst);
     }
@@ -311,27 +333,39 @@ impl AudioState {
     }
 
     pub fn playback_status(&self) -> PlaybackStatus {
-        let last_run = self.last_run.lock().unwrap();
+        let play = self.play.lock().unwrap();
         PlaybackStatus {
             playing: self.is_playing(),
-            last: last_run.clone(),
+            last: play.last.clone(),
         }
     }
 
-    pub fn record_run_started(&self, response: &PlayResponse) {
-        *self.last_run.lock().unwrap() = Some(PlaybackRunStatus::started(response));
+    /// Fade out the `/play` signal. False when none is playing.
+    pub fn request_playback_stop(&self) -> bool {
+        let mut play = self.play.lock().unwrap();
+        play.stop_requested |= play.active;
+        play.active
     }
 
-    /// Settle the run recorded by `record_run_started()`: completed, or
-    /// failed with `error`.
-    pub fn finish_last_run(&self, error: Option<String>) {
-        if let Some(run) = self.last_run.lock().unwrap().as_mut() {
-            run.finish(error);
+    pub fn playback_stop_requested(&self) -> bool {
+        self.play.lock().unwrap().stop_requested
+    }
+
+    pub fn record_run_started(&self, response: &PlayResponse) {
+        self.play.lock().unwrap().last = Some(PlaybackRunStatus::started(response));
+    }
+
+    /// Settle the run recorded by `record_run_started()`.
+    pub fn finish_last_run(&self, error: Option<String>, stopped: bool) {
+        let mut play = self.play.lock().unwrap();
+        play.active = false;
+        if let Some(run) = play.last.as_mut() {
+            run.finish(error, stopped);
         }
     }
 
     pub fn set_last_run_source_restore_error(&self, error: String) {
-        if let Some(run) = self.last_run.lock().unwrap().as_mut() {
+        if let Some(run) = self.play.lock().unwrap().last.as_mut() {
             run.source_restore_error = Some(error);
         }
     }
@@ -815,6 +849,14 @@ impl Uac2Device {
         })
     }
 
+    pub fn underrun_bytes(&self) -> Result<u32, UsbAudioError> {
+        let mut status = uac2_host_buffer_status_t::default();
+        driver_call("uac2_host_device_get_buffer_status", unsafe {
+            uac2_host_device_get_buffer_status(self.handle_ptr(), &mut status)
+        })?;
+        Ok(status.underrun_bytes)
+    }
+
     pub fn start_time_us(&self) -> i64 {
         unsafe { uac2_host_device_get_start_time(self.handle_ptr()) }
     }
@@ -827,7 +869,9 @@ impl Uac2Device {
         let result = driver_call("uac2_host_device_stop", unsafe {
             uac2_host_device_stop(self.handle_ptr())
         });
-        set_stream_active(false);
+        if result.is_ok() {
+            set_stream_active(false);
+        }
         result
     }
 
@@ -838,9 +882,8 @@ impl Uac2Device {
     fn close(&self) -> Result<(), UsbAudioError> {
         let _close = self.close_lock.lock().unwrap_or_else(|e| e.into_inner());
         let handle = self.handle_ptr();
-        // Closing stops any stream; a disconnect also lands here.
-        set_stream_active(false);
         if handle.is_null() {
+            set_stream_active(false);
             return Ok(());
         }
 
@@ -848,6 +891,8 @@ impl Uac2Device {
         if err == ESP_OK as esp_err_t || err == ESP_ERR_INVALID_ARG as esp_err_t {
             self.connected.store(false, Ordering::SeqCst);
             self.handle.store(ptr::null_mut(), Ordering::SeqCst);
+            // Closing stops any stream; a disconnect also lands here.
+            set_stream_active(false);
             return Ok(());
         }
         Err(UsbAudioError::Driver {
@@ -985,7 +1030,9 @@ fn open_tx_device(state: &SharedAudioState, addr: u8, iface_num: u8) {
                     // Re-queue the request so it waits at the gate like any
                     // open that arrives while paused; resume_opening() alone
                     // (e.g. after HID recovery) relies on that.
-                    state.queue_open(addr, iface_num);
+                    if let Err(err) = state.open_tx.send((addr, iface_num)) {
+                        error!("UAC2 open queue send failed: {err}");
+                    }
                 }
             }
         }
@@ -1111,6 +1158,18 @@ struct uac2_sample_rate_range_t {
 }
 
 #[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct uac2_host_buffer_status_t {
+    ring_bytes: u32,
+    ring_capacity: u32,
+    ring_us: u32,
+    in_flight_us: u32,
+    underrun_bytes: u32,
+    dropped_bytes: u32,
+}
+
+#[allow(non_camel_case_types)]
 #[repr(C)]
 struct uac2_host_stream_config_t {
     channels: u8,
@@ -1160,6 +1219,10 @@ unsafe extern "C" {
         data: *const u8,
         size: u32,
         timeout_ms: u32,
+    ) -> esp_err_t;
+    fn uac2_host_device_get_buffer_status(
+        dev: uac2_host_device_handle_t,
+        status: *mut uac2_host_buffer_status_t,
     ) -> esp_err_t;
     fn uac2_host_device_get_start_time(dev: uac2_host_device_handle_t) -> i64;
     fn uac2_host_device_get_feedback(dev: uac2_host_device_handle_t) -> u32;

@@ -12,6 +12,8 @@ extern crate alloc;
 pub mod auth;
 pub mod biquad;
 pub mod commands;
+#[cfg(feature = "std")]
+pub mod config_api;
 pub mod default_preset;
 pub mod device;
 pub mod dialect;
@@ -24,5 +26,7 @@ pub mod playback;
 pub mod rattle;
 pub mod settings;
 pub mod shadow;
+#[cfg(feature = "std")]
+pub mod snapshot;
 pub mod source;
 pub mod status;

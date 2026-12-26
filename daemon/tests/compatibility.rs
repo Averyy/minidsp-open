@@ -54,6 +54,7 @@ struct FakeTransport {
     volume: Mutex<u8>,
     /// Shared with the test so the next master-status read can be failed.
     fail_status: Arc<std::sync::atomic::AtomicBool>,
+    offline: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Transport for FakeTransport {
     fn send_frame(
@@ -105,6 +106,10 @@ impl Transport for FakeTransport {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + '_>> {
         Box::pin(async {
             tokio::task::yield_now().await;
+            if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
+                self.pending.lock().unwrap().clear();
+                std::future::pending::<()>().await;
+            }
             self.pending
                 .lock()
                 .unwrap()
@@ -122,8 +127,20 @@ impl Transport for FakeTransport {
         format!("usb:fake-{}", self.serial)
     }
 }
+fn temp_state() -> Arc<DaemonState> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let folder = std::env::temp_dir().join(format!(
+        "minidsp-compat-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+    Arc::new(DaemonState::with_cache_path(
+        folder.join("shadow-cache.json"),
+    ))
+}
 async fn state() -> Arc<DaemonState> {
-    state_with(Arc::new(DaemonState::new())).await
+    state_with(temp_state()).await
 }
 async fn state_with(state: Arc<DaemonState>) -> Arc<DaemonState> {
     for (index, serial) in [12345, 23456].into_iter().enumerate() {
@@ -132,6 +149,7 @@ async fn state_with(state: Arc<DaemonState>) -> Arc<DaemonState> {
             serial,
             volume: Mutex::new(40),
             fail_status: Default::default(),
+            offline: Default::default(),
         }))
         .await
         .unwrap();
@@ -430,6 +448,7 @@ async fn failed_ceiling_enforcement_registers_the_device_and_retries() {
         // 0 dB, louder than the -20 dB ceiling.
         volume: Mutex::new(0),
         fail_status: fail_status.clone(),
+        offline: Default::default(),
     }))
     .await
     .unwrap();
@@ -505,4 +524,122 @@ async fn tcp_and_raw_websocket_volume_writes_obey_live_ceiling() {
     ws.close(None).await.unwrap();
     server.abort();
     task.abort();
+}
+
+#[tokio::test]
+async fn an_offline_device_does_not_freeze_the_others() {
+    let state = state().await;
+    let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let client = MiniDspClient::connect(Box::new(FakeTransport {
+        pending: Mutex::new(VecDeque::new()),
+        serial: 34567,
+        volume: Mutex::new(40),
+        fail_status: Default::default(),
+        offline: offline.clone(),
+    }))
+    .await
+    .unwrap();
+    state.devices.write().await.insert(1, Arc::new(client));
+    offline.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (sender, server) = api(state.clone(), None);
+    let settings = http(&sender, "POST", "/settings", r#"{"maxVolumeDb":-30}"#);
+    let other = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            http(&sender, "POST", "/devices/0", r#"{"volume":-40}"#),
+        )
+        .await
+        .expect("a working device is served while another is offline")
+        .0
+    };
+    let (settings, other) = tokio::join!(settings, other);
+    assert_eq!((settings.0, other), (200, 200));
+    server.abort();
+}
+
+#[tokio::test]
+async fn overlapping_volume_changes_both_succeed() {
+    let state = state().await;
+    let (sender, server) = api(state, None);
+    let (first, second) = tokio::join!(
+        http(&sender, "POST", "/devices/0", r#"{"volume":-10}"#),
+        http(&sender, "POST", "/devices/0", r#"{"volume":-12}"#),
+    );
+    assert_eq!((first.0, second.0), (200, 200));
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_refused_master_status_request_changes_nothing() {
+    let state = state().await;
+    let (sender, server) = api(state.clone(), None);
+    let body = r#"{"volume":-3,"preset":9}"#;
+    assert_eq!(http(&sender, "POST", "/devices/0", body).await.0, 400);
+    let client = state.get_device(0).await.unwrap();
+    assert_eq!(client.get_master_status().await.unwrap().volume, 40);
+    server.abort();
+}
+
+#[tokio::test]
+async fn raw_writes_are_refused_during_multi_step_work() {
+    let state = state().await;
+    assert!(state.try_begin_device_operation(0));
+    let (mut tcp, stream) = tokio::io::duplex(4096);
+    let task = tokio::spawn(minidsp_daemon::tcp::serve_connection(
+        stream,
+        "127.0.0.1:1234".parse().unwrap(),
+        state.clone(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Some(0),
+        None,
+    ));
+    tcp.write_all(&packet::encode_frame(&set_volume(0)))
+        .await
+        .unwrap();
+    let mut reply = [0xff; 64];
+    let read = tcp.read(&mut reply).await.unwrap();
+    assert_eq!(reply[..read], [RESP_ERROR]);
+    let client = state.get_device(0).await.unwrap();
+    assert_eq!(client.get_master_status().await.unwrap().volume, 40);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_padded_write_gets_the_same_acknowledgement_as_an_unpadded_one() {
+    let state = state().await;
+    let (mut tcp, stream) = tokio::io::duplex(4096);
+    let task = tokio::spawn(minidsp_daemon::tcp::serve_connection(
+        stream,
+        "127.0.0.1:1234".parse().unwrap(),
+        state,
+        Arc::new(tokio::sync::Mutex::new(())),
+        Some(0),
+        None,
+    ));
+    let mut request = packet::encode_frame(&set_volume(60));
+    tcp.write_all(&request).await.unwrap();
+    let mut reply = [0xff; 64];
+    let read = tcp.read(&mut reply).await.unwrap();
+    assert_eq!(reply[..read], [RESP_OK]);
+
+    request.resize(64, 0);
+    tcp.write_all(&request).await.unwrap();
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0], RESP_OK);
+    assert!(reply[1..].iter().all(|&byte| byte == 0));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_damaged_cache_is_kept_aside() {
+    let folder = std::env::temp_dir().join(format!("minidsp-damaged-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("shadow-cache.json"), "{\"devices\":").unwrap();
+    DaemonState::with_cache_path(folder.join("shadow-cache.json"));
+    assert_eq!(
+        std::fs::read_to_string(folder.join("shadow-cache.corrupt.json")).unwrap(),
+        "{\"devices\":"
+    );
+    std::fs::remove_dir_all(folder).unwrap();
 }

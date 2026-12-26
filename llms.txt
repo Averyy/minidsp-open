@@ -11,7 +11,7 @@ This file is for LLMs writing scripts, integrations or config for minidsp-open. 
 | HTTP and WebSocket | `0.0.0.0:5380` | port 5380 (port 80 only during WiFi setup) |
 | TCP bridge (Device Console, WI-DG protocol) | 5333 | 5333, one client at a time |
 | UDP discovery | broadcast to 3999 every second | same |
-| mDNS | `_minidsp._tcp` | `minidsp-<serial>.local`, `_minidsp._tcp` |
+| mDNS | `_minidsp._tcp`, `_http._tcp` | `minidsp-<serial>.local`, `_minidsp._tcp` |
 | Unix socket | `/tmp/minidsp.sock`, same HTTP API | none |
 | Devices | every USB MiniDSP, indexed in serial order | one, always device `0` |
 
@@ -55,17 +55,17 @@ JSON in and out, the same on desktop and ESP32 unless marked. Errors are `{"erro
 | Route | Does |
 |---|---|
 | `GET /devices` | `[{"url":"…","version":{"hw_id":10,"dsp_version":100,"serial":912345,"fw_major":1,"fw_minor":85},"product_name":"2x4HD"}]` |
-| `GET /devices/{id}` | `{"master":{"preset":0,"source":"Toslink","volume":-20.0,"mute":false},"input_levels":[…],"output_levels":[…]}` |
+| `GET /devices/{id}` | `{"master":{"preset":0,"source":"Toslink","volume":-20.0,"mute":false},"input_levels":[…],"output_levels":[…],"dsp":{"sample_rate":96000,"max_output_delay_ms":80.0}}`. Compute filters for `dsp.sample_rate`: a 2x4 HD can be 96 or 48 kHz. |
 | `POST /devices/{id}` | Set any of `preset`, `source`, `volume`, `mute` from a bare object such as `{"volume":-20}`. Returns the master status. |
 | `POST /devices/{id}/volume/{up,down,toggle_mute}` | Step the volume or toggle mute |
 | `POST /devices/{id}/source/{name}` | Lowercase name in the path, such as `toslink` |
 | `POST /devices/{id}/preset/{n}` | Select preset `n` (0-3) |
 | `GET /devices/{id}/config` | Full configuration, plus a `readback` object saying where each value came from |
-| `POST /devices/{id}/config` | Write any parameters (shape below) |
+| `POST /devices/{id}/config` | Write any parameters (shape below). One write per device at a time; a second gets 409 |
 | `GET /devices/{id}/snapshot` | Export every preset; 409 with a partial body if some can't be read |
 | `POST /devices/{id}/snapshot` | Restore an exported snapshot, then verify it and return the result |
 | `GET /settings`, `POST /settings` | `{"maxVolumeDb":null}` or a ceiling such as `-20.5` |
-| `POST /devices/{id}/play` | Measurement sweep over USB audio; `{}` plays the default bundle |
+| `POST /devices/{id}/play`, `GET`, `POST …/play/stop` | Measurement sweep over USB audio; `{}` plays the default bundle, `{"levelDbfs":-20}` plays it quieter |
 | `POST /devices/{id}/rattle`, `GET`, `POST …/rattle/stop` | Rattle finder tones |
 | `GET /openapi.json` | Every route |
 
@@ -83,6 +83,10 @@ JSON in and out, the same on desktop and ESP32 unless marked. Errors are `{"erro
   "outputs": [{"index": 1, "mute": true, "gain": -3.0}]
 }
 ```
+
+Filters, bypass, mutes, polarity and crossovers are saved with the active preset. Gains, delays and routes last until the next preset change or power cycle unless the body has `"persist": true`. A server that supports it lists it in `write_options` in `GET /devices/{id}/config`; versions up to 0.2.1 ignore it without an error.
+
+The request is checked as a whole before anything is written, and runs to the end even if the client disconnects. An error names the field, such as `outputs.2.peq.4.coeff: device busy`; fields before it have been written.
 
 ## WebSocket
 
@@ -129,9 +133,9 @@ CLI and URL paths use lowercase names; JSON uses capitalised ones. Which sources
 - `POST /devices/{id}` takes a bare object. A `{"master":{…}}` wrapper isn't accepted.
 - Volume is attenuation from 0 to -127.5 dB in 0.5 dB steps. With a ceiling set, louder writes are clamped, and the response shows the volume actually set.
 - `GET /devices/{id}` leaves out null fields; the POST routes include them (`"dirac":null`).
-- A `false` mute, a zero gain or an identity filter in `GET /config` isn't proof the device reported it. Check `readback.fields[].source`: `device` and `shadow` are known, `default` and `unavailable` aren't.
+- A `false` mute, a zero gain or an identity filter in `GET /config` isn't proof the device reported it. Check `readback.fields[].source`: `device` and `shadow` are known, `default` and `unavailable` aren't. After a preset change, reload or reconnect everything the device can't report is `default` again.
 - A preset change takes about 4 s on the ESP32, and other requests wait for it. Long operations (snapshot restore, preset reset or copy) return 409 to a second one on the same device.
-- Browser pages that change settings must come from a local origin (`localhost`, a `.local` name, a private IP) or the daemon's `cors_origin`; anything else gets 403. Native clients that send no `Origin` aren't checked.
+- Browser pages that change settings must come from a local origin (`localhost`, a `.local` name, a private or Tailscale IP) or the daemon's `cors_origin`; anything else gets 403. Native clients that send no `Origin` aren't checked.
 - `minidsp -V` has to stay above `0.1.12`. ezBEQ only uses Flex HTx input PEQs when it is.
 - There's no authentication by default. Anything on the LAN can control the device, and on the ESP32 it can also install firmware. Use a trusted network.
 

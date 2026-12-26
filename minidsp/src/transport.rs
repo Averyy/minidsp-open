@@ -52,8 +52,15 @@ pub trait Transport: Send + Sync + 'static {
     /// Close the transport.
     fn close(&self) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>>;
 
-    /// Reopen this connection after an ambiguous exchange or disconnect.
-    fn reconnect(&self) -> ReconnectFuture<'_> {
+    /// Take the messages that arrived without a request.
+    fn take_pending(&self) -> Pin<Box<dyn Future<Output = Vec<Vec<u8>>> + Send + '_>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    /// Reopen this connection after an ambiguous exchange or disconnect. A
+    /// transport that could reach another unit instead checks the MiniDSP
+    /// serial of what it opened.
+    fn reconnect(&self, _expected_serial: Option<u32>) -> ReconnectFuture<'_> {
         Box::pin(async move {
             let _ = self.close().await;
             crate::queue::open_transport(&self.url()).await

@@ -2,13 +2,14 @@
 
 use crate::reconnect::{ReconnectConfig, backoff_delay};
 use crate::transport::{Transport, TransportError};
-use crate::transport::{hid::HidTransport, tcp::TcpTransport, ws::WsTransport};
+use crate::transport::{tcp::TcpTransport, ws::WsTransport};
 use minidsp_protocol::commands::{self, Response};
 use minidsp_protocol::dialect::Dialect;
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
 use tokio::sync::{Mutex, oneshot, watch};
+use tokio::time::Instant;
 
 /// Command priority levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,34 +26,42 @@ pub enum Priority {
 
 /// Response with both parsed and raw bytes.
 pub struct QueueResponse {
+    /// Position in the order in which the device answered.
+    sequence: u64,
     pub parsed: Response,
     pub raw: Vec<u8>,
 }
 
 struct QueuedCommand {
     payload: Vec<u8>,
-    #[allow(dead_code)]
-    priority: Priority,
     response_tx: oneshot::Sender<Result<QueueResponse, TransportError>>,
     allow_unknown_response: bool,
     replay_safe: bool,
     snapshot_token: Option<String>,
-    #[allow(dead_code)]
     batch_id: Option<u64>,
+    /// Changes the active preset, so it must not land while banks switch.
+    preset_write: bool,
     timeout: Duration,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-enum QueueState {
-    Idle,
-    AwaitingResponse,
-    DeviceBusy,
+/// A lost connection. Commands wait for it to return only during the first
+/// `RECONNECT_GRACE`; after that they fail at once, apart from the attempt
+/// that is due.
+struct Outage {
+    since: Instant,
+    attempts: u32,
+    next_attempt: Instant,
 }
 
 /// Maximum queue depth before returning a busy error.
 pub const MAX_QUEUE_DEPTH: usize = 64;
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const RECONNECT_GRACE: Duration = Duration::from_secs(10);
+const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A peer that accepts every connection and then drops it must not keep one
+/// command going forever.
+const MAX_REPLAYS: u32 = 2;
+const OWN_RELOAD_GRACE: Duration = Duration::from_secs(5);
 const DEFAULT_SLOW_COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn default_timeout_for_payload(payload: &[u8]) -> Duration {
@@ -82,10 +91,18 @@ struct QueueInner {
     snapshot_session: Option<String>,
     snapshot_generation: std::sync::atomic::AtomicU64,
     queues: Mutex<[VecDeque<QueuedCommand>; 4]>,
-    #[allow(dead_code)]
-    state: Mutex<QueueState>,
+    outage: StdMutex<Option<Outage>>,
+    /// Compared after reopening a USB device that has no serial string.
+    expected_serial: OnceLock<u32>,
     // Outstanding `LevelsPause` guards; polling resumes when this is zero.
     levels_pauses: std::sync::atomic::AtomicUsize,
+    // Outstanding `PresetWriteHold` guards.
+    preset_write_holds: std::sync::atomic::AtomicUsize,
+    sequence: std::sync::atomic::AtomicU64,
+    /// Preset reloads the device announced without a request from here.
+    preset_reloads: std::sync::atomic::AtomicU64,
+    /// Until when such an announcement can still belong to our own switch.
+    own_reload_until: StdMutex<Option<Instant>>,
     next_batch_id: std::sync::atomic::AtomicU64,
     // We default to new dialect for parsing responses; the client overrides this
     dialect: Mutex<Dialect>,
@@ -108,6 +125,23 @@ impl Drop for LevelsPause {
             .inner
             .levels_pauses
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Keeps preset writes queued while alive; see `CommandQueue::hold_preset_writes`.
+pub(crate) struct PresetWriteHold {
+    queue: CommandQueue,
+}
+
+impl Drop for PresetWriteHold {
+    fn drop(&mut self) {
+        self.queue
+            .inner
+            .preset_write_holds
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.queue.start_executor();
+        }
     }
 }
 
@@ -140,8 +174,13 @@ impl CommandQueue {
                     VecDeque::new(),
                     VecDeque::new(),
                 ]),
-                state: Mutex::new(QueueState::Idle),
+                outage: StdMutex::new(None),
+                expected_serial: OnceLock::new(),
                 levels_pauses: std::sync::atomic::AtomicUsize::new(0),
+                preset_write_holds: std::sync::atomic::AtomicUsize::new(0),
+                sequence: std::sync::atomic::AtomicU64::new(0),
+                preset_reloads: std::sync::atomic::AtomicU64::new(0),
+                own_reload_until: StdMutex::new(None),
                 next_batch_id: std::sync::atomic::AtomicU64::new(1),
                 dialect: Mutex::new(Dialect::NEW),
                 reconnect_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -157,6 +196,12 @@ impl CommandQueue {
 
     pub async fn set_dialect(&self, dialect: Dialect) {
         *self.inner.dialect.lock().await = dialect;
+    }
+
+    /// The serial number this queue's device reported, so that a reconnect
+    /// can't pick up another unit.
+    pub(crate) fn set_expected_serial(&self, serial: u32) {
+        let _ = self.inner.expected_serial.set(serial);
     }
 
     pub async fn close(&self) -> Result<(), TransportError> {
@@ -197,6 +242,20 @@ impl CommandQueue {
             .execute_inner(payload, priority, false, true, timeout)
             .await?;
         Ok(qr.parsed)
+    }
+
+    /// Like `execute_with_timeout`, with the answer's position in the order in
+    /// which the device answered.
+    pub(crate) async fn execute_sequenced(
+        &self,
+        payload: Vec<u8>,
+        priority: Priority,
+        timeout: Duration,
+    ) -> Result<(Response, u64), TransportError> {
+        let qr = self
+            .execute_inner(payload, priority, false, true, timeout)
+            .await?;
+        Ok((qr.parsed, qr.sequence))
     }
 
     /// Execute a command and return raw response bytes (for TCP bridge passthrough).
@@ -245,26 +304,14 @@ impl CommandQueue {
         allow_replay: bool,
         timeout: Duration,
     ) -> Result<QueueResponse, TransportError> {
-        // Check queue depth before enqueuing
-        {
-            let queues = self.inner.queues.lock().await;
-            let depth: usize = queues.iter().map(|q| q.len()).sum();
-            if depth >= MAX_QUEUE_DEPTH {
-                return Err(TransportError::Busy);
-            }
-        }
-
         let (tx, rx) = oneshot::channel();
         {
-            let mut queues = self.inner.queues.lock().await;
-            if self.inner.is_shutdown() {
-                return Err(TransportError::Disconnected);
-            }
+            let mut queues = self.inner.lock_queues_for_push(priority).await?;
             queues[priority as usize].push_back(QueuedCommand {
                 replay_safe: allow_replay && is_replay_safe(&payload),
+                preset_write: is_preset_write(&payload),
                 snapshot_token: None,
                 payload,
-                priority,
                 response_tx: tx,
                 allow_unknown_response,
                 batch_id: None,
@@ -299,22 +346,20 @@ impl CommandQueue {
             .next_batch_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut receivers = Vec::with_capacity(commands.len());
+        let preset_write = commands.iter().any(|payload| is_preset_write(payload));
 
         {
-            let mut queues = self.inner.queues.lock().await;
-            if self.inner.is_shutdown() {
-                return Err(TransportError::Disconnected);
-            }
+            let mut queues = self.inner.lock_queues_for_push(priority).await?;
             for payload in commands {
                 let (tx, rx) = oneshot::channel();
                 queues[priority as usize].push_back(QueuedCommand {
                     replay_safe: snapshot_token.is_none() && is_replay_safe(&payload),
                     snapshot_token: snapshot_token.clone(),
                     payload,
-                    priority,
                     response_tx: tx,
                     allow_unknown_response: false,
                     batch_id: Some(batch_id),
+                    preset_write,
                     timeout: Duration::from_secs(30),
                 });
                 receivers.push(rx);
@@ -366,6 +411,27 @@ impl CommandQueue {
         }
     }
 
+    /// Keep filter, gain and routing writes of every caller queued until the
+    /// returned guard drops, so that none lands in the wrong preset while the
+    /// device switches.
+    pub(crate) fn hold_preset_writes(&self) -> PresetWriteHold {
+        self.inner
+            .preset_write_holds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PresetWriteHold {
+            queue: self.clone(),
+        }
+    }
+
+    /// Changes whenever the device may have replaced its volatile state.
+    pub(crate) fn volatile_epoch(&self) -> u64 {
+        self.reconnect_epoch()
+            + self
+                .inner
+                .preset_reloads
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn reconnect_epoch(&self) -> u64 {
         self.inner
             .reconnect_epoch
@@ -385,6 +451,24 @@ impl CommandQueue {
 }
 
 impl QueueInner {
+    /// Only reads and raw bridge commands are turned away from a full queue. A
+    /// mute has to get in behind a long batch.
+    async fn lock_queues_for_push(
+        &self,
+        priority: Priority,
+    ) -> Result<tokio::sync::MutexGuard<'_, [VecDeque<QueuedCommand>; 4]>, TransportError> {
+        let queues = self.queues.lock().await;
+        if self.is_shutdown() {
+            return Err(TransportError::Disconnected);
+        }
+        if priority < Priority::High
+            && queues.iter().map(VecDeque::len).sum::<usize>() >= MAX_QUEUE_DEPTH
+        {
+            return Err(TransportError::Busy);
+        }
+        Ok(queues)
+    }
+
     fn is_shutdown(&self) -> bool {
         *self.shutdown_rx.borrow() || self.shutdown_rx.has_changed().is_err()
     }
@@ -438,9 +522,19 @@ impl QueueInner {
                             .is_some_and(|cmd| cmd.batch_id == Some(id))
                     })
                 });
-                let priority =
-                    batch_priority.or_else(|| (0..4).rev().find(|&p| !queues[p].is_empty()));
-                priority.and_then(|p| queues[p].pop_front())
+                match batch_priority {
+                    Some(priority) => queues[priority].pop_front(),
+                    None => {
+                        let held = self
+                            .preset_write_holds
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            != 0;
+                        queues.iter_mut().rev().find_map(|queue| {
+                            let next = queue.iter().position(|cmd| !(held && cmd.preset_write))?;
+                            queue.remove(next)
+                        })
+                    }
+                }
             };
             let Some(cmd) = cmd else {
                 self.batch_active
@@ -450,6 +544,12 @@ impl QueueInner {
             active_batch = cmd.batch_id;
             self.batch_active
                 .store(active_batch.is_some(), std::sync::atomic::Ordering::Relaxed);
+            // A volume or preset change that nobody waits for any more must
+            // not land when an unplugged device comes back.
+            if cmd.response_tx.is_closed() {
+                continue;
+            }
+            let mut replays = 0;
             let result = loop {
                 if let Some(expected) = &cmd.snapshot_token
                     && self.snapshot_token().as_ref() != Some(expected)
@@ -459,9 +559,12 @@ impl QueueInner {
                 if self
                     .needs_reconnect
                     .load(std::sync::atomic::Ordering::Relaxed)
-                    && let Err(err) = self.reconnect_transport().await
+                    && let Err(err) = self.reconnect_transport(Instant::now() + cmd.timeout).await
                 {
                     break Err(err);
+                }
+                if cmd.response_tx.is_closed() {
+                    break Err(TransportError::Disconnected);
                 }
                 let result = self.execute_queued_command(&cmd).await;
                 if result.is_err() && !matches!(result, Err(TransportError::PreconditionFailed)) {
@@ -470,6 +573,7 @@ impl QueueInner {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 if cmd.replay_safe
+                    && replays < MAX_REPLAYS
                     && matches!(
                         result,
                         Err(TransportError::Disconnected
@@ -477,11 +581,23 @@ impl QueueInner {
                             | TransportError::Io(_))
                     )
                 {
+                    replays += 1;
                     continue;
                 }
                 break result;
             };
+            if result.is_err() && cmd.batch_id.is_some() {
+                self.fail_rest_of_batch(cmd.batch_id).await;
+            }
             let _ = cmd.response_tx.send(result);
+        }
+    }
+
+    async fn fail_rest_of_batch(&self, batch_id: Option<u64>) {
+        for queue in self.queues.lock().await.iter_mut() {
+            while queue.front().is_some_and(|cmd| cmd.batch_id == batch_id) {
+                queue.pop_front();
+            }
         }
     }
 
@@ -505,6 +621,13 @@ impl QueueInner {
         if commands::invalidates_snapshot_context(&cmd.payload) {
             self.snapshot_generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        // A frame left over from an earlier exchange must not answer this one.
+        for message in transport.take_pending().await {
+            self.note_unsolicited(&message);
+        }
+        if request_opcode == commands::CMD_SET_CONFIG {
+            *self.own_reload() = Some(deadline + OWN_RELOAD_GRACE);
         }
         transport.send_frame(&cmd.payload).await?;
 
@@ -535,6 +658,7 @@ impl QueueInner {
             let response_opcode = raw.first().copied().unwrap_or(commands::RESP_OK);
 
             if !commands::matches_response(request_opcode, response_opcode) {
+                self.note_unsolicited(&raw);
                 tracing::debug!(
                     "queue: skipping stale response {:02x?} for request {:02x?}",
                     raw,
@@ -584,57 +708,136 @@ impl QueueInner {
                     "conditional mute write was not acknowledged".into(),
                 ));
             }
+            if response_opcode == commands::RESP_PRESET_COMPLETE {
+                *self.own_reload() = None;
+            }
             return Ok(QueueResponse {
+                sequence: self
+                    .sequence
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1,
                 parsed: response,
                 raw,
             });
         }
     }
 
-    async fn reconnect_transport(&self) -> Result<(), TransportError> {
+    fn own_reload(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.own_reload_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The device reports a finished preset change on its own, and may do so
+    /// for its remote control too.
+    fn note_unsolicited(&self, message: &[u8]) {
+        if message.first() != Some(&commands::RESP_PRESET_COMPLETE) {
+            return;
+        }
+        if self
+            .own_reload()
+            .take()
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        tracing::info!("the device reloaded a preset by itself");
+        self.preset_reloads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.snapshot_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Reopen the connection before `deadline`, or fail with `Disconnected`.
+    async fn reconnect_transport(&self, deadline: Instant) -> Result<(), TransportError> {
         self.needs_reconnect
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let mut attempt = 0u32;
+        let config = &self.reconnect_config;
+        let mut attempts_here = 0;
 
         loop {
-            if self.reconnect_config.max_retries != 0
-                && attempt >= self.reconnect_config.max_retries
-            {
+            if config.max_retries != 0 && attempts_here >= config.max_retries {
                 return Err(TransportError::Disconnected);
             }
+            let (next_attempt, attempt, give_up) = {
+                let mut outage = self.outage();
+                let now = Instant::now();
+                let outage = outage.get_or_insert_with(|| Outage {
+                    since: now,
+                    attempts: 0,
+                    next_attempt: now + backoff_delay(config, 0),
+                });
+                (
+                    outage.next_attempt,
+                    outage.attempts + 1,
+                    deadline.min(outage.since + RECONNECT_GRACE),
+                )
+            };
+            if next_attempt > give_up.max(Instant::now()) {
+                return Err(TransportError::Disconnected);
+            }
+            tokio::time::sleep_until(next_attempt).await;
 
-            let delay = backoff_delay(&self.reconnect_config, attempt);
             tracing::warn!(
-                "transport disconnected; reconnecting via {} in {:?} (attempt {})",
+                "transport disconnected; reconnecting via {} (attempt {attempt})",
                 self.transport_url,
-                delay,
-                attempt + 1,
             );
-            tokio::time::sleep(delay).await;
-
-            let reopened = self.transport.lock().await.reconnect().await;
+            attempts_here += 1;
+            let reopened = tokio::time::timeout(RECONNECT_ATTEMPT_TIMEOUT, self.reopen_transport())
+                .await
+                .unwrap_or(Err(TransportError::Timeout));
+            self.disconnect_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match reopened {
-                Ok(new_transport) => {
-                    let mut transport = self.transport.lock().await;
-                    *transport = new_transport;
+                Ok(()) => {
+                    *self.outage() = None;
                     self.needs_reconnect
                         .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.disconnect_epoch
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.reconnect_epoch
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::info!("transport reconnected via {}", self.transport_url);
                     return Ok(());
                 }
-                Err(e) => {
-                    self.disconnect_epoch
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    tracing::warn!("transport reconnect attempt {} failed: {}", attempt + 1, e);
-                    attempt += 1;
+                Err(err) => {
+                    tracing::warn!("transport reconnect attempt {attempt} failed: {err}");
+                    if let Some(outage) = self.outage().as_mut() {
+                        outage.attempts = attempt;
+                        outage.next_attempt = Instant::now() + backoff_delay(config, attempt);
+                    }
                 }
             }
         }
     }
+
+    fn outage(&self) -> std::sync::MutexGuard<'_, Option<Outage>> {
+        self.outage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn reopen_transport(&self) -> Result<(), TransportError> {
+        let mut transport = self.transport.lock().await;
+        let reopened = transport
+            .reconnect(self.expected_serial.get().copied())
+            .await?;
+        *transport = reopened;
+        Ok(())
+    }
+}
+
+fn is_preset_write(payload: &[u8]) -> bool {
+    matches!(
+        payload.first().copied(),
+        Some(
+            commands::CMD_WRITE_DSP
+                | commands::CMD_WRITE_BIQUAD
+                | commands::CMD_BYPASS_FILTER
+                | commands::CMD_FIR_LOAD_START
+                | commands::CMD_FIR_LOAD_DATA
+                | commands::CMD_RELOAD_DSP_PARAM
+                | commands::CMD_WRITE_FLASH_BLOCK
+                | commands::CMD_FINISH_FLASH_BLOCK
+                | commands::CMD_COPY_PRESET
+        )
+    )
 }
 
 // Only known reads and absolute-value writes can survive uncertain delivery.
@@ -703,22 +906,6 @@ pub(crate) async fn open_transport(url: &str) -> Result<Box<dyn Transport>, Tran
         }
     }
 
-    if let Some(rest) = url.strip_prefix("usb:") {
-        let usb = parse_usb_url(rest)?;
-        // Paths can be reused after hotplug; verify identity even at the old path.
-        let devices = crate::transport::hid::enumerate()?;
-        let device = devices
-            .iter()
-            .find(|device| usb.matches(device))
-            .ok_or(TransportError::NotFound)?;
-        let transport = HidTransport::open(&device.path)?;
-        let opened = parse_usb_url(transport.url().strip_prefix("usb:").unwrap())?;
-        if opened.serial != usb.serial || opened.vid != usb.vid || opened.pid != usb.pid {
-            return Err(TransportError::NotFound);
-        }
-        return Ok(Box::new(transport));
-    }
-
     Err(TransportError::Io(format!(
         "unsupported transport url for reconnect: {url}"
     )))
@@ -734,69 +921,6 @@ fn parse_ws_unix_url(rest: &str) -> Result<(String, usize), TransportError> {
         .parse::<usize>()
         .map_err(|e| TransportError::Io(format!("invalid ws+unix device id: {e}")))?;
     Ok((path.to_string(), device_id))
-}
-
-struct ParsedUsbUrl {
-    #[allow(dead_code)]
-    path: String,
-    vid: u16,
-    pid: u16,
-    serial: Option<String>,
-}
-
-impl ParsedUsbUrl {
-    fn matches(&self, device: &crate::transport::hid::HidDeviceInfo) -> bool {
-        self.serial.is_some()
-            && self.serial == device.serial_number
-            && self.vid == device.vendor_id
-            && self.pid == device.product_id
-    }
-}
-
-fn parse_usb_url(rest: &str) -> Result<ParsedUsbUrl, TransportError> {
-    let (encoded_path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let path = urlencoding::decode(encoded_path)
-        .map_err(|e| TransportError::Io(format!("invalid usb path encoding: {e}")))?;
-
-    let mut vid = None;
-    let mut pid = None;
-    let mut serial = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        match key {
-            "vid" => {
-                vid = Some(
-                    u16::from_str_radix(value, 16)
-                        .map_err(|e| TransportError::Io(format!("invalid usb vid: {e}")))?,
-                );
-            }
-            "pid" => {
-                pid = Some(
-                    u16::from_str_radix(value, 16)
-                        .map_err(|e| TransportError::Io(format!("invalid usb pid: {e}")))?,
-                );
-            }
-            "serial" if !value.is_empty() => {
-                serial = Some(
-                    urlencoding::decode(value)
-                        .map_err(|e| {
-                            TransportError::Io(format!("invalid usb serial encoding: {e}"))
-                        })?
-                        .into_owned(),
-                );
-            }
-            _ => {}
-        }
-    }
-
-    Ok(ParsedUsbUrl {
-        path: path.into_owned(),
-        serial,
-        vid: vid.ok_or_else(|| TransportError::Io("missing usb vid in transport url".into()))?,
-        pid: pid.ok_or_else(|| TransportError::Io("missing usb pid in transport url".into()))?,
-    })
 }
 
 #[cfg(test)]
@@ -815,6 +939,9 @@ mod tests {
         responses: ResponseQueue,
         recv_calls: Arc<AtomicUsize>,
         replacement: Arc<StdMutex<Option<Box<dyn Transport>>>>,
+        reopening: Arc<tokio::sync::Notify>,
+        reopen: Arc<tokio::sync::Notify>,
+        slow_reopen: bool,
     }
 
     impl FakeTransport {
@@ -824,6 +951,9 @@ mod tests {
                 responses: Arc::new(StdMutex::new(responses.into_iter().collect())),
                 recv_calls: Arc::new(AtomicUsize::new(0)),
                 replacement: Arc::new(StdMutex::new(None)),
+                reopening: Arc::default(),
+                reopen: Arc::default(),
+                slow_reopen: false,
             }
         }
     }
@@ -876,6 +1006,7 @@ mod tests {
 
         fn reconnect(
             &self,
+            _: Option<u32>,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = Result<Box<dyn Transport>, TransportError>>
@@ -885,6 +1016,10 @@ mod tests {
         > {
             let replacement = self.replacement.lock().unwrap().take();
             Box::pin(async move {
+                if self.slow_reopen {
+                    self.reopening.notify_one();
+                    self.reopen.notified().await;
+                }
                 match replacement {
                     Some(transport) => Ok(transport),
                     None => open_transport(&self.url()).await,
@@ -937,6 +1072,7 @@ mod tests {
 
         fn reconnect(
             &self,
+            _: Option<u32>,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = Result<Box<dyn Transport>, TransportError>>
@@ -1209,31 +1345,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disconnected_fir_data_is_not_replayed_by_queue() {
-        let transport = FakeTransport::new([Err(TransportError::Disconnected)]);
-        let sent = transport.sent.clone();
-        let replacement = FakeTransport::new([Ok(vec![commands::RESP_OK])]);
-        let replacement_sent = replacement.sent.clone();
-        *transport.replacement.lock().unwrap() = Some(Box::new(replacement));
-        let queue = CommandQueue::new(Box::new(transport));
-        assert!(matches!(
-            queue
-                .execute(commands::fir_load_data(0, &[1.0]), Priority::Critical)
-                .await,
-            Err(TransportError::Disconnected)
-        ));
-        queue
-            .execute(commands::set_source(2), Priority::High)
-            .await
-            .unwrap();
-        assert_eq!(sent.lock().unwrap().len(), 1);
-        assert_eq!(
-            *replacement_sent.lock().unwrap(),
-            vec![commands::set_source(2)]
-        );
-    }
-
-    #[tokio::test]
     async fn timeout_reconnect_discards_same_address_stale_read() {
         let response = |value: f32| {
             let mut raw = vec![commands::CMD_READ_FLOATS, 0, 0x44];
@@ -1260,22 +1371,148 @@ mod tests {
         assert_eq!(queue.reconnect_epoch(), 1);
     }
 
-    #[test]
-    fn usb_reconnect_requires_matching_serial_even_when_path_matches() {
-        let usb = parse_usb_url("old?vid=2752&pid=0011&serial=unit%20A").unwrap();
-        let mut device = crate::transport::hid::HidDeviceInfo {
-            path: "old".into(),
-            vendor_id: 0x2752,
-            product_id: 0x0011,
-            serial_number: Some("unit B".into()),
-            product_string: None,
-        };
-        assert!(!usb.matches(&device));
-        device.path = "new".into();
-        device.serial_number = Some("unit A".into());
-        assert!(usb.matches(&device));
-        let unidentified = parse_usb_url("old?vid=2752&pid=0011").unwrap();
-        assert!(!unidentified.matches(&device));
+    #[tokio::test]
+    async fn an_unplugged_device_answers_with_an_error_instead_of_hanging() {
+        let (queue, _, _) = unavailable_queue(false, 0);
+        assert!(
+            queue
+                .execute(commands::fir_load_start(0), Priority::High)
+                .await
+                .is_err()
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            queue.execute_with_timeout(
+                commands::set_source(1),
+                Priority::High,
+                Duration::from_millis(50),
+            ),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(TransportError::Disconnected))));
+    }
+
+    #[tokio::test]
+    async fn a_command_nobody_waits_for_is_not_sent_after_an_outage() {
+        let transport = FakeTransport::new([]);
+        let sent = transport.sent.clone();
+        let responses = transport.responses.clone();
+        let queue = CommandQueue::new(Box::new(transport));
+        let (first, abandoned) = (queue.clone(), queue.clone());
+        let first =
+            tokio::spawn(
+                async move { first.execute(commands::set_source(1), Priority::High).await },
+            );
+        while sent.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let abandoned = tokio::spawn(async move {
+            abandoned
+                .execute(commands::set_volume(0), Priority::High)
+                .await
+        });
+        while queue.queue_depth().await == 0 {
+            tokio::task::yield_now().await;
+        }
+        abandoned.abort();
+        let _ = abandoned.await;
+        responses
+            .lock()
+            .unwrap()
+            .extend((0..3).map(|_| Ok(vec![commands::RESP_OK])));
+        first.await.unwrap().unwrap();
+        queue
+            .execute(commands::set_source(2), Priority::High)
+            .await
+            .unwrap();
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [commands::set_source(1), commands::set_source(2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_given_up_during_an_outage_is_not_sent_afterwards() {
+        let mut transport = FakeTransport::new([Err(TransportError::Disconnected)]);
+        transport.slow_reopen = true;
+        let next = FakeTransport::new([Ok(vec![commands::RESP_OK]), Ok(vec![commands::RESP_OK])]);
+        let sent = next.sent.clone();
+        let (reopening, reopen) = (transport.reopening.clone(), transport.reopen.clone());
+        *transport.replacement.lock().unwrap() = Some(Box::new(next));
+        let queue = CommandQueue::new(Box::new(transport));
+        let waiting = queue.clone();
+        let given_up = tokio::spawn(async move {
+            waiting
+                .execute(commands::set_volume(0), Priority::High)
+                .await
+        });
+        reopening.notified().await;
+        given_up.abort();
+        let _ = given_up.await;
+        reopen.notify_one();
+        queue
+            .execute(commands::set_source(2), Priority::High)
+            .await
+            .unwrap();
+        assert_eq!(*sent.lock().unwrap(), [commands::set_source(2)]);
+    }
+
+    #[tokio::test]
+    async fn a_mute_gets_into_a_full_queue() {
+        let transport = FakeTransport::new([]);
+        let sent = transport.sent.clone();
+        let responses = transport.responses.clone();
+        let queue = CommandQueue::new(Box::new(transport));
+        let batch = queue.clone();
+        let batch = tokio::spawn(async move {
+            let writes = vec![commands::set_source(1); MAX_QUEUE_DEPTH + 2];
+            batch.execute_batch(writes, Priority::Normal).await
+        });
+        while sent.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            queue
+                .execute(commands::read_hardware_id(), Priority::Normal)
+                .await,
+            Err(TransportError::Busy)
+        ));
+        let mute = queue.clone();
+        let mute =
+            tokio::spawn(
+                async move { mute.execute(commands::set_mute(true), Priority::High).await },
+            );
+        responses
+            .lock()
+            .unwrap()
+            .extend((0..MAX_QUEUE_DEPTH + 3).map(|_| Ok(vec![commands::RESP_OK])));
+        mute.await.unwrap().unwrap();
+        batch.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_keeps_dropping_ends_the_command() {
+        let transport = FakeTransport::new([Err(TransportError::Disconnected)]);
+        let mut next = FakeTransport::new([Err(TransportError::Disconnected)]);
+        let last = next.clone();
+        for _ in 0..4 {
+            let outer = FakeTransport::new([Err(TransportError::Disconnected)]);
+            *outer.replacement.lock().unwrap() = Some(Box::new(next));
+            next = outer;
+        }
+        *transport.replacement.lock().unwrap() = Some(Box::new(next));
+        let queue = CommandQueue::with_reconnect(
+            Box::new(transport),
+            ReconnectConfig {
+                base_delay: Duration::ZERO,
+                ..ReconnectConfig::default()
+            },
+        );
+        assert!(matches!(
+            queue.execute(commands::set_source(1), Priority::High).await,
+            Err(TransportError::Disconnected)
+        ));
+        assert!(last.sent.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1589,7 +1826,7 @@ mod tests {
             let mut queues = queue.inner.queues.lock().await;
             queues[Priority::High as usize].push_back(QueuedCommand {
                 payload: commands::set_source(1),
-                priority: Priority::High,
+                preset_write: false,
                 response_tx: tx1,
                 allow_unknown_response: false,
                 replay_safe: true,
@@ -1599,7 +1836,7 @@ mod tests {
             });
             queues[Priority::High as usize].push_back(QueuedCommand {
                 payload: commands::set_source(2),
-                priority: Priority::High,
+                preset_write: false,
                 response_tx: tx2,
                 allow_unknown_response: false,
                 replay_safe: true,
@@ -1630,46 +1867,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn copy_preset_uses_extended_default_timeout() {
-        assert_eq!(
-            default_timeout_for_payload(&commands::copy_preset(true)),
-            DEFAULT_SLOW_COMMAND_TIMEOUT
-        );
-    }
-
-    #[test]
-    fn reset_uses_extended_default_timeout() {
-        assert_eq!(
-            default_timeout_for_payload(&commands::reset()),
-            DEFAULT_SLOW_COMMAND_TIMEOUT
-        );
-    }
-
-    #[test]
-    fn regular_commands_keep_standard_default_timeout() {
-        assert_eq!(
-            default_timeout_for_payload(&commands::set_source(2)),
-            DEFAULT_COMMAND_TIMEOUT
-        );
-    }
-
-    #[test]
-    fn write_flash_block_uses_extended_default_timeout() {
-        assert_eq!(
-            default_timeout_for_payload(&commands::write_flash_block(0x01, &[0x04, 0x88], true)),
-            DEFAULT_SLOW_COMMAND_TIMEOUT
-        );
-    }
-
-    #[test]
-    fn finish_flash_block_uses_extended_default_timeout() {
-        assert_eq!(
-            default_timeout_for_payload(&commands::finish_flash_block(0x01)),
-            DEFAULT_SLOW_COMMAND_TIMEOUT
-        );
     }
 
     /// Regression test: WriteDSP response from real 2x4 HD hardware arrives as

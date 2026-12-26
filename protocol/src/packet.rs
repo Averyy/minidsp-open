@@ -31,7 +31,7 @@ pub const HID_DATA_SIZE: usize = 63;
 /// Encode a command payload into a length-prefixed, checksummed frame.
 ///
 /// Returns the frame bytes (length + payload + checksum). Does NOT include
-/// HID report ID or padding — use [`wrap_hid`] for that.
+/// HID report ID or padding — use [`encode_hid`] for that.
 ///
 /// # Panics
 /// Panics if payload exceeds 254 bytes (length field is self-inclusive u8).
@@ -50,21 +50,20 @@ pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// Wrap an encoded frame into a 64-byte HID report.
+/// Encode a payload into a single 64-byte HID report: report ID `0x00`, the
+/// frame, then `0xFF` padding, matching the official Device Console USB path.
 ///
-/// Prepends report ID `0x00` and pads with `0xFF` to fill the remaining
-/// 63-byte data area. This matches the official Device Console USB path.
-pub fn wrap_hid(frame: &[u8]) -> [u8; HID_REPORT_SIZE] {
+/// Returns `None` when the payload exceeds [`MAX_PAYLOAD`]: a longer frame
+/// would lose its checksum.
+pub fn encode_hid(payload: &[u8]) -> Option<[u8; HID_REPORT_SIZE]> {
+    if payload.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let frame = encode_frame(payload);
     let mut report = [0xFF; HID_REPORT_SIZE];
-    report[0] = 0x00; // report ID
-    let copy_len = frame.len().min(HID_DATA_SIZE);
-    report[1..1 + copy_len].copy_from_slice(&frame[..copy_len]);
-    report
-}
-
-/// Encode a payload and wrap it in a single HID report.
-pub fn encode_hid(payload: &[u8]) -> [u8; HID_REPORT_SIZE] {
-    wrap_hid(&encode_frame(payload))
+    report[0] = 0x00;
+    report[1..1 + frame.len()].copy_from_slice(&frame);
+    Some(report)
 }
 
 /// Decode a frame from raw bytes (length + payload + checksum).
@@ -200,27 +199,44 @@ pub fn decode_hid_response(data: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Parse a TCP stream frame. TCP framing: `buf[0]` is self-inclusive length,
-/// read `buf[0] + 1` bytes total (the extra byte is the checksum).
+/// Outcome of looking for a request frame at the front of a TCP stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TcpDecode {
+    /// Keep the buffer and read more bytes.
+    Incomplete,
+    /// Drop this many bytes of padding or corrupt data, then decode again.
+    Discard(usize),
+    /// A frame's payload and the bytes it consumed, padding included.
+    Frame(Vec<u8>, usize),
+}
+
+/// Decode one client request (`[len][payload][checksum]`) from a TCP stream,
+/// tolerating the 0x00 or 0xFF padding and corrupt frames that 64-byte HID
+/// reports leave between commands.
 ///
-/// Returns `(payload, bytes_consumed)` or None if insufficient data.
-pub fn decode_tcp_frame(data: &[u8]) -> Option<(Vec<u8>, usize)> {
-    // Skip zero-byte padding
+/// A request fits one HID report, so any other length byte is padding rather
+/// than a frame start worth waiting for. An incomplete candidate stays
+/// buffered so a checksum-valid sequence inside its payload cannot run.
+pub fn decode_tcp_frame(data: &[u8]) -> TcpDecode {
     let mut offset = 0;
-    while offset < data.len() && data[offset] == 0 {
+    while offset < data.len() {
+        let len = data[offset] as usize;
+        if !(2..HID_REPORT_SIZE).contains(&len) {
+            offset += 1;
+            continue;
+        }
+        if data.len() - offset < len + 1 {
+            break;
+        }
+        if let Some(payload) = decode_frame(&data[offset..=offset + len]) {
+            return TcpDecode::Frame(payload, offset + len + 1);
+        }
         offset += 1;
     }
-    if offset >= data.len() {
-        return None;
+    match offset {
+        0 => TcpDecode::Incomplete,
+        _ => TcpDecode::Discard(offset),
     }
-    let len = data[offset] as usize;
-    let total = len + 1; // +1 for checksum byte appended after
-    if data.len() - offset < total {
-        return None;
-    }
-    let frame = &data[offset..offset + total];
-    let payload = decode_frame(frame)?;
-    Some((payload, offset + total))
 }
 
 /// Encode a response frame for TCP (no checksum in server responses per protocol).
@@ -376,7 +392,7 @@ mod tests {
     #[test]
     fn hid_request_format() {
         let payload = &[0x42, 0x10]; // SetVolume, value=0x10
-        let report = encode_hid(payload);
+        let report = encode_hid(payload).unwrap();
         assert_eq!(report.len(), 64);
         assert_eq!(report[0], 0x00); // report ID
         // Remaining bytes after frame should be 0xFF padding
@@ -389,7 +405,8 @@ mod tests {
     #[test]
     fn hid_max_payload_matches_official_64_byte_reports() {
         let payload = vec![0xaa; MAX_PAYLOAD];
-        let report = encode_hid(&payload);
+        let report = encode_hid(&payload).unwrap();
+        assert_eq!(encode_hid(&[0xaa; MAX_PAYLOAD + 1]), None);
         assert_eq!(report.len(), HID_REPORT_SIZE);
         assert_eq!(report[0], 0x00);
         assert_eq!(report[1], (payload.len() + 1) as u8);
@@ -523,13 +540,30 @@ mod tests {
     }
 
     #[test]
-    fn tcp_frame_with_padding() {
-        let frame = encode_frame(&[0x31]);
-        let mut tcp_data = vec![0x00, 0x00]; // zero padding
-        tcp_data.extend_from_slice(&frame);
-        let (payload, consumed) = decode_tcp_frame(&tcp_data).unwrap();
-        assert_eq!(payload, &[0x31]);
-        assert_eq!(consumed, 2 + frame.len()); // 2 padding + frame
+    fn tcp_requests_survive_padding_and_a_corrupt_frame() {
+        let mut data = encode_frame(&[0x31]);
+        data.resize(64, 0xff);
+        let mut corrupt = encode_frame(&[0x42, 0x80]);
+        *corrupt.last_mut().unwrap() ^= 1;
+        data.extend(corrupt);
+        data.extend(encode_frame(&[0x34, 0x02]));
+        let mut payloads = Vec::new();
+        loop {
+            match decode_tcp_frame(&data) {
+                TcpDecode::Frame(payload, consumed) => {
+                    payloads.push(payload);
+                    data.drain(..consumed);
+                }
+                TcpDecode::Discard(count) => {
+                    data.drain(..count);
+                }
+                TcpDecode::Incomplete => break,
+            }
+        }
+        assert_eq!(payloads, [vec![0x31], vec![0x34, 0x02]]);
+        assert!(data.is_empty());
+        assert_eq!(decode_tcp_frame(&[3, 0x42]), TcpDecode::Incomplete);
+        assert_eq!(decode_tcp_frame(&[0, 3, 0x42]), TcpDecode::Discard(1));
     }
 
     #[test]

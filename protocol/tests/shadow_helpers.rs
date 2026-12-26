@@ -110,13 +110,12 @@ fn raw_biquad_writes_decode_coefficients_bit_exactly() {
             let expected = coeffs.map(|v| {
                 dialect::decode_value(&dialect::encode_value(v, &dialect), &dialect).to_bits()
             });
-            for len in 0..26 {
+            for len in 0..payload.len() {
                 assert!(parse_raw_write_biquad(&payload[..len], &dialect).is_none());
             }
             let (parsed_addr, parsed) = parse_raw_write_biquad(&payload, &dialect).unwrap();
-            // Both original clients retain the legacy address write flag.
             let expected_addr = if dialect == Dialect::OLD {
-                addr | 0x8000
+                addr & 0x7fff
             } else {
                 addr
             };
@@ -130,9 +129,14 @@ fn raw_biquad_writes_decode_coefficients_bit_exactly() {
                     .map(f32::to_bits),
                 expected
             );
-            payload[1] = 0x81;
+            let flag_byte = payload[1];
+            payload[1] = if dialect == Dialect::OLD {
+                flag_byte & 0x7f
+            } else {
+                0x81
+            };
             assert!(parse_raw_write_biquad(&payload, &dialect).is_none());
-            payload[1] = 0x80;
+            payload[1] = flag_byte;
             payload[0] = commands::CMD_WRITE_DSP;
             assert!(parse_raw_write_biquad(&payload, &dialect).is_none());
         }
@@ -141,28 +145,37 @@ fn raw_biquad_writes_decode_coefficients_bit_exactly() {
 
 #[test]
 fn raw_bypass_writes_keep_the_flag_and_primary_address() {
-    let mut seed = 0xcafe_babe;
-    for ctrl in 0..=u8::MAX {
-        let addr = next(&mut seed) as u16;
-        let payload = [
-            commands::CMD_BYPASS_FILTER,
-            ctrl,
-            (addr >> 8) as u8,
-            addr as u8,
-            0xaa,
-            0xff,
-        ];
-        assert_eq!(
-            parse_raw_bypass_filter(&payload),
-            Some((addr, ctrl >= 0x80))
-        );
-        for len in 0..6 {
-            assert!(parse_raw_bypass_filter(&payload[..len]).is_none());
+    let parse = parse_raw_bypass_filter;
+    for (payload, bypass) in [
+        (&[0x19, 0x80, 0x20, 0xbc][..], true),
+        (&[0x19, 0x00, 0x20, 0xbc][..], false),
+        (&[0x19, 0x80, 0x20, 0xbc, 0x00, 0x00][..], true),
+    ] {
+        assert_eq!(parse(payload, &Dialect::NEW), Some((0x20bc, bypass)));
+        assert!(parse(&payload[..3], &Dialect::NEW).is_none());
+    }
+    for bypass in [true, false] {
+        for dialect in [Dialect::NEW, Dialect::OLD] {
+            let payload = commands::bypass_filter(0x0142, bypass, &dialect);
+            assert_eq!(parse(&payload, &dialect), Some((0x0142, bypass)));
         }
     }
-    assert!(parse_raw_bypass_filter(&[0xff; 6]).is_none());
-    // Preserve the original parsers' minimum length, even for legacy commands.
-    assert!(parse_raw_bypass_filter(&commands::bypass_filter(24, true, &Dialect::OLD)).is_none());
+    assert!(parse(&[0x19, 0x81], &Dialect::OLD).is_none());
+    assert!(parse(&[0xff; 6], &Dialect::NEW).is_none());
+}
+
+#[test]
+fn raw_dsp_write_addresses_follow_the_dialect() {
+    for dialect in [Dialect::NEW, Dialect::OLD] {
+        for payload in [
+            commands::write_dsp(0x0165, 1.0, true, &dialect),
+            commands::write_dsp_delay(0x0165, 48, true, &dialect),
+        ] {
+            assert_eq!(parse_raw_dsp_write_addr(&payload, &dialect), Some(0x0165));
+            let short = &payload[..payload.len() - 1];
+            assert!(parse_raw_dsp_write_addr(short, &dialect).is_none());
+        }
+    }
 }
 
 #[test]
@@ -245,7 +258,8 @@ fn arbitrary_payloads_are_safe_in_all_dialects() {
                         value_format,
                     };
                     let _ = parse_raw_write_biquad(&payload, &dialect);
-                    let _ = parse_raw_bypass_filter(&payload);
+                    let _ = parse_raw_bypass_filter(&payload, &dialect);
+                    let _ = parse_raw_dsp_write_addr(&payload, &dialect);
                     let _ = parse_raw_selector_write(&payload, &dialect);
                     let _ = parse_raw_linked_selector_write(&payload, &dialect);
                 }

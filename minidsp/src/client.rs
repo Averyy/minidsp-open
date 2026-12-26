@@ -6,11 +6,13 @@ use getrandom::getrandom;
 use minidsp_protocol::commands::{self, HardwareId, Response};
 use minidsp_protocol::default_preset::{DefaultPresetImage, default_preset_image_for_dsp};
 use minidsp_protocol::device::DeviceProfile;
-use minidsp_protocol::device::dsp::{BassManagement, FirFilter};
+use minidsp_protocol::device::dsp::{BassManagement, FirFilter, RoutingMatrix};
 use minidsp_protocol::device::probe;
 use minidsp_protocol::dialect::ValueFormat;
 use minidsp_protocol::eeprom;
 use minidsp_protocol::shadow::{PeqShadow, build_peq_shadow, sanitize_shadow_preferred_scalar};
+pub use minidsp_protocol::snapshot::{CachedPeqShadow, PresetShadowState};
+use minidsp_protocol::snapshot::{SnapshotError, default_preset_shadow};
 use minidsp_protocol::status::{
     BiquadCoeffs, BmChannelConfig, BmChannelPatch, BmMixerCellConfig, BmMixerCellPatch,
     BmStateConfig, CompressorConfig, ConfigReadback, ConfigReadbackSource, CrossoverGroupConfig,
@@ -19,8 +21,9 @@ use minidsp_protocol::status::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 #[path = "client/shadow.rs"]
 mod shadow;
@@ -39,33 +42,21 @@ pub enum ClientError {
     Timeout,
     #[error("unsupported operation for this device")]
     Unsupported,
+    /// Refused because of the device's current state, before any write.
+    #[error("{0}")]
+    Conflict(String),
+    /// A snapshot refused before anything was written.
+    #[error("{0}")]
+    Snapshot(#[from] SnapshotError),
 }
 
-/// Saved PEQ state for measurement mode restore.
-#[derive(Debug, Clone)]
-pub struct SavedPeqState {
-    /// (addr, coefficients, bypass) tuples for all PEQ bands that were saved.
-    pub bands: Vec<(u16, [f32; 5], bool)>,
-}
-
-#[derive(Debug, Clone)]
-struct PendingWrite {
-    bands: Vec<(u16, [f32; 5], bool)>,
-}
-
+/// The PEQ bypass switches measurement mode changed. Coefficients are left
+/// alone, so a filter this controller never saw can't be lost.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct CachedPeqShadow {
-    pub coeffs: [f32; 5],
-    pub bypass: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct PresetShadowState {
-    pub peq: HashMap<u16, CachedPeqShadow>,
-    pub selector: HashMap<u16, u16>,
-    pub scalar: HashMap<u16, u32>,
-    #[serde(default)]
-    pub fir_blocks: HashMap<u16, Vec<f32>>,
+pub struct SavedPeqState {
+    pub preset: u8,
+    /// (address, bypassed) per band.
+    pub bands: Vec<(u16, bool)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -82,6 +73,8 @@ pub struct DeviceShadowState {
     pub preset_tokens: HashMap<u8, [u8; 4]>,
     #[serde(default)]
     pub trusted_snapshot_presets: HashSet<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<SavedPeqState>,
 }
 
 const MASTER_STATUS_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -112,6 +105,8 @@ const DSP_READ_TIMEOUT: Duration = Duration::from_millis(750);
 const METER_READ_TIMEOUT: Duration = Duration::from_millis(750);
 const FLASH_BLOCK_PRESET_VALUES: u8 = 0x01;
 const FLASH_BLOCK_PRESET_BYPASS: u8 = 0x02;
+const IDENTITY_ATTEMPTS: u32 = 5;
+const IDENTITY_RETRY_DELAY: Duration = Duration::from_millis(200);
 const RECOVERY_MODIFICATION_TOKEN: [u8; 4] = [0xFE, 0xEF, 0x8F, 0xCF];
 
 fn generate_modification_token() -> Result<[u8; 4], ClientError> {
@@ -120,6 +115,38 @@ fn generate_modification_token() -> Result<[u8; 4], ClientError> {
         ClientError::Protocol(format!("failed to generate modification token: {err}"))
     })?;
     Ok(token)
+}
+
+/// An error reply must not pass for an identity: a wrong profile means wrong
+/// register addresses for as long as the client lives. A busy bridge answers
+/// with an error for a moment, so ask a few times.
+async fn read_identity<T>(
+    queue: &CommandQueue,
+    request: Vec<u8>,
+    what: &str,
+    parse: impl Fn(Response) -> Option<T>,
+) -> Result<T, ClientError> {
+    for attempt in 0..IDENTITY_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(IDENTITY_RETRY_DELAY).await;
+        }
+        let response = queue.execute(request.clone(), Priority::Critical).await?;
+        if let Some(value) = parse(response) {
+            return Ok(value);
+        }
+    }
+    Err(ClientError::Protocol(format!(
+        "the device did not report its {what}"
+    )))
+}
+
+fn require_finite(values: &[f32], what: &str) -> Result<(), ClientError> {
+    match values.iter().find(|value| !value.is_finite()) {
+        None => Ok(()),
+        Some(value) => Err(ClientError::Protocol(format!(
+            "{what} must be a finite number, not {value}"
+        ))),
+    }
 }
 
 fn build_preset_values_block(params: &[u8]) -> Vec<u8> {
@@ -146,198 +173,6 @@ fn build_preset_bypass_block(bypass: &[u8]) -> Vec<u8> {
     block
 }
 
-fn default_bypass_map(image: &DefaultPresetImage) -> HashMap<u16, bool> {
-    let mut map = HashMap::new();
-    for chunk in image.bypass.as_chunks::<3>().0.iter() {
-        let addr = u16::from_be_bytes([chunk[1], chunk[2]]);
-        map.insert(addr, chunk[0] & 0x80 != 0);
-    }
-    map
-}
-
-fn default_param_word(image: &DefaultPresetImage, addr: u16) -> Option<u32> {
-    let offset = addr as usize * 4;
-    let bytes: [u8; 4] = image.params.get(offset..offset + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn default_param_coeffs(image: &DefaultPresetImage, addr: u16) -> Option<[f32; 5]> {
-    let mut coeffs = [0.0; 5];
-    for (idx, coeff) in coeffs.iter_mut().enumerate() {
-        *coeff = f32::from_bits(default_param_word(image, addr + idx as u16)?);
-    }
-    Some(coeffs)
-}
-
-fn default_preset_shadow(profile: &DeviceProfile, image: &DefaultPresetImage) -> PresetShadowState {
-    let mut snapshot = PresetShadowState::default();
-    let bypass = default_bypass_map(image);
-    let Some(table) = profile.dsp_table else {
-        return snapshot;
-    };
-
-    for input in table.inputs {
-        if let Some(mute) = input.mute
-            && let Some(value) = default_param_word(image, mute)
-        {
-            snapshot.selector.insert(mute, value as u16);
-        }
-        if let Some(gain) = input.gain
-            && let Some(value) = default_param_word(image, gain)
-        {
-            snapshot.scalar.insert(gain, value);
-        }
-        if let Some(polarity) = input.polarity
-            && let Some(value) = default_param_word(image, polarity)
-        {
-            snapshot.selector.insert(polarity, value as u16);
-        }
-        for band in input.peq {
-            if let Some(coeffs) = default_param_coeffs(image, band.addr) {
-                snapshot.peq.insert(
-                    band.addr,
-                    CachedPeqShadow {
-                        coeffs,
-                        bypass: bypass.get(&band.addr).copied().unwrap_or(false),
-                    },
-                );
-            }
-        }
-        if let Some(fir) = input.fir
-            && let Some(value) = default_param_word(image, fir.taps_count)
-        {
-            snapshot.selector.insert(fir.taps_count, value as u16);
-            if let Some(bypass) = default_param_word(image, fir.bypass) {
-                snapshot.selector.insert(fir.bypass, bypass as u16);
-            }
-            if let Some(block) = default_fir_block(image, &snapshot, fir) {
-                snapshot
-                    .fir_blocks
-                    .insert(block.data_start, block.coefficients);
-            }
-        }
-    }
-
-    for output in table.outputs {
-        if let Some(value) = default_param_word(image, output.mute) {
-            snapshot.selector.insert(output.mute, value as u16);
-        }
-        if let Some(value) = default_param_word(image, output.gain) {
-            snapshot.scalar.insert(output.gain, value);
-        }
-        if let Some(delay) = output.delay
-            && let Some(value) = default_param_word(image, delay)
-        {
-            snapshot.scalar.insert(delay, value);
-        }
-        if let Some(polarity) = output.polarity
-            && let Some(value) = default_param_word(image, polarity)
-        {
-            snapshot.selector.insert(polarity, value as u16);
-        }
-        for band in output.peq {
-            if let Some(coeffs) = default_param_coeffs(image, band.addr) {
-                snapshot.peq.insert(
-                    band.addr,
-                    CachedPeqShadow {
-                        coeffs,
-                        bypass: bypass.get(&band.addr).copied().unwrap_or(false),
-                    },
-                );
-            }
-        }
-        if let Some(fir) = output.fir {
-            if let Some(value) = default_param_word(image, fir.bypass) {
-                snapshot.selector.insert(fir.bypass, value as u16);
-            }
-            if let Some(value) = default_param_word(image, fir.taps_count) {
-                snapshot.selector.insert(fir.taps_count, value as u16);
-            }
-            if let Some(block) = default_fir_block(image, &snapshot, fir) {
-                snapshot
-                    .fir_blocks
-                    .insert(block.data_start, block.coefficients);
-            }
-        }
-        if let Some(crossover) = output.crossover {
-            for base in [crossover.lpf_addr, crossover.hpf_addr] {
-                for idx in 0..4u16 {
-                    let addr = base + idx * 5;
-                    if let Some(coeffs) = default_param_coeffs(image, addr) {
-                        snapshot.peq.insert(
-                            addr,
-                            CachedPeqShadow {
-                                coeffs,
-                                bypass: bypass.get(&addr).copied().unwrap_or(false),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        if let Some(comp) = output.compressor {
-            if let Some(value) = default_param_word(image, comp.bypass) {
-                snapshot.selector.insert(comp.bypass, value as u16);
-            }
-            for addr in [
-                comp.threshold,
-                comp.gain,
-                comp.ratio,
-                comp.knee,
-                comp.attack,
-                comp.release,
-            ] {
-                if let Some(value) = default_param_word(image, addr) {
-                    snapshot.scalar.insert(addr, value);
-                }
-            }
-        }
-    }
-
-    let routing_span = table.routing.rows as u16 * table.routing.cols as u16;
-    for offset in 0..routing_span {
-        let status_addr = table.routing.status_base + offset;
-        if let Some(value) = default_param_word(image, status_addr) {
-            snapshot.selector.insert(status_addr, value as u16);
-        }
-        let gain_addr = table.routing.gain_base + offset;
-        if let Some(value) = default_param_word(image, gain_addr) {
-            snapshot.scalar.insert(gain_addr, value);
-        }
-        if let Some(polarity_base) = table.routing.polarity_base {
-            let polarity_addr = polarity_base + offset;
-            if let Some(value) = default_param_word(image, polarity_addr) {
-                snapshot.selector.insert(polarity_addr, value as u16);
-            }
-        }
-    }
-
-    snapshot
-}
-
-fn default_fir_block(
-    image: &DefaultPresetImage,
-    shadow: &PresetShadowState,
-    fir: FirFilter,
-) -> Option<crate::snapshot::SnapshotFirBlock> {
-    let taps = shadow.selector.get(&fir.taps_count).copied().unwrap_or(0) as usize;
-    if taps == 0 {
-        return None;
-    }
-
-    let mut coefficients = Vec::with_capacity(taps);
-    for offset in 0..taps {
-        coefficients.push(f32::from_bits(default_param_word(
-            image,
-            fir.data_start + offset as u16,
-        )?));
-    }
-    Some(crate::snapshot::SnapshotFirBlock {
-        data_start: fir.data_start,
-        coefficients,
-    })
-}
-
 /// Connected MiniDSP device client.
 pub struct MiniDspClient {
     volume_settings:
@@ -350,12 +185,12 @@ pub struct MiniDspClient {
     serial: u32,
     /// Saved PEQ state from measurement mode entry, for later restore.
     saved_peq: Mutex<Option<SavedPeqState>>,
-    /// PEQ batch write that should be replayed after a reconnect.
-    pending_write: Arc<Mutex<Option<PendingWrite>>>,
     /// Shadow state for PEQ bands when the device does not expose live coeff readback.
     peq_shadow: Arc<Mutex<HashMap<u16, PeqShadow>>>,
     peq_readback_known: Mutex<HashMap<u16, (bool, bool)>>,
     scalar_readback_known: Mutex<HashSet<u16>>,
+    /// Scalars written to the device's RAM only, with the value they had before.
+    volatile_scalars: Mutex<HashMap<u16, Option<u32>>>,
     selector_readback_known: Mutex<HashSet<u16>>,
     pub(crate) invalidated_snapshot_presets: Mutex<HashSet<u8>>,
     readback_epoch: Mutex<u64>,
@@ -379,6 +214,8 @@ pub struct MiniDspClient {
     skip_trusted_shadow_capture_once: Arc<Mutex<HashSet<u8>>>,
     /// Last observed active preset slot.
     active_preset: Mutex<Option<u8>>,
+    /// Newest status answer applied to `active_preset`.
+    status_sequence: Mutex<u64>,
     /// Serializes state transitions so overlapping preset/reset calls cannot
     /// race against stale status while the device is still applying one.
     pub(crate) state_transition_lock: Mutex<()>,
@@ -457,91 +294,85 @@ impl MiniDspClient {
         let transport_url = transport.url();
         let queue = Arc::new(CommandQueue::new(transport));
 
-        // Step 1: Read hardware ID
-        let hw_resp = queue
-            .execute(commands::read_hardware_id(), Priority::Critical)
-            .await?;
-        let hw_id = match hw_resp {
-            Response::HardwareId(id) => id,
-            _ => {
-                return Err(ClientError::Protocol(
-                    "unexpected response to ReadHardwareId".into(),
-                ));
-            }
-        };
+        let hw_id = read_identity(
+            &queue,
+            commands::read_hardware_id(),
+            "hardware ID",
+            |response| match response {
+                Response::HardwareId(id) => Some(id),
+                _ => None,
+            },
+        )
+        .await?;
+        let (page, addr) = eeprom::DSP_VERSION_ADDR;
+        let dsp_version = read_identity(
+            &queue,
+            commands::read_flash(page, addr, 1),
+            "DSP version",
+            |response| match response {
+                Response::FlashData(data) => eeprom::parse_dsp_version(&data),
+                _ => None,
+            },
+        )
+        .await?;
+        let (page, addr) = eeprom::SERIAL_ADDR;
+        let serial = read_identity(
+            &queue,
+            commands::read_flash(page, addr, 2),
+            "serial number",
+            |response| match response {
+                Response::FlashData(data) => eeprom::parse_serial(&data),
+                _ => None,
+            },
+        )
+        .await?;
+        queue.set_expected_serial(serial);
 
-        // Step 2: Read DSP version from EEPROM
-        let flash_resp = queue
-            .execute(
-                commands::read_flash(eeprom::DSP_VERSION_ADDR.0, eeprom::DSP_VERSION_ADDR.1, 1),
-                Priority::Critical,
-            )
-            .await?;
-        let dsp_version = match flash_resp {
-            Response::FlashData(data) => eeprom::parse_dsp_version(&data).unwrap_or(0),
-            _ => 0,
-        };
-
-        // Step 3: Read serial number
-        let serial_resp = queue
-            .execute(
-                commands::read_flash(eeprom::SERIAL_ADDR.0, eeprom::SERIAL_ADDR.1, 2),
-                Priority::Critical,
-            )
-            .await?;
-        let serial = match serial_resp {
-            Response::FlashData(data) => eeprom::parse_serial(&data).unwrap_or(0),
-            _ => 0,
-        };
-
-        // Step 4: Identify device profile
-        let profile = probe::identify(hw_id.hw_id, dsp_version);
-
-        // Step 5: Set dialect on queue so responses are parsed correctly
-        queue.set_dialect(profile.dialect).await;
-
-        let peq_shadow = Arc::new(Mutex::new(build_peq_shadow(&profile)));
-        let pending_write = Arc::new(Mutex::new(None));
-        let selector_shadow = Arc::new(Mutex::new(HashMap::new()));
-        let scalar_shadow = Arc::new(Mutex::new(HashMap::new()));
-        let fir_shadow = Arc::new(Mutex::new(HashMap::new()));
-        let preset_shadows = Arc::new(Mutex::new(HashMap::new()));
-        let preset_tokens = Arc::new(Mutex::new(HashMap::new()));
-        let trusted_snapshot_presets = Arc::new(Mutex::new(HashSet::new()));
-        let skip_trusted_shadow_capture_once = Arc::new(Mutex::new(HashSet::new()));
-
-        let client = Self {
-            queue,
-            transport_url,
-            profile,
-            hw_id,
-            dsp_version,
-            serial,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write,
-            peq_shadow,
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow,
-            scalar_shadow,
-            fir_shadow,
-            preset_shadows,
-            preset_tokens,
-            trusted_snapshot_presets,
-            skip_trusted_shadow_capture_once,
-            active_preset: Mutex::new(None),
-            state_transition_lock: Mutex::new(()),
-        };
+        let client = Self::new(queue, transport_url, hw_id, dsp_version, serial);
+        client.queue.set_dialect(client.profile.dialect).await;
 
         // Seed the active preset cache early so shadow snapshots can stay
         // preset-scoped even before the daemon starts polling status.
         let _ = client.get_master_status().await;
 
         Ok(client)
+    }
+
+    fn new(
+        queue: Arc<CommandQueue>,
+        transport_url: String,
+        hw_id: HardwareId,
+        dsp_version: u8,
+        serial: u32,
+    ) -> Self {
+        let profile = probe::identify(hw_id.hw_id, dsp_version);
+        Self {
+            queue,
+            transport_url,
+            hw_id,
+            dsp_version,
+            serial,
+            saved_peq: Mutex::default(),
+            volume_settings: Default::default(),
+            peq_shadow: Arc::new(Mutex::new(build_peq_shadow(&profile))),
+            profile,
+            peq_readback_known: Mutex::default(),
+            scalar_readback_known: Mutex::default(),
+            volatile_scalars: Mutex::default(),
+            selector_readback_known: Mutex::default(),
+            invalidated_snapshot_presets: Mutex::default(),
+            readback_epoch: Mutex::default(),
+            selector_shadow: Arc::default(),
+            scalar_shadow: Arc::default(),
+            fir_shadow: Arc::default(),
+            preset_shadows: Arc::default(),
+            preset_tokens: Arc::default(),
+            trusted_snapshot_presets: Arc::default(),
+            skip_trusted_shadow_capture_once: Arc::default(),
+            active_preset: Mutex::default(),
+            status_sequence: Mutex::default(),
+            state_transition_lock: Mutex::default(),
+        }
     }
 
     pub fn profile(&self) -> &DeviceProfile {
@@ -600,9 +431,9 @@ impl MiniDspClient {
         priority: Priority,
         timeout: Duration,
     ) -> Result<eeprom::MasterStatusRaw, ClientError> {
-        let resp = self
+        let (resp, sequence) = self
             .queue
-            .execute_with_timeout(
+            .execute_sequenced(
                 commands::read_flash(
                     eeprom::MASTER_STATUS_ADDR.0,
                     eeprom::MASTER_STATUS_ADDR.1,
@@ -616,7 +447,7 @@ impl MiniDspClient {
             Response::FlashData(data) => {
                 let master = eeprom::MasterStatusRaw::from_bytes(&data)
                     .ok_or_else(|| ClientError::Protocol("failed to parse master status".into()))?;
-                self.update_active_preset(master.preset).await;
+                self.update_active_preset(master.preset, sequence).await;
                 Ok(master)
             }
             _ => Err(ClientError::Protocol("unexpected response".into())),
@@ -626,6 +457,16 @@ impl MiniDspClient {
     /// Read master status from EEPROM.
     pub async fn get_master_status(&self) -> Result<eeprom::MasterStatusRaw, ClientError> {
         self.get_master_status_with_priority(Priority::Normal).await
+    }
+
+    /// Notice a preset that was changed on the device itself, also when no
+    /// client is asking.
+    pub async fn poll_active_preset(&self) -> Result<(), ClientError> {
+        if !self.queue.is_levels_paused() {
+            self.get_master_status_with_timeout_and_priority(Priority::Low, METER_READ_TIMEOUT)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn get_master_status_with_timeout(
@@ -819,14 +660,16 @@ impl MiniDspClient {
             .unwrap_or_else(|e| e.into_inner()) = settings;
     }
 
-    fn volume_settings(&self) -> Arc<tokio::sync::RwLock<minidsp_protocol::settings::Settings>> {
+    pub(crate) fn volume_settings(
+        &self,
+    ) -> Arc<tokio::sync::RwLock<minidsp_protocol::settings::Settings>> {
         self.volume_settings
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
-    /// Called while the owner holds the settings write lock. Only lowers volume.
+    /// Only lowers volume.
     pub async fn enforce_volume_settings(
         &self,
         settings: minidsp_protocol::settings::Settings,
@@ -844,8 +687,17 @@ impl MiniDspClient {
     /// Set volume (raw byte value, gain = -0.5 * value).
     pub async fn set_volume(&self, value: u8) -> Result<(), ClientError> {
         let settings = self.volume_settings();
-        let settings = settings.read().await;
-        self.set_volume_unchecked(settings.clamp_raw(value)).await
+        let mut bounded = settings.read().await.clamp_raw(value);
+        loop {
+            self.set_volume_unchecked(bounded).await?;
+            // The lock is not held during device work, so the maximum may
+            // have been lowered meanwhile. Larger raw values are quieter.
+            let now = settings.read().await.clamp_raw(value);
+            if now <= bounded {
+                return Ok(());
+            }
+            bounded = now;
+        }
     }
 
     async fn set_volume_unchecked(&self, value: u8) -> Result<(), ClientError> {
@@ -891,7 +743,18 @@ impl MiniDspClient {
 
     /// Set volume in dB.
     pub async fn set_volume_db(&self, db: f32) -> Result<(), ClientError> {
-        let value = (-2.0 * db).clamp(0.0, 255.0) as u8;
+        let value = minidsp_protocol::settings::volume_to_raw(db)
+            .ok_or_else(|| ClientError::Protocol(format!("volume must be a number, not {db}")))?;
+        self.set_volume(value).await
+    }
+
+    /// Set the volume only if that makes it quieter.
+    pub async fn lower_volume_db(&self, db: f32) -> Result<(), ClientError> {
+        let value = minidsp_protocol::settings::volume_to_raw(db)
+            .ok_or_else(|| ClientError::Protocol(format!("volume must be a number, not {db}")))?;
+        if self.get_master_status().await?.volume >= value {
+            return Ok(());
+        }
         self.set_volume(value).await
     }
 
@@ -947,6 +810,7 @@ impl MiniDspClient {
         self.invalidate_readback_for_command(&commands::set_config(preset, reset_mode))
             .await;
         let _levels = self.queue.pause_levels();
+        let _writes = self.queue.hold_preset_writes();
 
         async {
             match self
@@ -1261,6 +1125,7 @@ impl MiniDspClient {
 
     /// Set channel gain using dialect-aware encoding.
     pub async fn set_channel_gain(&self, addr: u16, db: f32) -> Result<(), ClientError> {
+        require_finite(&[db], "gain")?;
         let before = self.read_config_gain_db(addr).await?;
         match self.profile.dialect.value_format {
             ValueFormat::Float32 => self.write_dsp(addr, db, false).await?,
@@ -1296,6 +1161,21 @@ impl MiniDspClient {
         }
     }
 
+    fn routing_cell(&self, input: u8, output: u8) -> Result<(RoutingMatrix, u16), ClientError> {
+        let routing = self
+            .profile
+            .dsp_table
+            .ok_or(ClientError::Unsupported)?
+            .routing;
+        if input >= routing.rows || output >= routing.cols {
+            return Err(ClientError::Protocol(format!(
+                "routing index ({input}, {output}) out of range (max {}x{})",
+                routing.rows, routing.cols
+            )));
+        }
+        Ok((routing, input as u16 * routing.cols as u16 + output as u16))
+    }
+
     /// Set one input->output routing entry.
     pub async fn set_routing(
         &self,
@@ -1304,59 +1184,8 @@ impl MiniDspClient {
         enabled: bool,
         gain_db: f32,
     ) -> Result<(), ClientError> {
-        let table = self.profile.dsp_table.ok_or(ClientError::Unsupported)?;
-        let routing = table.routing;
-        if input >= routing.rows || output >= routing.cols {
-            return Err(ClientError::Protocol(format!(
-                "routing index ({input}, {output}) out of range (max {}x{})",
-                routing.rows, routing.cols
-            )));
-        }
-
-        let flat_idx = input as u16 * routing.cols as u16 + output as u16;
-        let status_addr = routing.status_base + flat_idx;
-        let gain_addr = routing.gain_base + flat_idx;
-
-        self.set_channel_gain(gain_addr, gain_db).await?;
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => {
-                let before = self.read_param_word(status_addr).await? as u16;
-                let previous_shadow = self.selector_shadow_value(status_addr).await;
-                // Mixer status: 2=enabled, 1=disabled (matches minidsp-rs WriteInt).
-                self.write_selector_int(
-                    status_addr,
-                    if enabled { 2 } else { 1 },
-                    "set routing status",
-                )
-                .await?;
-                let after = self.read_param_word(status_addr).await? as u16;
-                if after == 0 {
-                    self.restore_selector_shadow(status_addr, previous_shadow)
-                        .await;
-                    return Err(ClientError::Protocol(format!(
-                        "set routing status at addr {status_addr} did not persist (before={before}, expected={}, after={after})",
-                        if enabled {
-                            "non-zero / enabled"
-                        } else {
-                            "1 / disabled"
-                        }
-                    )));
-                }
-            }
-            ValueFormat::FixedPoint => {
-                let before = self.read_param_scalar_u32(status_addr).await?;
-                self.write_dsp(status_addr, if enabled { 1.0 } else { 0.0 }, true)
-                    .await?;
-                let after = self.read_param_scalar_u32(status_addr).await?;
-                let expected = if enabled { 1 } else { 0 };
-                if after != expected {
-                    return Err(ClientError::Protocol(format!(
-                        "set routing status at addr {status_addr} did not persist (before={before}, expected={expected}, after={after})"
-                    )));
-                }
-            }
-        }
-        Ok(())
+        self.set_routing_gain(input, output, gain_db, false).await?;
+        self.set_routing_enabled(input, output, enabled).await
     }
 
     /// Set one input->output routing entry while persisting the gain word for
@@ -1368,58 +1197,76 @@ impl MiniDspClient {
         enabled: bool,
         gain_db: f32,
     ) -> Result<(), ClientError> {
-        let table = self.profile.dsp_table.ok_or(ClientError::Unsupported)?;
-        let routing = table.routing;
-        if input >= routing.rows || output >= routing.cols {
-            return Err(ClientError::Protocol(format!(
-                "routing index ({input}, {output}) out of range (max {}x{})",
-                routing.rows, routing.cols
-            )));
+        self.set_routing_gain(input, output, gain_db, true).await?;
+        self.set_routing_enabled(input, output, enabled).await
+    }
+
+    pub async fn set_routing_gain(
+        &self,
+        input: u8,
+        output: u8,
+        gain_db: f32,
+        persist: bool,
+    ) -> Result<(), ClientError> {
+        let (routing, cell) = self.routing_cell(input, output)?;
+        if persist {
+            self.set_channel_gain_persisted(routing.gain_base + cell, gain_db)
+                .await
+        } else {
+            self.set_channel_gain(routing.gain_base + cell, gain_db)
+                .await
         }
+    }
 
-        let flat_idx = input as u16 * routing.cols as u16 + output as u16;
-        let status_addr = routing.status_base + flat_idx;
-        let gain_addr = routing.gain_base + flat_idx;
+    /// Switch one input->output route on or off without touching its gain.
+    pub async fn set_routing_enabled(
+        &self,
+        input: u8,
+        output: u8,
+        enabled: bool,
+    ) -> Result<(), ClientError> {
+        let (routing, cell) = self.routing_cell(input, output)?;
+        self.write_mixer_status(routing.status_base + cell, enabled, "set routing status")
+            .await
+    }
 
-        self.set_channel_gain_persisted(gain_addr, gain_db).await?;
+    /// Write a mixer status word. The 2x4 HD reads 1 for both states, so on
+    /// float32 families only a zero word proves the write was lost.
+    async fn write_mixer_status(
+        &self,
+        addr: u16,
+        enabled: bool,
+        context: &str,
+    ) -> Result<(), ClientError> {
         match self.profile.dialect.value_format {
             ValueFormat::Float32 => {
-                let before = self.read_param_word(status_addr).await? as u16;
-                let previous_shadow = self.selector_shadow_value(status_addr).await;
-                self.write_selector_int(
-                    status_addr,
-                    if enabled { 2 } else { 1 },
-                    "set routing status",
+                let before = self.read_param_word(addr).await? as u16;
+                let previous_shadow = self.selector_shadow_value(addr).await;
+                self.write_selector_int(addr, if enabled { 2 } else { 1 }, context)
+                    .await?;
+                self.verify_selector_write_raw(
+                    addr,
+                    before,
+                    previous_shadow,
+                    context,
+                    "non-zero",
+                    |raw| raw != 0,
                 )
-                .await?;
-                let after = self.read_param_word(status_addr).await? as u16;
-                if after == 0 {
-                    self.restore_selector_shadow(status_addr, previous_shadow)
-                        .await;
-                    return Err(ClientError::Protocol(format!(
-                        "set routing status at addr {status_addr} did not persist (before={before}, expected={}, after={after})",
-                        if enabled {
-                            "non-zero / enabled"
-                        } else {
-                            "1 / disabled"
-                        }
-                    )));
-                }
+                .await
             }
             ValueFormat::FixedPoint => {
-                let before = self.read_param_scalar_u32(status_addr).await?;
-                self.write_dsp(status_addr, if enabled { 1.0 } else { 0.0 }, true)
+                let before = self.read_param_scalar_u32(addr).await?;
+                self.write_dsp(addr, if enabled { 1.0 } else { 0.0 }, true)
                     .await?;
-                let after = self.read_param_scalar_u32(status_addr).await?;
-                let expected = if enabled { 1 } else { 0 };
-                if after != expected {
+                let after = self.read_param_scalar_u32(addr).await?;
+                if (after != 0) != enabled {
                     return Err(ClientError::Protocol(format!(
-                        "set routing status at addr {status_addr} did not persist (before={before}, expected={expected}, after={after})"
+                        "{context} at addr {addr} did not persist (before=0x{before:08X}, enabled={enabled}, after=0x{after:08X})"
                     )));
                 }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     /// Set per-cell polarity inversion for the main routing matrix.
@@ -1434,18 +1281,9 @@ impl MiniDspClient {
         output: u8,
         inverted: bool,
     ) -> Result<(), ClientError> {
-        let table = self.profile.dsp_table.ok_or(ClientError::Unsupported)?;
-        let routing = table.routing;
-        if input >= routing.rows || output >= routing.cols {
-            return Err(ClientError::Protocol(format!(
-                "routing index ({input}, {output}) out of range (max {}x{})",
-                routing.rows, routing.cols
-            )));
-        }
+        let (routing, cell) = self.routing_cell(input, output)?;
         let polarity_base = routing.polarity_base.ok_or(ClientError::Unsupported)?;
-        let flat_idx = input as u16 * routing.cols as u16 + output as u16;
-        let polarity_addr = polarity_base + flat_idx;
-        self.set_invert(polarity_addr, inverted).await
+        self.set_invert(polarity_base + cell, inverted).await
     }
 
     /// Bass-management address table for this device, or `None` if the
@@ -1562,24 +1400,8 @@ impl MiniDspClient {
             self.set_channel_gain(gain_addr, gain_db).await?;
         }
         if let Some(enabled) = patch.enabled {
-            // Mixer status: 2=enabled, 1=disabled — same convention as
-            // `set_routing` for the main routing matrix.
-            let before = self.read_param_word(status_addr).await? as u16;
-            let previous_shadow = self.selector_shadow_value(status_addr).await;
-            self.write_selector_int(
-                status_addr,
-                if enabled { 2 } else { 1 },
-                "set bm mixer status",
-            )
-            .await?;
-            let after = self.read_param_word(status_addr).await? as u16;
-            if after == 0 {
-                self.restore_selector_shadow(status_addr, previous_shadow)
-                    .await;
-                return Err(ClientError::Protocol(format!(
-                    "set bm mixer status at addr {status_addr} did not persist (before={before}, after={after})"
-                )));
-            }
+            self.write_mixer_status(status_addr, enabled, "set bm mixer status")
+                .await?;
         }
         if let Some(polarity_inverted) = patch.polarity_inverted {
             self.set_invert(polarity_addr, polarity_inverted).await?;
@@ -1629,6 +1451,7 @@ impl MiniDspClient {
             .entry(addr)
             .or_default()
             .0 = false;
+        require_finite(coeffs, "filter coefficients")?;
         if !minidsp_protocol::biquad::is_stable_any_convention(coeffs) {
             tracing::warn!(
                 "writing potentially unstable biquad at addr {addr}: a1={}, a2={}",
@@ -1683,29 +1506,34 @@ impl MiniDspClient {
             .entry(addr)
             .or_default()
             .1 = true;
+        self.keep_out_of_measurement(addr).await;
         Ok(())
     }
 
     /// Set channel polarity inversion using dialect-aware encoding.
     pub async fn set_invert(&self, addr: u16, inverted: bool) -> Result<(), ClientError> {
+        let write = commands::write_polarity(addr, inverted, &self.profile.dialect);
         match self.profile.dialect.value_format {
             ValueFormat::Float32 => {
-                let before = self.read_channel_invert(addr).await?;
-                self.write_dsp_int(addr, if inverted { 1 } else { 0 }, "set invert")
+                let expected = u16::from(inverted);
+                let before = self.read_param_word(addr).await? as u16;
+                let previous_shadow = self.selector_shadow_value(addr).await;
+                self.write_selector(addr, expected, write, "set invert")
                     .await?;
-                let after = self.read_channel_invert(addr).await?;
-                if after != inverted {
-                    return Err(ClientError::Protocol(format!(
-                        "set invert at addr {addr} did not persist (before={before}, expected={inverted}, after={after})"
-                    )));
-                }
-                Ok(())
+                self.verify_selector_write_raw(
+                    addr,
+                    before,
+                    previous_shadow,
+                    "set invert",
+                    if inverted { "1" } else { "0" },
+                    |raw| raw == expected,
+                )
+                .await
             }
             ValueFormat::FixedPoint => {
                 let before = self.read_channel_invert(addr).await?;
-                let val =
-                    minidsp_protocol::dialect::polarity_value(inverted, &self.profile.dialect);
-                self.write_dsp(addr, val, true).await?;
+                self.execute_write(write, Priority::High, "set invert")
+                    .await?;
                 let after = self.read_channel_invert(addr).await?;
                 if after != inverted {
                     return Err(ClientError::Protocol(format!(
@@ -1719,6 +1547,7 @@ impl MiniDspClient {
 
     /// Write DSP parameter.
     pub async fn write_dsp(&self, addr: u16, value: f32, save: bool) -> Result<(), ClientError> {
+        require_finite(&[value], "DSP parameter")?;
         self.scalar_readback_known.lock().await.remove(&addr);
         self.execute_write(
             commands::write_dsp(addr, value, save, &self.profile.dialect),
@@ -1727,11 +1556,7 @@ impl MiniDspClient {
         )
         .await?;
         if self.profile.dialect.value_format == ValueFormat::Float32 {
-            self.scalar_shadow
-                .lock()
-                .await
-                .insert(addr, value.to_bits());
-            self.scalar_readback_known.lock().await.insert(addr);
+            self.note_scalar_write(addr, value.to_bits(), save).await;
         }
         Ok(())
     }
@@ -1841,13 +1666,24 @@ impl MiniDspClient {
         value: u16,
         context: &str,
     ) -> Result<(), ClientError> {
-        self.selector_readback_known.lock().await.remove(&addr);
-        self.execute_write(
+        self.write_selector(
+            addr,
+            value,
             commands::write_dsp_u32_le_with_ctrl(addr, value as u32, 0x80),
-            Priority::High,
             context,
         )
-        .await?;
+        .await
+    }
+
+    async fn write_selector(
+        &self,
+        addr: u16,
+        value: u16,
+        payload: Vec<u8>,
+        context: &str,
+    ) -> Result<(), ClientError> {
+        self.selector_readback_known.lock().await.remove(&addr);
+        self.execute_write(payload, Priority::High, context).await?;
         self.selector_shadow.lock().await.insert(addr, value);
         self.selector_readback_known.lock().await.insert(addr);
         Ok(())
@@ -2042,15 +1878,20 @@ impl MiniDspClient {
     pub async fn copy_preset_verified(&self) -> Result<(), ClientError> {
         self.invalidate_readback_for_command(&commands::copy_preset(true))
             .await;
-        self.queue
+        let response = self
+            .queue
             .execute(commands::copy_preset(true), Priority::Critical)
             .await?;
+        Self::ensure_write_response(response, "copy preset")?;
         let status = self.read_verify_program_status().await?;
         if !eeprom::is_verify_program_ok(status) {
             return Err(ClientError::Protocol(format!(
                 "verifyProgram failed after CopyPreset: status=0x{status:02X} > 0x{:02X}",
                 eeprom::VERIFY_PROGRAM_OK_MAX
             )));
+        }
+        if let Some(copied) = *self.active_preset.lock().await {
+            self.end_measurement_if(|preset| preset != copied).await;
         }
         Ok(())
     }
@@ -2087,6 +1928,7 @@ impl MiniDspClient {
         if let Some(slot) = *self.active_preset.lock().await {
             self.trusted_snapshot_presets.lock().await.remove(&slot);
             self.invalidated_snapshot_presets.lock().await.insert(slot);
+            self.end_measurement_if(|preset| preset == slot).await;
         }
         let image = self.default_preset_image()?;
         self.write_flash_image_block(
@@ -2239,47 +2081,7 @@ impl MiniDspClient {
         addr: u16,
         samples: u32,
     ) -> Result<(), ClientError> {
-        let before = self.read_param_scalar_u32(addr).await?;
-        let expected = match self.profile.dialect.value_format {
-            ValueFormat::Float32 => samples.min(u16::MAX as u32),
-            ValueFormat::FixedPoint => samples,
-        };
-        self.scalar_readback_known.lock().await.remove(&addr);
-        self.execute_write(
-            commands::write_dsp_delay(
-                addr,
-                samples,
-                self.profile.dialect.value_format == ValueFormat::FixedPoint,
-                &self.profile.dialect,
-            ),
-            Priority::High,
-            "write dsp delay",
-        )
-        .await?;
-        if self.profile.dialect.value_format == ValueFormat::Float32 {
-            self.scalar_shadow.lock().await.insert(addr, expected);
-            self.scalar_readback_known.lock().await.insert(addr);
-        }
-        let after = match self.read_param_scalar_u32(addr).await {
-            Ok(after) => after,
-            Err(err) => {
-                self.scalar_readback_known.lock().await.remove(&addr);
-                return Err(err);
-            }
-        };
-        if after != expected {
-            if self.prefers_scalar_shadow_for_addr(addr) {
-                tracing::info!(
-                    "accepting shadow-backed delay write at addr {addr} despite non-authoritative live readback (before={before}, expected={expected}, after={after})"
-                );
-                return Ok(());
-            }
-            self.scalar_readback_known.lock().await.remove(&addr);
-            return Err(ClientError::Protocol(format!(
-                "set channel delay at addr {addr} did not persist (before={before}, expected={expected}, after={after})"
-            )));
-        }
-        Ok(())
+        self.write_channel_delay(addr, samples, false).await
     }
 
     /// Set channel delay and request persistence to preset storage on float32
@@ -2289,21 +2091,32 @@ impl MiniDspClient {
         addr: u16,
         samples: u32,
     ) -> Result<(), ClientError> {
+        self.write_channel_delay(addr, samples, true).await
+    }
+
+    async fn write_channel_delay(
+        &self,
+        addr: u16,
+        samples: u32,
+        persist: bool,
+    ) -> Result<(), ClientError> {
+        let float32 = self.profile.dialect.value_format == ValueFormat::Float32;
         let before = self.read_param_scalar_u32(addr).await?;
-        let expected = match self.profile.dialect.value_format {
-            ValueFormat::Float32 => samples.min(u16::MAX as u32),
-            ValueFormat::FixedPoint => samples,
+        let expected = if float32 {
+            samples.min(u16::MAX as u32)
+        } else {
+            samples
         };
+        let save = persist || !float32;
         self.scalar_readback_known.lock().await.remove(&addr);
         self.execute_write(
-            commands::write_dsp_delay(addr, samples, true, &self.profile.dialect),
+            commands::write_dsp_delay(addr, samples, save, &self.profile.dialect),
             Priority::High,
             "write dsp delay",
         )
         .await?;
-        if self.profile.dialect.value_format == ValueFormat::Float32 {
-            self.scalar_shadow.lock().await.insert(addr, expected);
-            self.scalar_readback_known.lock().await.insert(addr);
+        if float32 {
+            self.note_scalar_write(addr, expected, save).await;
         }
         let after = match self.read_param_scalar_u32(addr).await {
             Ok(after) => after,
@@ -2393,6 +2206,7 @@ impl MiniDspClient {
     async fn read_selector_word(&self, addr: u16) -> Result<u16, ClientError> {
         let raw = self.read_param_word(addr).await? as u16;
         if raw == 1
+            && self.profile.has_unreliable_selector_readback
             && let Some(&shadow) = self.selector_shadow.lock().await.get(&addr)
             && shadow != 1
         {
@@ -2434,7 +2248,13 @@ impl MiniDspClient {
 
     pub async fn read_channel_invert(&self, addr: u16) -> Result<bool, ClientError> {
         match self.profile.dialect.value_format {
-            ValueFormat::Float32 => Ok(self.read_param_word(addr).await? != 0),
+            ValueFormat::Float32 => {
+                let raw = self.read_param_word(addr).await?;
+                if raw > 1 {
+                    tracing::warn!("polarity at addr {addr} reads 0x{raw:08X}, expected 0 or 1");
+                }
+                Ok(raw != 0)
+            }
             ValueFormat::FixedPoint => {
                 let value = self
                     .read_floats(addr, 1)
@@ -2453,6 +2273,15 @@ impl MiniDspClient {
         fir: FirFilter,
         coeffs: &[f32],
     ) -> Result<(), ClientError> {
+        let _state_transition_guard = self.state_transition_lock.lock().await;
+        self.load_fir_coefficients_locked(fir, coeffs).await
+    }
+
+    pub(crate) async fn load_fir_coefficients_locked(
+        &self,
+        fir: FirFilter,
+        coeffs: &[f32],
+    ) -> Result<(), ClientError> {
         if coeffs.len() > fir.max_taps as usize {
             return Err(ClientError::Protocol(format!(
                 "FIR has {} taps but device maximum is {}",
@@ -2461,10 +2290,13 @@ impl MiniDspClient {
             )));
         }
 
+        require_finite(coeffs, "FIR coefficients")?;
+
         let master = self.get_master_status().await?;
         let mut result = Ok(());
+        let mut touched = false;
         for attempt in 0..2 {
-            result = self.load_fir_transfer(fir, coeffs).await;
+            result = self.load_fir_transfer(fir, coeffs, &mut touched).await;
             if attempt == 0
                 && matches!(
                     result,
@@ -2507,16 +2339,29 @@ impl MiniDspClient {
                 .await
                 .insert(fir.data_start, coeffs.to_vec());
         }
-        let mute_result = self.set_mute(master.is_muted()).await;
-        if let Err(err) = &mute_result {
-            tracing::warn!("failed to restore mute after FIR transfer: {err}");
+        if let Err(err) = result {
+            if !touched {
+                self.set_mute(master.is_muted()).await?;
+                return Err(err);
+            }
+            // Half a filter, or none, can send a driver what it can't take.
+            if let Err(mute_err) = self.set_mute(true).await {
+                tracing::warn!("failed to mute after an incomplete FIR transfer: {mute_err}");
+            }
+            return Err(ClientError::Protocol(format!(
+                "the FIR filter is incomplete, so the device was muted; load the filter again, then unmute: {err}"
+            )));
         }
-        result?;
-        mute_result?;
-        Ok(())
+        self.set_mute(master.is_muted()).await
     }
 
-    async fn load_fir_transfer(&self, fir: FirFilter, coeffs: &[f32]) -> Result<(), ClientError> {
+    /// Sets `touched` once the filter in the device may have changed.
+    async fn load_fir_transfer(
+        &self,
+        fir: FirFilter,
+        coeffs: &[f32],
+        touched: &mut bool,
+    ) -> Result<(), ClientError> {
         let max_coeffs = match self
             .raw_command(commands::fir_load_start(fir.index), Priority::Critical)
             .await?
@@ -2540,6 +2385,7 @@ impl MiniDspClient {
                 max_coeffs,
             )));
         }
+        *touched = true;
         self.execute_write(
             commands::write_dsp_int(fir.taps_count, coeffs.len() as u16),
             Priority::Critical,
@@ -2611,32 +2457,6 @@ impl MiniDspClient {
         minidsp_protocol::device::dsp::default_peq_frequencies()
     }
 
-    /// Live readback of the active FIR tap count for a given FIR index using
-    /// `CMD_GET_NUM_FIR_TAPS (0x39)` — the same opcode that's already issued
-    /// inside `load_fir`, but exposed standalone so `/devices/{id}/config` and
-    /// the CLI can ask the device "how many taps does this FIR slot currently
-    /// have loaded?" without kicking off an upload cycle.
-    ///
-    /// Device Console calls this `getNumAvailTaps(chanIdx)` and uses it as the
-    /// authoritative source for the "available taps" UI element, which
-    /// directly plugs the PROGRESS.md gap about DSP100 fresh-client FIR tap
-    /// count needing verified-shadow fallback — the count is *live-queryable*,
-    /// we just weren't exposing it.
-    pub async fn read_fir_tap_count(&self, fir_index: u8) -> Result<u16, ClientError> {
-        match self
-            .raw_command(commands::get_num_fir_taps(fir_index), Priority::Normal)
-            .await?
-        {
-            Response::FirLoadInfo { max_coeffs } => Ok(max_coeffs),
-            Response::Error(data) => Err(ClientError::Protocol(format!(
-                "get_num_fir_taps({fir_index}): device error {data:02x?}"
-            ))),
-            other => Err(ClientError::Protocol(format!(
-                "get_num_fir_taps({fir_index}): unexpected response {other:?}"
-            ))),
-        }
-    }
-
     /// Send raw command payload. For advanced/raw access.
     pub async fn raw_command(
         &self,
@@ -2657,259 +2477,140 @@ impl MiniDspClient {
         self.profile = profile;
     }
 
-    pub async fn saved_measurement_state(&self) -> Option<SavedPeqState> {
-        self.saved_peq.lock().await.clone()
-    }
-
-    pub async fn set_saved_measurement_state(&self, state: Option<SavedPeqState>) {
-        *self.saved_peq.lock().await = state;
-    }
-
-    /// Enter measurement mode: save all PEQ states, then bypass all PEQ bands.
-    ///
-    /// Reads current coefficients and bypass state for every PEQ band on every
-    /// input and output channel, stores them internally, then sets all bands to bypass.
+    /// Bypass every PEQ band, remembering which bands already were bypassed.
+    /// Refused while a measurement is active, and when the current switches
+    /// aren't known: the 2x4 HD can't be asked for them, and guessing would
+    /// activate filters the user had switched off.
     pub async fn enter_measurement_mode(&self) -> Result<(), ClientError> {
-        self.synchronize_readback_epoch().await;
+        let _transition = self.state_transition_lock.lock().await;
         let table = self.profile.dsp_table.ok_or(ClientError::Unsupported)?;
-        let mut bands: Vec<(u16, [f32; 5], bool)> = Vec::new();
+        self.synchronize_readback_epoch().await;
+        if let Some(saved) = self.saved_peq.lock().await.as_ref() {
+            return Err(ClientError::Conflict(format!(
+                "measurement mode is already active on preset {}",
+                saved.preset
+            )));
+        }
+        let preset = self.get_master_status().await?.preset;
 
-        // Collect all PEQ band addresses from inputs
-        for input in table.inputs {
-            for band in input.peq {
-                let coeffs = self.read_peq_coeffs(band.addr).await?;
-                let bypass = self.read_peq_bypass(band.addr).await.unwrap_or(false);
-                bands.push((band.addr, coeffs, bypass));
+        let mut bands = Vec::new();
+        {
+            let trusted = self.trusted_snapshot_presets.lock().await.contains(&preset);
+            let known = self.peq_readback_known.lock().await;
+            let shadow = self.peq_shadow.lock().await;
+            let peq = table
+                .inputs
+                .iter()
+                .flat_map(|input| input.peq)
+                .chain(table.outputs.iter().flat_map(|output| output.peq));
+            for band in peq {
+                match shadow.get(&band.addr) {
+                    Some(entry)
+                        if trusted || known.get(&band.addr).is_some_and(|known| known.1) =>
+                    {
+                        bands.push((band.addr, entry.bypass));
+                    }
+                    _ => {
+                        return Err(ClientError::Conflict(
+                            "it isn't known which filters of this preset are bypassed; import a snapshot, reset the filters or write them with their bypass state first"
+                                .into(),
+                        ));
+                    }
+                }
             }
         }
 
-        // Collect all PEQ band addresses from outputs
-        for output in table.outputs {
-            for band in output.peq {
-                let coeffs = self.read_peq_coeffs(band.addr).await?;
-                let bypass = self.read_peq_bypass(band.addr).await.unwrap_or(false);
-                bands.push((band.addr, coeffs, bypass));
-            }
-        }
-
-        // Save the state
         *self.saved_peq.lock().await = Some(SavedPeqState {
+            preset,
             bands: bands.clone(),
         });
-
-        // Now bypass all bands
-        let mut bypass_cmds = Vec::new();
-        for &(addr, _, _) in &bands {
-            bypass_cmds.push(commands::bypass_filter(addr, true, &self.profile.dialect));
-        }
-        for payload in &bypass_cmds {
-            self.invalidate_config_readback_for_write(payload).await;
-        }
-        ensure_write_batch(
-            self.queue
-                .execute_batch(bypass_cmds, Priority::Critical)
-                .await?,
-            "enter measurement mode bypass",
-        )?;
-        apply_peq_shadow_bypass(&self.peq_shadow, &bands, true).await;
-        {
-            let mut known = self.peq_readback_known.lock().await;
-            for &(addr, _, _) in &bands {
-                known.entry(addr).or_default().1 = true;
-            }
-        }
-
-        tracing::info!(
-            "measurement mode: saved and bypassed {} PEQ bands",
-            bands.len()
-        );
+        let bypassed: Vec<_> = bands.iter().map(|&(addr, _)| (addr, true)).collect();
+        self.write_peq_bypass(&bypassed, "enter measurement mode")
+            .await?;
+        tracing::info!("measurement mode: bypassed {} PEQ bands", bands.len());
         Ok(())
     }
 
-    /// Restore saved PEQ state from measurement mode.
-    ///
-    /// Writes back all saved coefficients and bypass states using safe batch ordering.
+    /// Put back the bypass switches saved by `enter_measurement_mode`. They
+    /// stay saved until every write succeeded.
     pub async fn restore_measurement_mode(&self) -> Result<(), ClientError> {
+        let _transition = self.state_transition_lock.lock().await;
         let saved = self
             .saved_peq
             .lock()
             .await
-            .take()
-            .ok_or_else(|| ClientError::Protocol("no saved measurement mode state".into()))?;
-
-        self.restore_measurement_mode_with(&saved).await?;
-
+            .clone()
+            .ok_or_else(|| ClientError::Conflict("measurement mode is not active".into()))?;
+        let preset = self.get_master_status().await?.preset;
+        if preset != saved.preset {
+            return Err(ClientError::Conflict(format!(
+                "measurement mode was entered on preset {}, but preset {preset} is active",
+                saved.preset
+            )));
+        }
+        self.write_peq_bypass(&saved.bands, "restore measurement mode")
+            .await?;
+        *self.saved_peq.lock().await = None;
         tracing::info!("measurement mode: restored {} PEQ bands", saved.bands.len());
         Ok(())
     }
 
-    pub async fn restore_measurement_mode_with(
-        &self,
-        saved: &SavedPeqState,
-    ) -> Result<(), ClientError> {
-        {
-            let mut known = self.peq_readback_known.lock().await;
-            for &(addr, _, _) in &saved.bands {
-                known.remove(&addr);
-            }
-        }
-        self.synchronize_readback_epoch().await;
-        let result = self.restore_measurement_batches(saved).await;
-        if result.is_err() {
-            self.invalidate_active_snapshot_readback().await;
-        }
-        result
-    }
-
-    async fn restore_measurement_batches(&self, saved: &SavedPeqState) -> Result<(), ClientError> {
-        let current_shadow = self.peq_shadow.lock().await.clone();
-        let (phase1_cmds, phase2_cmds, phase3_cmds) =
-            build_measurement_restore_batches(&current_shadow, &saved.bands, &self.profile.dialect);
-
-        if !phase1_cmds.is_empty() {
-            ensure_write_batch(
-                self.queue
-                    .execute_batch(phase1_cmds, Priority::Critical)
-                    .await?,
-                "measurement restore: bypass before coefficient write",
-            )?;
-        }
-
-        if !phase2_cmds.is_empty() {
-            ensure_write_batch(
-                self.queue
-                    .execute_batch(phase2_cmds, Priority::Critical)
-                    .await?,
-                "measurement restore: write coefficients",
-            )?;
-        }
-
-        if !phase3_cmds.is_empty() {
-            ensure_write_batch(
-                self.queue
-                    .execute_batch(phase3_cmds, Priority::Critical)
-                    .await?,
-                "measurement restore: restore bypass",
-            )?;
-        }
-
-        let mut shadow = self.peq_shadow.lock().await;
-        for &(addr, coeffs, bypass) in &saved.bands {
-            shadow.insert(addr, PeqShadow { coeffs, bypass });
-            self.peq_readback_known
-                .lock()
-                .await
-                .insert(addr, (true, true));
-        }
-        Ok(())
-    }
-
-    /// Check if measurement mode state is currently saved.
+    /// Check if measurement mode is active.
     pub async fn has_saved_measurement_state(&self) -> bool {
         self.saved_peq.lock().await.is_some()
     }
 
-    /// Batch write PEQ coefficients with partial-write recovery.
-    ///
-    /// Safe ordering:
-    /// 1. Bypass all bands first (safe state)
-    /// 2. Write coefficients
-    /// 3. Set final bypass states
-    ///
-    /// Uses execute_batch for contiguous execution.
-    pub async fn write_peq_batch(
-        &self,
-        bands: &[(u16, [f32; 5], bool)],
-    ) -> Result<(), ClientError> {
-        if bands.is_empty() {
-            return Ok(());
-        }
-        {
-            let mut known = self.peq_readback_known.lock().await;
-            for &(addr, _, _) in bands {
-                known.remove(&addr);
+    /// A switch written on purpose during a measurement keeps its new value
+    /// when the measurement ends.
+    pub(super) async fn keep_out_of_measurement(&self, addr: u16) {
+        let active = *self.active_preset.lock().await;
+        let mut saved = self.saved_peq.lock().await;
+        if let Some(state) = saved.as_mut().filter(|state| active == Some(state.preset)) {
+            state.bands.retain(|&(band, _)| band != addr);
+            if state.bands.is_empty() {
+                *saved = None;
             }
         }
-
-        {
-            let mut pending = self.pending_write.lock().await;
-            *pending = Some(PendingWrite {
-                bands: bands.to_vec(),
-            });
-        }
-
-        self.synchronize_readback_epoch().await;
-        let mut reconnect_epoch = self.queue.reconnect_epoch();
-        loop {
-            let replay = {
-                let pending = self.pending_write.lock().await;
-                pending.as_ref().map(|pending| pending.bands.clone())
-            };
-            let replay =
-                replay.ok_or_else(|| ClientError::Protocol("missing pending PEQ write".into()))?;
-
-            if let Err(err) = execute_peq_batch(
-                &self.queue,
-                &self.profile.dialect,
-                &self.peq_shadow,
-                &replay,
-            )
-            .await
-            {
-                self.invalidate_active_snapshot_readback().await;
-                return Err(err);
-            }
-
-            let current_epoch = self.queue.reconnect_epoch();
-            if current_epoch == reconnect_epoch {
-                break;
-            }
-
-            tracing::warn!(
-                "replaying pending PEQ write after reconnect (epoch {} -> {})",
-                reconnect_epoch,
-                current_epoch
-            );
-            reconnect_epoch = current_epoch;
-        }
-
-        {
-            let mut known = self.peq_readback_known.lock().await;
-            for &(addr, _, _) in bands {
-                known.insert(addr, (true, true));
-            }
-        }
-        *self.pending_write.lock().await = None;
-        self.note_preset_mutation().await;
-        Ok(())
     }
 
-    /// Read 5 biquad coefficients from a PEQ band address.
-    async fn read_peq_coeffs(&self, addr: u16) -> Result<[f32; 5], ClientError> {
-        if self.profile.has_unreliable_selector_readback {
-            // Devices with unreliable selector readback also have non-authoritative
-            // PEQ/crossover coefficient reads. Prefer the shadow/default model
-            // directly so `/config` remains fast instead of timing out one band
-            // at a time on all-zero placeholder reads.
-            let shadow = self.peq_shadow.lock().await;
-            return Ok(shadow
-                .get(&addr)
-                .map(|s| s.coeffs)
-                .unwrap_or(minidsp_protocol::biquad::BYPASS));
-        }
+    async fn end_measurement_if(&self, replaced: impl Fn(u8) -> bool) {
+        self.saved_peq
+            .lock()
+            .await
+            .take_if(|state| replaced(state.preset));
+    }
 
-        let values = self.read_floats(addr, 5).await.unwrap_or_default();
-        if values.len() >= 5 {
-            let coeffs = [values[0], values[1], values[2], values[3], values[4]];
-            if coeffs != [0.0; 5] {
-                return Ok(coeffs);
-            }
+    async fn write_peq_bypass(
+        &self,
+        bands: &[(u16, bool)],
+        context: &str,
+    ) -> Result<(), ClientError> {
+        let writes: Vec<_> = bands
+            .iter()
+            .map(|&(addr, bypass)| commands::bypass_filter(addr, bypass, &self.profile.dialect))
+            .collect();
+        for payload in &writes {
+            self.invalidate_config_readback_for_write(payload).await;
         }
-        let shadow = self.peq_shadow.lock().await;
-        Ok(shadow
-            .get(&addr)
-            .map(|s| s.coeffs)
-            .unwrap_or(minidsp_protocol::biquad::BYPASS))
+        let result = match self.queue.execute_batch(writes, Priority::Critical).await {
+            Ok(responses) => ensure_write_batch(responses, context),
+            Err(err) => Err(err.into()),
+        };
+        if result.is_err() {
+            self.invalidate_active_snapshot_readback().await;
+        }
+        result?;
+        let mut known = self.peq_readback_known.lock().await;
+        let mut shadow = self.peq_shadow.lock().await;
+        for &(addr, bypass) in bands {
+            if let Some(entry) = shadow.get_mut(&addr) {
+                entry.bypass = bypass;
+            }
+            known.entry(addr).or_default().1 = true;
+        }
+        drop((known, shadow));
+        self.note_preset_mutation().await;
+        Ok(())
     }
 
     /// Return cached PEQ bypass state, or None when this address is absent.
@@ -2925,6 +2626,9 @@ impl MiniDspClient {
             .is_some_and(commands::invalidates_config_readback)
         {
             return;
+        }
+        if payload.first() != Some(&commands::CMD_COPY_PRESET) {
+            self.forget_volatile_scalars().await;
         }
         self.invalidate_readback_knowledge().await;
         // Switching, reloading, resetting or rebooting leaves the stored presets
@@ -3009,7 +2713,7 @@ impl MiniDspClient {
                 Ok(raw) => {
                     let raw = raw as u16;
                     let shadow = self.selector_shadow_value(addr).await;
-                    let replacement = if raw == 1 {
+                    let replacement = if raw == 1 && self.profile.has_unreliable_selector_readback {
                         shadow.filter(|&v| v != 1)
                     } else {
                         None
@@ -3207,9 +2911,9 @@ impl MiniDspClient {
 
     /// Read the full device config including all PEQ coefficients.
     pub async fn read_device_config(&self) -> Result<DeviceConfig, ClientError> {
+        let master_raw = self.get_master_status().await?;
         let read_epoch = self.synchronize_readback_epoch().await;
         let snapshot_token = self.queue.snapshot_token();
-        let master_raw = self.get_master_status().await?;
         let mut readback = ConfigReadback::default();
         for field in ["preset", "source", "volume", "mute"] {
             readback.record(
@@ -3450,47 +3154,33 @@ impl MiniDspClient {
                     }
                 }
                 let fir = if let Some(fir) = output.fir {
-                    let shadow = self.selector_shadow_value(fir.taps_count).await;
-                    let read = self.read_param_scalar_u32(fir.taps_count).await;
-                    let (active_taps, source, error) = match read {
-                        Ok(_value)
-                            if self.profile.has_unreliable_selector_readback
-                                && shadow.is_some() =>
-                        {
-                            (
-                                shadow.unwrap(),
-                                if self
-                                    .selector_readback_known
-                                    .lock()
-                                    .await
-                                    .contains(&fir.taps_count)
-                                {
-                                    ConfigReadbackSource::Shadow
-                                } else {
-                                    ConfigReadbackSource::Default
-                                },
-                                None,
-                            )
-                        }
-                        Ok(value) if (1..=fir.max_taps as u32).contains(&value) => {
-                            (value as u16, ConfigReadbackSource::Device, None)
-                        }
-                        other => (
-                            shadow.unwrap_or(0),
-                            if shadow.is_some()
-                                && self
-                                    .selector_readback_known
-                                    .lock()
-                                    .await
-                                    .contains(&fir.taps_count)
-                            {
-                                ConfigReadbackSource::Shadow
-                            } else {
-                                ConfigReadbackSource::Default
-                            },
-                            Some(format!("FIR tap count unavailable: {other:?}")),
-                        ),
+                    let taps = self
+                        .selector_shadow_value(fir.taps_count)
+                        .await
+                        .unwrap_or(0);
+                    let known = self.selector_readback_known.lock().await;
+                    let remembered = if known.contains(&fir.taps_count) {
+                        ConfigReadbackSource::Shadow
+                    } else {
+                        ConfigReadbackSource::Default
                     };
+                    drop(known);
+                    // A 2x4 HD doesn't report how many taps are in use.
+                    let (active_taps, source, error) =
+                        if self.profile.has_unreliable_selector_readback {
+                            (taps, remembered, None)
+                        } else {
+                            match self.read_param_scalar_u32(fir.taps_count).await {
+                                Ok(value) if value <= u32::from(fir.max_taps) => {
+                                    (value as u16, ConfigReadbackSource::Device, None)
+                                }
+                                other => (
+                                    taps,
+                                    remembered,
+                                    Some(format!("FIR tap count unavailable: {other:?}")),
+                                ),
+                            }
+                        };
                     readback.record(format!("{prefix}.fir.active_taps"), source, error);
                     let bypass = self
                         .config_selector_readback(
@@ -3568,11 +3258,12 @@ impl MiniDspClient {
                 });
             }
         }
-        if self.queue.reconnect_epoch() != read_epoch {
+        if self.queue.volatile_epoch() != read_epoch {
             self.synchronize_readback_epoch().await;
-            readback.invalidate("device reconnected during config readback");
-        }
-        if snapshot_token.is_some() && self.queue.snapshot_token() == snapshot_token {
+            readback.invalidate("device reconnected or reloaded its preset during config readback");
+        } else if self.queue.snapshot_token() != snapshot_token {
+            readback.invalidate("the active preset changed during config readback");
+        } else {
             readback.snapshot_token = snapshot_token;
         }
         Ok(DeviceConfig {
@@ -3928,6 +3619,7 @@ mod tests {
 
         fn reconnect(
             &self,
+            _: Option<u32>,
         ) -> Pin<
             Box<
                 dyn Future<Output = Result<Box<dyn crate::transport::Transport>, TransportError>>
@@ -4029,6 +3721,7 @@ mod tests {
 
         fn reconnect(
             &self,
+            _: Option<u32>,
         ) -> Pin<
             Box<
                 dyn Future<Output = Result<Box<dyn crate::transport::Transport>, TransportError>>
@@ -4120,6 +3813,7 @@ mod tests {
 
         fn reconnect(
             &self,
+            _: Option<u32>,
         ) -> Pin<
             Box<
                 dyn Future<Output = Result<Box<dyn crate::transport::Transport>, TransportError>>
@@ -4147,37 +3841,22 @@ mod tests {
         }
     }
 
-    fn scripted_client(transport: Box<dyn crate::transport::Transport>) -> MiniDspClient {
-        MiniDspClient {
-            queue: Arc::new(CommandQueue::new(transport)),
-            transport_url: "mock://shadow".into(),
-            profile: probe::identify(10, 100),
-            hw_id: HardwareId {
+    /// A 2x4 HD with preset 0 active.
+    fn test_client(transport: Box<dyn crate::transport::Transport>) -> MiniDspClient {
+        let url = transport.url();
+        let mut client = MiniDspClient::new(
+            Arc::new(CommandQueue::new(transport)),
+            url,
+            HardwareId {
                 fw_major: 1,
                 fw_minor: 0,
                 hw_id: 10,
             },
-            dsp_version: 100,
-            serial: 912345,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write: Arc::new(Mutex::new(None)),
-            peq_shadow: Arc::new(Mutex::new(HashMap::new())),
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow: Arc::new(Mutex::new(HashMap::new())),
-            scalar_shadow: Arc::new(Mutex::new(HashMap::new())),
-            fir_shadow: Arc::new(Mutex::new(HashMap::new())),
-            preset_shadows: Arc::new(Mutex::new(HashMap::new())),
-            preset_tokens: Arc::new(Mutex::new(HashMap::new())),
-            trusted_snapshot_presets: Arc::new(Mutex::new(HashSet::new())),
-            skip_trusted_shadow_capture_once: Arc::new(Mutex::new(HashSet::new())),
-            active_preset: Mutex::new(Some(0)),
-            state_transition_lock: Mutex::new(()),
-        }
+            100,
+            912345,
+        );
+        *client.active_preset.get_mut() = Some(0);
+        client
     }
 
     /// A device behind a bridge that clamps volume writes to `ceiling` (raw).
@@ -4252,7 +3931,7 @@ mod tests {
             url,
             last_payload: Arc::new(Mutex::new(Vec::new())),
         };
-        let mut client = scripted_client(Box::new(transport));
+        let mut client = test_client(Box::new(transport));
         client.transport_url = url.into();
         (client, volume)
     }
@@ -4333,6 +4012,7 @@ mod tests {
         }
         fn reconnect(
             &self,
+            _: Option<u32>,
         ) -> Pin<
             Box<
                 dyn Future<Output = Result<Box<dyn crate::transport::Transport>, TransportError>>
@@ -4397,7 +4077,7 @@ mod tests {
         let writing = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let client = Arc::new(scripted_client(Box::new(BlockingRestoreTransport {
+        let client = Arc::new(test_client(Box::new(BlockingRestoreTransport {
             opcode: AtomicU8::new(0),
             sent: sent.clone(),
             writing: writing.clone(),
@@ -4425,8 +4105,7 @@ mod tests {
             fir_blocks: Vec::new(),
         };
         let worker = client.clone();
-        let restore =
-            tokio::spawn(async move { worker.restore_preset_snapshot(&preset, None).await });
+        let restore = tokio::spawn(async move { worker.restore_preset_snapshot(&preset).await });
         tokio::time::timeout(Duration::from_secs(1), writing.notified())
             .await
             .unwrap();
@@ -4486,7 +4165,7 @@ mod tests {
             disconnect_data_once: None,
             sent: Arc::new(Mutex::new(Vec::new())),
         };
-        let client = scripted_client(Box::new(transport));
+        let client = test_client(Box::new(transport));
         for preset in 0..4 {
             client.set_preset_token(preset, [1; 4]).await;
             client
@@ -4504,14 +4183,14 @@ mod tests {
         assert!(!state.trusted_snapshot_presets.contains(&0));
         assert!(state.trusted_snapshot_presets.contains(&1));
         assert!(!state.scalar.contains_key(&42));
-        client.update_active_preset(1).await;
+        client.update_active_preset(1, 0).await;
         assert!(!client.preset_shadows.lock().await.contains_key(&0));
     }
 
     #[tokio::test]
     async fn ambiguous_fir_data_restarts_from_start_without_replaying_chunk() {
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let client = scripted_client(Box::new(ScriptTransport {
+        let client = test_client(Box::new(ScriptTransport {
             responses: Arc::new(Mutex::new(std::collections::VecDeque::from([
                 vec![commands::CMD_READ_FLASH, 0, 0, 0, 0],
                 vec![commands::CMD_FIR_LOAD_START, 0, 32],
@@ -4554,7 +4233,7 @@ mod tests {
 
     #[tokio::test]
     async fn successful_fir_transfer_keeps_snapshot_trust_when_only_the_master_unmute_fails() {
-        let client = scripted_client(Box::new(ScriptTransport {
+        let client = test_client(Box::new(ScriptTransport {
             responses: Arc::new(Mutex::new(std::collections::VecDeque::from([
                 vec![commands::CMD_READ_FLASH, 0, 0, 0, 0],
                 vec![commands::CMD_FIR_LOAD_START, 0, 32],
@@ -4597,8 +4276,8 @@ mod tests {
             client.fir_shadow.lock().await[&fir.data_start],
             vec![0.0, 1.0]
         );
-        client.update_active_preset(1).await;
-        client.update_active_preset(0).await;
+        client.update_active_preset(1, 0).await;
+        client.update_active_preset(0, 0).await;
         let state = client.export_shadow_state().await;
         // Every FIR write was acknowledged; master mute is not preset content.
         assert!(state.trusted_snapshot_presets.contains(&0));
@@ -4617,7 +4296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fir_data_and_end_errors_clean_up_and_restore_mute() {
+    async fn an_incomplete_fir_filter_stays_muted() {
         for fail_at_end in [false, true] {
             let mut responses = vec![
                 vec![commands::CMD_READ_FLASH, 0, 0, 0, 0],
@@ -4630,12 +4309,12 @@ mod tests {
             responses.extend([
                 vec![commands::RESP_ERROR, 1],
                 vec![commands::RESP_OK],
-                vec![commands::CMD_READ_FLASH, 0, 0, 0, 1],
-                vec![commands::RESP_OK],
                 vec![commands::CMD_READ_FLASH, 0, 0, 0, 0],
+                vec![commands::RESP_OK],
+                vec![commands::CMD_READ_FLASH, 0, 0, 0, 1],
             ]);
             let sent = Arc::new(Mutex::new(Vec::new()));
-            let client = scripted_client(Box::new(ScriptTransport {
+            let client = test_client(Box::new(ScriptTransport {
                 responses: Arc::new(Mutex::new(responses.into())),
                 sent: sent.clone(),
                 disconnect_data_once: None,
@@ -4661,7 +4340,7 @@ mod tests {
             );
             assert!(
                 sent.iter()
-                    .any(|payload| payload == &commands::set_mute(false))
+                    .any(|payload| payload == &commands::set_mute(true))
             );
             assert!(!client.fir_shadow.lock().await.contains_key(&fir.data_start));
         }
@@ -4682,7 +4361,7 @@ mod tests {
             ]))),
             sent: sent.clone(),
         };
-        let client = scripted_client(Box::new(transport));
+        let client = test_client(Box::new(transport));
         let fir = client
             .profile
             .dsp_table
@@ -4710,7 +4389,7 @@ mod tests {
 
     #[tokio::test]
     async fn trusted_peq_edits_survive_switch_away_and_back() {
-        let client = scripted_client(Box::new(ScriptTransport {
+        let client = test_client(Box::new(ScriptTransport {
             responses: Arc::new(Mutex::new(std::collections::VecDeque::from([
                 vec![commands::RESP_OK],
                 vec![commands::RESP_OK],
@@ -4732,8 +4411,8 @@ mod tests {
         client.mark_snapshot_trusted(0).await;
         client.write_biquad(8480, &[2.0; 5]).await.unwrap();
         client.bypass_filter(8480, true).await.unwrap();
-        client.update_active_preset(1).await;
-        client.update_active_preset(0).await;
+        client.update_active_preset(1, 0).await;
+        client.update_active_preset(0, 0).await;
         let exported = client.export_shadow_state().await;
         assert_eq!(exported.peq[&8480].coeffs, [2.0; 5]);
         assert!(exported.peq[&8480].bypass);
@@ -4792,99 +4471,6 @@ mod tests {
 
         let shadow = peq_shadow.lock().await;
         assert!(shadow.get(&8480).unwrap().bypass);
-    }
-
-    #[tokio::test]
-    async fn apply_peq_shadow_bypass_updates_all_bands() {
-        let peq_shadow = Arc::new(Mutex::new(HashMap::from([
-            (
-                8480u16,
-                PeqShadow {
-                    coeffs: minidsp_protocol::biquad::BYPASS,
-                    bypass: false,
-                },
-            ),
-            (
-                8485u16,
-                PeqShadow {
-                    coeffs: minidsp_protocol::biquad::BYPASS,
-                    bypass: false,
-                },
-            ),
-        ])));
-        let bands = vec![
-            (8480u16, minidsp_protocol::biquad::BYPASS, false),
-            (8485u16, minidsp_protocol::biquad::BYPASS, false),
-        ];
-
-        apply_peq_shadow_bypass(&peq_shadow, &bands, true).await;
-
-        let shadow = peq_shadow.lock().await;
-        assert!(shadow.get(&8480).unwrap().bypass);
-        assert!(shadow.get(&8485).unwrap().bypass);
-    }
-
-    #[test]
-    fn measurement_restore_batches_skip_unchanged_coefficients() {
-        let current_shadow = HashMap::from([
-            (
-                0x2000u16,
-                PeqShadow {
-                    coeffs: minidsp_protocol::biquad::BYPASS,
-                    bypass: true,
-                },
-            ),
-            (
-                0x2005u16,
-                PeqShadow {
-                    coeffs: minidsp_protocol::biquad::BYPASS,
-                    bypass: true,
-                },
-            ),
-        ]);
-        let saved = vec![
-            (0x2000u16, minidsp_protocol::biquad::BYPASS, false),
-            (0x2005u16, minidsp_protocol::biquad::BYPASS, true),
-        ];
-
-        let (phase1, phase2, phase3) =
-            build_measurement_restore_batches(&current_shadow, &saved, &Dialect::NEW);
-
-        assert!(phase1.is_empty());
-        assert!(phase2.is_empty());
-        assert_eq!(
-            phase3,
-            vec![commands::bypass_filter(0x2000, false, &Dialect::NEW)]
-        );
-    }
-
-    #[test]
-    fn measurement_restore_batches_rewrite_changed_coefficients() {
-        let current_shadow = HashMap::from([(
-            0x2000u16,
-            PeqShadow {
-                coeffs: minidsp_protocol::biquad::BYPASS,
-                bypass: false,
-            },
-        )]);
-        let coeffs = [1.0, 0.5, 0.25, -0.5, 0.125];
-        let saved = vec![(0x2000u16, coeffs, false)];
-
-        let (phase1, phase2, phase3) =
-            build_measurement_restore_batches(&current_shadow, &saved, &Dialect::NEW);
-
-        assert_eq!(
-            phase1,
-            vec![commands::bypass_filter(0x2000, true, &Dialect::NEW)]
-        );
-        assert_eq!(
-            phase2,
-            vec![commands::write_biquad(0x2000, &coeffs, &Dialect::NEW)]
-        );
-        assert_eq!(
-            phase3,
-            vec![commands::bypass_filter(0x2000, false, &Dialect::NEW)]
-        );
     }
 
     #[tokio::test]
@@ -5015,36 +4601,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_shadow_state_roundtrips() {
-        let client = MiniDspClient {
-            queue: Arc::new(CommandQueue::new(Box::new(DummyTransport))),
-            transport_url: "mock://shadow".into(),
-            profile: probe::identify(10, 100),
-            hw_id: HardwareId {
-                fw_major: 1,
-                fw_minor: 0,
-                hw_id: 10,
-            },
-            dsp_version: 100,
-            serial: 912345,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write: Arc::new(Mutex::new(None)),
-            peq_shadow: Arc::new(Mutex::new(HashMap::new())),
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow: Arc::new(Mutex::new(HashMap::new())),
-            scalar_shadow: Arc::new(Mutex::new(HashMap::new())),
-            fir_shadow: Arc::new(Mutex::new(HashMap::new())),
-            preset_shadows: Arc::new(Mutex::new(HashMap::new())),
-            preset_tokens: Arc::new(Mutex::new(HashMap::new())),
-            trusted_snapshot_presets: Arc::new(Mutex::new(HashSet::new())),
-            skip_trusted_shadow_capture_once: Arc::new(Mutex::new(HashSet::new())),
-            active_preset: Mutex::new(Some(0)),
-            state_transition_lock: Mutex::new(()),
-        };
+        let client = test_client(Box::new(DummyTransport));
 
         let state = DeviceShadowState {
             presets: HashMap::from([(
@@ -5073,6 +4630,7 @@ mod tests {
             scalar: HashMap::from([(42, 9.9f32.to_bits())]),
             preset_tokens: HashMap::from([(0, [0x80, 0x97, 0x81, 0xc9])]),
             trusted_snapshot_presets: HashSet::new(),
+            measurement: None,
         };
 
         client.apply_shadow_state(&state).await;
@@ -5101,36 +4659,7 @@ mod tests {
 
     #[tokio::test]
     async fn preset_shadow_switching_keeps_non_authoritative_values_scoped() {
-        let client = MiniDspClient {
-            queue: Arc::new(CommandQueue::new(Box::new(DummyTransport))),
-            transport_url: "mock://shadow".into(),
-            profile: probe::identify(10, 100),
-            hw_id: HardwareId {
-                fw_major: 1,
-                fw_minor: 0,
-                hw_id: 10,
-            },
-            dsp_version: 100,
-            serial: 912345,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write: Arc::new(Mutex::new(None)),
-            peq_shadow: Arc::new(Mutex::new(build_peq_shadow(&probe::identify(10, 100)))),
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow: Arc::new(Mutex::new(HashMap::new())),
-            scalar_shadow: Arc::new(Mutex::new(HashMap::new())),
-            fir_shadow: Arc::new(Mutex::new(HashMap::new())),
-            preset_shadows: Arc::new(Mutex::new(HashMap::new())),
-            preset_tokens: Arc::new(Mutex::new(HashMap::new())),
-            trusted_snapshot_presets: Arc::new(Mutex::new(HashSet::new())),
-            skip_trusted_shadow_capture_once: Arc::new(Mutex::new(HashSet::new())),
-            active_preset: Mutex::new(Some(0)),
-            state_transition_lock: Mutex::new(()),
-        };
+        let client = test_client(Box::new(DummyTransport));
 
         client
             .scalar_shadow
@@ -5149,7 +4678,7 @@ mod tests {
             .insert(45, 999.0f32.to_bits());
         client.selector_shadow.lock().await.insert(6, 1);
 
-        client.update_active_preset(1).await;
+        client.update_active_preset(1, 0).await;
 
         assert_eq!(client.scalar_shadow.lock().await.get(&42), None);
         assert_eq!(client.scalar_shadow.lock().await.get(&44), None);
@@ -5173,7 +4702,7 @@ mod tests {
             .insert(45, 240.0f32.to_bits());
         client.selector_shadow.lock().await.insert(6, 2);
 
-        client.update_active_preset(0).await;
+        client.update_active_preset(0, 0).await;
 
         let scalar_shadow = client.scalar_shadow.lock().await;
         assert_eq!(scalar_shadow.get(&42), Some(&9.5f32.to_bits()));
@@ -5185,36 +4714,7 @@ mod tests {
 
     #[tokio::test]
     async fn trusted_snapshot_preserves_exact_restore_on_next_switch_only() {
-        let client = MiniDspClient {
-            queue: Arc::new(CommandQueue::new(Box::new(DummyTransport))),
-            transport_url: "mock://trusted-snapshot".into(),
-            profile: probe::identify(10, 100),
-            hw_id: HardwareId {
-                fw_major: 1,
-                fw_minor: 0,
-                hw_id: 10,
-            },
-            dsp_version: 100,
-            serial: 912345,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write: Arc::new(Mutex::new(None)),
-            peq_shadow: Arc::new(Mutex::new(HashMap::new())),
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow: Arc::new(Mutex::new(HashMap::new())),
-            scalar_shadow: Arc::new(Mutex::new(HashMap::new())),
-            fir_shadow: Arc::new(Mutex::new(HashMap::new())),
-            preset_shadows: Arc::new(Mutex::new(HashMap::new())),
-            preset_tokens: Arc::new(Mutex::new(HashMap::new())),
-            trusted_snapshot_presets: Arc::new(Mutex::new(HashSet::new())),
-            skip_trusted_shadow_capture_once: Arc::new(Mutex::new(HashSet::new())),
-            active_preset: Mutex::new(Some(0)),
-            state_transition_lock: Mutex::new(()),
-        };
+        let client = test_client(Box::new(DummyTransport));
 
         let exact_snapshot = PresetShadowState {
             selector: HashMap::from([(6, 1)]),
@@ -5233,13 +4733,13 @@ mod tests {
             .insert(42, 3.5f32.to_bits());
         client.selector_shadow.lock().await.insert(6, 2);
 
-        client.update_active_preset(1).await;
+        client.update_active_preset(1, 0).await;
         assert_eq!(
             client.preset_shadows.lock().await.get(&0),
             Some(&exact_snapshot)
         );
 
-        client.update_active_preset(0).await;
+        client.update_active_preset(0, 0).await;
         client
             .scalar_shadow
             .lock()
@@ -5247,7 +4747,7 @@ mod tests {
             .insert(42, 4.5f32.to_bits());
         client.selector_shadow.lock().await.insert(6, 3);
 
-        client.update_active_preset(1).await;
+        client.update_active_preset(1, 0).await;
         let stored = client
             .preset_shadows
             .lock()
@@ -5261,36 +4761,7 @@ mod tests {
 
     #[test]
     fn prefers_scalar_shadow_for_non_authoritative_dsp100_scalar_fields() {
-        let client = MiniDspClient {
-            queue: Arc::new(CommandQueue::new(Box::new(DummyTransport))),
-            transport_url: "mock://shadow".into(),
-            profile: probe::identify(10, 100),
-            hw_id: HardwareId {
-                fw_major: 1,
-                fw_minor: 0,
-                hw_id: 10,
-            },
-            dsp_version: 100,
-            serial: 912345,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write: Arc::new(Mutex::new(None)),
-            peq_shadow: Arc::new(Mutex::new(HashMap::new())),
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow: Arc::new(Mutex::new(HashMap::new())),
-            scalar_shadow: Arc::new(Mutex::new(HashMap::new())),
-            fir_shadow: Arc::new(Mutex::new(HashMap::new())),
-            preset_shadows: Arc::new(Mutex::new(HashMap::new())),
-            preset_tokens: Arc::new(Mutex::new(HashMap::new())),
-            trusted_snapshot_presets: Arc::new(Mutex::new(HashSet::new())),
-            skip_trusted_shadow_capture_once: Arc::new(Mutex::new(HashSet::new())),
-            active_preset: Mutex::new(Some(0)),
-            state_transition_lock: Mutex::new(()),
-        };
+        let client = test_client(Box::new(DummyTransport));
 
         let table = client.profile.dsp_table.unwrap();
         assert!(
@@ -5315,36 +4786,7 @@ mod tests {
         let transport = DelayedPresetTransport::new(3);
         let current_preset = transport.current_preset.clone();
         let set_config_targets = transport.set_config_targets.clone();
-        let client = MiniDspClient {
-            queue: Arc::new(CommandQueue::new(Box::new(transport))),
-            transport_url: "mock://preset-race".into(),
-            profile: probe::identify(10, 100),
-            hw_id: HardwareId {
-                fw_major: 1,
-                fw_minor: 0,
-                hw_id: 10,
-            },
-            dsp_version: 100,
-            serial: 912345,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write: Arc::new(Mutex::new(None)),
-            peq_shadow: Arc::new(Mutex::new(build_peq_shadow(&probe::identify(10, 100)))),
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow: Arc::new(Mutex::new(HashMap::new())),
-            scalar_shadow: Arc::new(Mutex::new(HashMap::new())),
-            fir_shadow: Arc::new(Mutex::new(HashMap::new())),
-            preset_shadows: Arc::new(Mutex::new(HashMap::new())),
-            preset_tokens: Arc::new(Mutex::new(HashMap::new())),
-            trusted_snapshot_presets: Arc::new(Mutex::new(HashSet::new())),
-            skip_trusted_shadow_capture_once: Arc::new(Mutex::new(HashSet::new())),
-            active_preset: Mutex::new(Some(3)),
-            state_transition_lock: Mutex::new(()),
-        };
+        let client = test_client(Box::new(transport));
 
         let (first, second) = tokio::join!(async { client.set_config(2).await }, async {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -5362,36 +4804,7 @@ mod tests {
     async fn set_config_succeeds_when_transport_times_out_but_status_verifies() {
         let transport = TimeoutingPresetTransport::new(0);
         let current_preset = transport.current_preset.clone();
-        let client = Arc::new(MiniDspClient {
-            queue: Arc::new(CommandQueue::new(Box::new(transport))),
-            transport_url: "mock://preset-timeout".into(),
-            profile: probe::identify(10, 100),
-            hw_id: HardwareId {
-                fw_major: 1,
-                fw_minor: 0,
-                hw_id: 10,
-            },
-            dsp_version: 100,
-            serial: 912345,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write: Arc::new(Mutex::new(None)),
-            peq_shadow: Arc::new(Mutex::new(build_peq_shadow(&probe::identify(10, 100)))),
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow: Arc::new(Mutex::new(HashMap::new())),
-            scalar_shadow: Arc::new(Mutex::new(HashMap::new())),
-            fir_shadow: Arc::new(Mutex::new(HashMap::new())),
-            preset_shadows: Arc::new(Mutex::new(HashMap::new())),
-            preset_tokens: Arc::new(Mutex::new(HashMap::new())),
-            trusted_snapshot_presets: Arc::new(Mutex::new(HashSet::new())),
-            skip_trusted_shadow_capture_once: Arc::new(Mutex::new(HashSet::new())),
-            active_preset: Mutex::new(Some(0)),
-            state_transition_lock: Mutex::new(()),
-        });
+        let client = Arc::new(test_client(Box::new(transport)));
 
         let status = client
             .set_config(2)
@@ -5405,7 +4818,7 @@ mod tests {
     async fn wait_for_reset_recovery_rejects_single_status_blip() {
         let mut responses = std::collections::VecDeque::from([vec![commands::RESP_ERROR, 1]]);
         responses.extend((0..16).map(|_| vec![commands::CMD_READ_FLASH, 0, 0, 0, 0]));
-        let client = scripted_client(Box::new(ScriptTransport {
+        let client = test_client(Box::new(ScriptTransport {
             responses: Arc::new(Mutex::new(responses)),
             disconnect_data_once: None,
             sent: Arc::new(Mutex::new(Vec::new())),
@@ -5423,7 +4836,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_reset_recovery_accepts_timeout_reconnect() {
-        let client = scripted_client(Box::new(RecoveringResetTransport::new(1)));
+        let client = test_client(Box::new(RecoveringResetTransport::new(1)));
         let initial_epoch = client.queue.disconnect_epoch();
         client
             .wait_for_reset_recovery_until(Duration::from_millis(700), initial_epoch)
@@ -5441,7 +4854,7 @@ mod tests {
             transport
                 .reopen_failures_remaining
                 .store(1, Ordering::SeqCst);
-            let client = scripted_client(Box::new(transport));
+            let client = test_client(Box::new(transport));
             let result = tokio::time::timeout(Duration::from_secs(2), async {
                 if reboot {
                     client.reboot_device().await
@@ -5458,38 +4871,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_succeeds_when_transport_times_out_but_status_recovers() {
-        let client = MiniDspClient {
-            queue: Arc::new(CommandQueue::new(Box::new(RecoveringResetTransport::new(
-                2,
-            )))),
-            transport_url: "mock://reset-timeout".into(),
-            profile: probe::identify(10, 100),
-            hw_id: HardwareId {
-                fw_major: 1,
-                fw_minor: 0,
-                hw_id: 10,
-            },
-            dsp_version: 100,
-            serial: 912345,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write: Arc::new(Mutex::new(None)),
-            peq_shadow: Arc::new(Mutex::new(build_peq_shadow(&probe::identify(10, 100)))),
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow: Arc::new(Mutex::new(HashMap::new())),
-            scalar_shadow: Arc::new(Mutex::new(HashMap::new())),
-            fir_shadow: Arc::new(Mutex::new(HashMap::new())),
-            preset_shadows: Arc::new(Mutex::new(HashMap::new())),
-            preset_tokens: Arc::new(Mutex::new(HashMap::new())),
-            trusted_snapshot_presets: Arc::new(Mutex::new(HashSet::new())),
-            skip_trusted_shadow_capture_once: Arc::new(Mutex::new(HashSet::new())),
-            active_preset: Mutex::new(Some(0)),
-            state_transition_lock: Mutex::new(()),
-        };
+        let client = test_client(Box::new(RecoveringResetTransport::new(2)));
 
         client
             .reset_with_verification()
@@ -5499,38 +4881,7 @@ mod tests {
 
     #[tokio::test]
     async fn reboot_succeeds_when_command_stage_hid_drop_is_followed_by_reconnect() {
-        let client = Arc::new(MiniDspClient {
-            queue: Arc::new(CommandQueue::new(Box::new(
-                RebootCommandDropTransport::new(),
-            ))),
-            transport_url: "mock://reboot-command-drop".into(),
-            profile: probe::identify(10, 100),
-            hw_id: HardwareId {
-                fw_major: 1,
-                fw_minor: 0,
-                hw_id: 10,
-            },
-            dsp_version: 100,
-            serial: 912345,
-            saved_peq: Mutex::new(None),
-            volume_settings: Default::default(),
-            pending_write: Arc::new(Mutex::new(None)),
-            peq_shadow: Arc::new(Mutex::new(build_peq_shadow(&probe::identify(10, 100)))),
-            peq_readback_known: Mutex::new(HashMap::new()),
-            scalar_readback_known: Mutex::new(HashSet::new()),
-            selector_readback_known: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            readback_epoch: Mutex::new(0),
-            selector_shadow: Arc::new(Mutex::new(HashMap::new())),
-            scalar_shadow: Arc::new(Mutex::new(HashMap::new())),
-            fir_shadow: Arc::new(Mutex::new(HashMap::new())),
-            preset_shadows: Arc::new(Mutex::new(HashMap::new())),
-            preset_tokens: Arc::new(Mutex::new(HashMap::new())),
-            trusted_snapshot_presets: Arc::new(Mutex::new(HashSet::new())),
-            skip_trusted_shadow_capture_once: Arc::new(Mutex::new(HashSet::new())),
-            active_preset: Mutex::new(Some(0)),
-            state_transition_lock: Mutex::new(()),
-        });
+        let client = Arc::new(test_client(Box::new(RebootCommandDropTransport::new())));
 
         client.reboot_device().await.expect(
             "reboot recovery should accept a command-stage HID drop once the device recovers",
@@ -5562,7 +4913,7 @@ mod tests {
     }
     #[tokio::test]
     async fn config_readback_distinguishes_seeded_peq_defaults_from_acknowledged_writes() {
-        let client = scripted_client(Box::new(ScriptTransport {
+        let client = test_client(Box::new(ScriptTransport {
             responses: Arc::new(Mutex::new(std::collections::VecDeque::from([
                 vec![commands::RESP_OK],
                 vec![commands::RESP_OK],
@@ -5626,7 +4977,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_readback_retains_legacy_mute_and_route_fallbacks_but_exposes_failure() {
-        let client = scripted_client(Box::new(ScriptTransport {
+        let client = test_client(Box::new(ScriptTransport {
             responses: Arc::new(Mutex::new(std::collections::VecDeque::from([
                 vec![commands::RESP_ERROR, 1],
                 vec![commands::RESP_ERROR, 1],
@@ -5652,7 +5003,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_readback_does_not_call_collapsed_selectors_device_proof() {
-        let client = scripted_client(Box::new(ScriptTransport {
+        let client = test_client(Box::new(ScriptTransport {
             responses: Arc::new(Mutex::new(std::collections::VecDeque::from([
                 vec![0x14, 0, 2, 1, 0, 0, 0],
                 vec![0x14, 0, 2, 1, 0, 0, 0],
@@ -5701,7 +5052,7 @@ mod tests {
     async fn config_readback_marks_nonfinite_gain_as_failed_even_when_transport_succeeds() {
         let mut response = vec![0x14, 0, 2];
         response.extend(f32::NAN.to_bits().to_le_bytes());
-        let client = scripted_client(Box::new(ScriptTransport {
+        let client = test_client(Box::new(ScriptTransport {
             responses: Arc::new(Mutex::new(std::collections::VecDeque::from([response]))),
             disconnect_data_once: None,
             sent: Arc::new(Mutex::new(Vec::new())),
@@ -5724,7 +5075,7 @@ mod tests {
     }
     #[tokio::test]
     async fn readback_knowledge_is_invalidated_by_raw_same_slot_reload_and_failed_reset() {
-        let client = scripted_client(Box::new(DummyTransport));
+        let client = test_client(Box::new(DummyTransport));
         for (request, response) in [
             (
                 commands::set_config(0, commands::PRESET_CHANGE_RELOAD_SAME_SLOT),
@@ -5754,7 +5105,7 @@ mod tests {
     }
     #[tokio::test]
     async fn attempted_word_write_invalidates_only_affected_coefficient_knowledge() {
-        let client = scripted_client(Box::new(DummyTransport));
+        let client = test_client(Box::new(DummyTransport));
         client
             .peq_readback_known
             .lock()
@@ -5793,7 +5144,7 @@ mod tests {
 
     #[tokio::test]
     async fn copy_preset_revokes_trust_in_every_stored_preset() {
-        let client = scripted_client(Box::new(DummyTransport));
+        let client = test_client(Box::new(DummyTransport));
         client.trusted_snapshot_presets.lock().await.extend([0, 1]);
         client
             .invalidate_config_readback_for_write(&commands::copy_preset(true))
@@ -5810,7 +5161,7 @@ mod tests {
 
     #[tokio::test]
     async fn ram_only_raw_write_revokes_selector_knowledge() {
-        let client = scripted_client(Box::new(DummyTransport));
+        let client = test_client(Box::new(DummyTransport));
         client.selector_readback_known.lock().await.insert(300);
         // Control 0xA0 is not parsed as a selector write; it still changes the value.
         let request = commands::write_dsp_u32_le_with_ctrl(300, 1, 0xA0);
@@ -5822,7 +5173,7 @@ mod tests {
 
     #[tokio::test]
     async fn attempted_linked_write_invalidates_every_destination_before_ack() {
-        let client = scripted_client(Box::new(DummyTransport));
+        let client = test_client(Box::new(DummyTransport));
         client
             .selector_readback_known
             .lock()
@@ -5837,7 +5188,7 @@ mod tests {
     }
     #[tokio::test]
     async fn changed_reconnect_epoch_revokes_acknowledged_fields_but_keeps_snapshot_trust() {
-        let client = scripted_client(Box::new(DummyTransport));
+        let client = test_client(Box::new(DummyTransport));
         client
             .peq_readback_known
             .lock()

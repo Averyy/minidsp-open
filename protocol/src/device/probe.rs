@@ -412,7 +412,7 @@ fn profile_4x10hd() -> DeviceProfile {
         presets: 4,
         dsp_table: Some(&LEGACY_4X10HD),
         tier: CapabilityTier::Full,
-        sample_rate: 48_000,
+        sample_rate: 96_000,
         has_dirac: false,
         has_fir: false,
         has_display: false,
@@ -458,7 +458,7 @@ fn profile_nanodigi_2x8() -> DeviceProfile {
         presets: 4,
         dsp_table: Some(&LEGACY_NANODIGI_2X8),
         tier: CapabilityTier::Full,
-        sample_rate: 48_000,
+        sample_rate: 96_000,
         has_dirac: false,
         has_fir: false,
         has_display: false,
@@ -550,7 +550,7 @@ fn profile_cdsp_8x12v2() -> DeviceProfile {
         presets: 4,
         dsp_table: Some(&LEGACY_CDSP_8X12_V2),
         tier: CapabilityTier::Full,
-        sample_rate: 96_000,
+        sample_rate: 192_000,
         has_dirac: false,
         has_fir: false,
         has_display: false,
@@ -608,12 +608,21 @@ fn profile_nanoavr_hda() -> DeviceProfile {
 }
 
 fn profile_generic(hw_id: u8, dsp_version: u8) -> DeviceProfile {
+    let sources = match hw_id {
+        1 | 4 | 5 => &SOURCES_4X10HD,
+        2 | 11 => &SOURCES_LEGACY_2,
+        27 => &SOURCES_FLEX,
+        30 => &SOURCES_FLEX_EIGHT,
+        31 => &SOURCES_FLEX_HT,
+        32 => &SOURCES_FLEX_HTX,
+        _ => &SOURCES_2X4HD,
+    };
     DeviceProfile {
         name: "Unknown MiniDSP",
         hw_id,
         dsp_version,
         dialect: Dialect::NEW,
-        sources: &SOURCES_2X4HD,
+        sources,
         inputs: 2,
         outputs: 4,
         presets: 4,

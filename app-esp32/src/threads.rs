@@ -28,6 +28,31 @@ pub fn spawn_psram_thread<F>(
 where
     F: FnOnce() + Send + 'static,
 {
+    spawn_thread(conf_name, builder_name, stack_size, MallocCap::Spiram, f)
+}
+
+pub fn spawn_internal_thread<F>(
+    conf_name: &'static std::ffi::CStr,
+    builder_name: &str,
+    stack_size: usize,
+    f: F,
+) -> Result<std::thread::JoinHandle<()>, String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    spawn_thread(conf_name, builder_name, stack_size, MallocCap::Internal, f)
+}
+
+fn spawn_thread<F>(
+    conf_name: &'static std::ffi::CStr,
+    builder_name: &str,
+    stack_size: usize,
+    stack_memory: MallocCap,
+    f: F,
+) -> Result<std::thread::JoinHandle<()>, String>
+where
+    F: FnOnce() + Send + 'static,
+{
     let previous_conf = ThreadSpawnConfiguration::get();
     let mut spawn_conf = previous_conf
         .as_ref()
@@ -35,7 +60,7 @@ where
         .unwrap_or_default();
     spawn_conf.name = Some(conf_name);
     spawn_conf.stack_size = stack_size;
-    spawn_conf.stack_alloc_caps = MallocCap::Spiram | MallocCap::Cap8bit;
+    spawn_conf.stack_alloc_caps = stack_memory | MallocCap::Cap8bit;
     spawn_conf
         .set()
         .map_err(|err| format!("set {builder_name} thread config: {err}"))?;

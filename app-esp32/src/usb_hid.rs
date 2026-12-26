@@ -26,7 +26,7 @@ use minidsp_protocol::device::probe::is_official_usb_device;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 /// USB HID class code.
 const USB_CLASS_HID: u8 = 0x03;
 /// USB descriptor types.
@@ -41,6 +41,9 @@ const XFER_TIMEOUT: Duration = Duration::from_secs(5);
 const USB_EVENT_THREAD_STACK_BYTES: usize = 8 * 1024;
 const ROOT_PORT_POWER_OFF_SETTLE: Duration = Duration::from_millis(250);
 const ROOT_PORT_POWER_ON_SETTLE: Duration = Duration::from_millis(250);
+const ROOT_PORT_POWER_ON_DEADLINE: Duration = Duration::from_secs(10);
+const ROOT_PORT_POWER_ON_RETRY: Duration = Duration::from_millis(250);
+const OWN_RELOAD_WINDOW: Duration = Duration::from_secs(22);
 
 #[derive(Debug)]
 pub enum UsbHidError {
@@ -50,6 +53,7 @@ pub enum UsbHidError {
     Timeout,
     Disconnected,
     Protocol(String),
+    Conflict(String),
 }
 
 impl std::fmt::Display for UsbHidError {
@@ -61,6 +65,7 @@ impl std::fmt::Display for UsbHidError {
             Self::Timeout => write!(f, "USB timeout"),
             Self::Disconnected => write!(f, "USB disconnected"),
             Self::Protocol(s) => write!(f, "protocol: {s}"),
+            Self::Conflict(s) => write!(f, "conflict: {s}"),
         }
     }
 }
@@ -262,6 +267,10 @@ pub struct UsbHidBus {
     session_ready: AtomicBool,
     installed_epoch: AtomicU32,
     lock: Mutex<()>,
+    in_armed: AtomicBool,
+    root_port_off: AtomicBool,
+    preset_reloads: AtomicU32,
+    own_reload_until: Mutex<Option<Instant>>,
     out_sync: XferSync,
     in_sync: XferSync,
     vid: AtomicU16,
@@ -274,13 +283,6 @@ unsafe impl Send for UsbHidBus {}
 unsafe impl Sync for UsbHidBus {}
 
 impl UsbHidBus {
-    fn preserve_session_on_response_timeout(payload: &[u8]) -> bool {
-        matches!(
-            payload.first().copied(),
-            Some(minidsp_protocol::commands::CMD_SET_SOURCE)
-        )
-    }
-
     fn begin_new_session(&self) -> u8 {
         let cb = cb_state();
         let generation = cb
@@ -482,6 +484,7 @@ impl UsbHidBus {
         self.ep_in.store(0, Ordering::SeqCst);
         self.ep_out.store(0, Ordering::SeqCst);
         *self.hid_intf.lock().unwrap() = None;
+        self.in_armed.store(false, Ordering::SeqCst);
         self.session_ready.store(false, Ordering::SeqCst);
         self.vid.store(0, Ordering::SeqCst);
         self.pid.store(0, Ordering::SeqCst);
@@ -537,8 +540,10 @@ impl UsbHidBus {
             ptr::copy_nonoverlapping(out_buf.as_ptr(), (*out_xfer).data_buffer, USB_REPORT_SIZE);
             (*out_xfer).num_bytes = USB_REPORT_SIZE as i32;
             (*out_xfer).context = &self.out_sync as *const XferSync as *mut core::ffi::c_void;
-            esp_ok(usb_host_transfer_submit(out_xfer))
-                .map_err(|e| UsbHidError::Transfer(format!("submit OUT: {e}")))?;
+            if let Err(e) = esp_ok(usb_host_transfer_submit(out_xfer)) {
+                self.cleanup_after_failed_transfer("OUT submit");
+                return Err(UsbHidError::Transfer(format!("submit OUT: {e}")));
+            }
         }
         self.bump_submit_count_for_ep(ep_out);
         debug!("USB OUT submitted for payload: {:02x?}", payload);
@@ -569,6 +574,7 @@ impl UsbHidBus {
         if status != 0 {
             warn!("USB OUT completion status {status}");
             debug!("USB OUT completion status {status} for {:02x?}", payload);
+            self.cleanup_after_failed_transfer("OUT error");
             return Err(UsbHidError::Transfer(format!("OUT status: {status}")));
         }
         debug!("USB OUT completed for payload: {:02x?}", payload);
@@ -693,6 +699,10 @@ impl UsbHidBus {
             session_ready: AtomicBool::new(false),
             installed_epoch: AtomicU32::new(0),
             lock: Mutex::new(()),
+            in_armed: AtomicBool::new(false),
+            root_port_off: AtomicBool::new(false),
+            preset_reloads: AtomicU32::new(0),
+            own_reload_until: Mutex::new(None),
             out_sync: XferSync::new(),
             in_sync: XferSync::new(),
             vid: AtomicU16::new(0),
@@ -707,7 +717,9 @@ impl UsbHidBus {
         let attach_generation_at_start = cb_state().attach_generation.load(Ordering::SeqCst);
 
         // Close old device if any (required for USB host to detect reconnection)
-        self.cleanup_device()?;
+        let cleaned = self.cleanup_device();
+        self.restore_root_port("device scan")?;
+        cleaned?;
 
         let require_new_event = !cb_state().device_present.load(Ordering::SeqCst);
         if !require_new_event {
@@ -758,31 +770,20 @@ impl UsbHidBus {
     fn reset_bus_after_stall(&self, reason: &str) -> Result<(), UsbHidError> {
         warn!("USB: resetting the bus after {reason}");
         self.session_ready.store(false, Ordering::SeqCst);
-        unsafe {
-            let err = usb_host_lib_set_root_port_power(false);
-            if err != ESP_OK && err != ESP_ERR_INVALID_STATE {
-                return Err(UsbHidError::Transfer(format!(
-                    "root-port power off failed during {reason}: 0x{err:04x}"
-                )));
-            }
-        }
-        // Long enough for the disconnect to mark the port invalid.
-        std::thread::sleep(ROOT_PORT_POWER_OFF_SETTLE);
+        self.power_off_root_port(reason)?;
         if let Err(err) = self.cleanup_device() {
             warn!("USB cleanup during bus reset ({reason}) failed: {err}");
         }
-        info!("USB: powering root port on ({reason})");
-        unsafe {
-            esp_ok(usb_host_lib_set_root_port_power(true)).map_err(|e| {
-                UsbHidError::Transfer(format!("root-port power on failed during {reason}: {e}"))
-            })?;
-        }
-        std::thread::sleep(ROOT_PORT_POWER_ON_SETTLE);
-        Ok(())
+        self.restore_root_port(reason)
     }
 
     /// Power the root port off and on again; the caller has cleaned up.
     fn power_cycle_root_port(&self, reason: &str) -> Result<(), UsbHidError> {
+        self.power_off_root_port(reason)?;
+        self.restore_root_port(reason)
+    }
+
+    fn power_off_root_port(&self, reason: &str) -> Result<(), UsbHidError> {
         info!("USB: powering root port off ({reason})");
         unsafe {
             let err = usb_host_lib_set_root_port_power(false);
@@ -792,14 +793,30 @@ impl UsbHidBus {
                 )));
             }
         }
+        self.root_port_off.store(true, Ordering::SeqCst);
+        // Long enough for the disconnect to mark the port invalid.
         std::thread::sleep(ROOT_PORT_POWER_OFF_SETTLE);
+        Ok(())
+    }
 
-        info!("USB: powering root port on ({reason})");
-        unsafe {
-            esp_ok(usb_host_lib_set_root_port_power(true)).map_err(|e| {
-                UsbHidError::Transfer(format!("root-port power on failed during {reason}: {e}"))
-            })?;
+    fn restore_root_port(&self, reason: &str) -> Result<(), UsbHidError> {
+        if !self.root_port_off.load(Ordering::SeqCst) {
+            return Ok(());
         }
+        info!("USB: powering root port on ({reason})");
+        let deadline = Instant::now() + ROOT_PORT_POWER_ON_DEADLINE;
+        loop {
+            match unsafe { esp_ok(usb_host_lib_set_root_port_power(true)) } {
+                Ok(()) => break,
+                Err(e) if Instant::now() >= deadline => {
+                    return Err(UsbHidError::Transfer(format!(
+                        "root-port power on failed during {reason}: {e}"
+                    )));
+                }
+                Err(_) => crate::auth::responsive_sleep(ROOT_PORT_POWER_ON_RETRY),
+            }
+        }
+        self.root_port_off.store(false, Ordering::SeqCst);
         std::thread::sleep(ROOT_PORT_POWER_ON_SETTLE);
         Ok(())
     }
@@ -818,7 +835,9 @@ impl UsbHidBus {
             cb.last_disconnect_attach_generation.load(Ordering::SeqCst);
         let (lock, _) = &cb.dev_event;
         let mut guard = lock.lock().unwrap();
-        if cb.attach_generation.load(Ordering::SeqCst) == disconnect_attach_generation {
+        if cb.attach_generation.load(Ordering::SeqCst) == disconnect_attach_generation
+            && !cb.device_present.load(Ordering::SeqCst)
+        {
             cb.device_present.store(false, Ordering::SeqCst);
             cb.last_attach_ms.store(0, Ordering::SeqCst);
             *cb.new_dev_addr.lock().unwrap() = None;
@@ -875,8 +894,60 @@ impl UsbHidBus {
         &self,
         payload: &[u8],
         timeout: Duration,
-        expected_epoch: u32,
+        epoch: u32,
     ) -> Result<Vec<u8>, UsbHidError> {
+        let keep_session = matches!(
+            payload.first().copied(),
+            Some(
+                minidsp_protocol::commands::CMD_SET_SOURCE
+                    | minidsp_protocol::commands::CMD_SET_CONFIG
+            )
+        );
+        self.exchange(payload, timeout, epoch, keep_session)
+    }
+
+    pub fn command_keeping_session_at_epoch(
+        &self,
+        payload: &[u8],
+        timeout: Duration,
+        epoch: u32,
+    ) -> Result<Vec<u8>, UsbHidError> {
+        self.exchange(payload, timeout, epoch, true)
+    }
+
+    pub fn preset_reloads(&self) -> u32 {
+        self.preset_reloads.load(Ordering::SeqCst)
+    }
+
+    fn note_preset_complete(&self, request: Option<u8>) {
+        let own = self
+            .own_reload_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some_and(|until| Instant::now() < until);
+        if !own && request != Some(minidsp_protocol::commands::CMD_SET_CONFIG) {
+            info!("the device reloaded a preset by itself");
+            self.preset_reloads.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn exchange(
+        &self,
+        payload: &[u8],
+        timeout: Duration,
+        expected_epoch: u32,
+        keep_session: bool,
+    ) -> Result<Vec<u8>, UsbHidError> {
+        if payload.len() > minidsp_protocol::packet::MAX_PAYLOAD {
+            return Err(UsbHidError::Protocol(format!(
+                "payload of {} bytes exceeds one HID report",
+                payload.len()
+            )));
+        }
+        if expected_epoch != self.connection_epoch() || !self.session_ready.load(Ordering::SeqCst) {
+            return Err(UsbHidError::Disconnected);
+        }
         let _lock = self.lock.lock().unwrap();
         if expected_epoch != self.connection_epoch() {
             return Err(UsbHidError::Disconnected);
@@ -911,31 +982,44 @@ impl UsbHidBus {
         let copy_len = frame.len().min(USB_REPORT_SIZE);
         out_buf[..copy_len].copy_from_slice(&frame[..copy_len]);
 
+        if payload.first() == Some(&minidsp_protocol::commands::CMD_SET_CONFIG)
+            && payload.get(2) != Some(&minidsp_protocol::commands::PRESET_CHANGE_WITHOUT_RESET)
+        {
+            *self
+                .own_reload_until
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + OWN_RELOAD_WINDOW);
+        }
         self.submit_out_transfer(out_xfer, &out_buf, payload, timeout)?;
 
         // Receive loop: retry IN transfers on undecodable packets (stale data,
         // garbled frames) within the original timeout window, matching the
         // desktop HID transport behavior.
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                self.handle_response_timeout(payload);
+                self.handle_response_timeout(payload, keep_session);
                 return Err(UsbHidError::Timeout);
             }
 
             // Submit IN transfer
-            self.in_sync
-                .prepare_for_submit(self.current_session_generation());
-            let ep_in = unsafe { (*in_xfer).bEndpointAddress };
-            unsafe {
-                (*in_xfer).num_bytes = USB_REPORT_SIZE as i32;
-                (*in_xfer).context = &self.in_sync as *const XferSync as *mut core::ffi::c_void;
-                esp_ok(usb_host_transfer_submit(in_xfer))
-                    .map_err(|e| UsbHidError::Transfer(format!("submit IN: {e}")))?;
+            if !self.in_armed.load(Ordering::SeqCst) {
+                self.in_sync
+                    .prepare_for_submit(self.current_session_generation());
+                let ep_in = unsafe { (*in_xfer).bEndpointAddress };
+                unsafe {
+                    (*in_xfer).num_bytes = USB_REPORT_SIZE as i32;
+                    (*in_xfer).context = &self.in_sync as *const XferSync as *mut core::ffi::c_void;
+                    if let Err(e) = esp_ok(usb_host_transfer_submit(in_xfer)) {
+                        self.cleanup_after_failed_transfer("IN submit");
+                        return Err(UsbHidError::Transfer(format!("submit IN: {e}")));
+                    }
+                }
+                self.bump_submit_count_for_ep(ep_in);
+                self.in_armed.store(true, Ordering::SeqCst);
+                debug!("USB IN submitted for payload: {:02x?}", payload);
             }
-            self.bump_submit_count_for_ep(ep_in);
-            debug!("USB IN submitted for payload: {:02x?}", payload);
             let status = self.in_sync.wait(remaining).map_err(|e| {
                 let stats = transfer_stats_snapshot();
                 warn!(
@@ -951,15 +1035,17 @@ impl UsbHidBus {
                 );
                 debug!("USB IN wait failed for {:02x?}: {}", payload, e);
                 if matches!(e, UsbHidError::Timeout) {
-                    self.handle_response_timeout(payload);
-                } else if let Err(cleanup_err) = self.cleanup_device() {
-                    warn!("USB cleanup after IN wait failed: {cleanup_err}");
+                    self.handle_response_timeout(payload, keep_session);
+                } else {
+                    self.cleanup_after_failed_transfer("IN wait");
                 }
                 e
             })?;
+            self.in_armed.store(false, Ordering::SeqCst);
             if status != 0 {
                 warn!("USB IN completion status {status}");
                 debug!("USB IN completion status {status} for {:02x?}", payload);
+                self.cleanup_after_failed_transfer("IN error");
                 return Err(UsbHidError::Transfer(format!("IN status: {status}")));
             }
             debug!("USB IN completed for payload: {:02x?}", payload);
@@ -986,6 +1072,23 @@ impl UsbHidBus {
             // Try to decode the HID response frame
             if let Some(decoded) = minidsp_protocol::packet::decode_hid_response(&resp_buf) {
                 debug!("USB command decoded response: {:02x?}", decoded);
+
+                if decoded.first() == Some(&minidsp_protocol::commands::RESP_PRESET_COMPLETE) {
+                    self.note_preset_complete(payload.first().copied());
+                }
+                if payload.first() == Some(&minidsp_protocol::commands::CMD_READ_FLASH)
+                    && matches!(
+                        minidsp_protocol::commands::parse_response_for_request(
+                            payload,
+                            &decoded,
+                            &minidsp_protocol::dialect::Dialect::NEW,
+                        ),
+                        minidsp_protocol::commands::Response::Unknown(_)
+                    )
+                {
+                    debug!("USB HID: skipping flash data for another address: {decoded:02x?}");
+                    continue;
+                }
 
                 if minidsp_protocol::commands::is_source_changed_notification_for_request(
                     payload, &decoded,
@@ -1035,17 +1138,22 @@ impl UsbHidBus {
         }
     }
 
-    fn handle_response_timeout(&self, payload: &[u8]) {
-        let dev_hdl = *self.dev_hdl.lock().unwrap();
-        if Self::preserve_session_on_response_timeout(payload)
-            && self.retire_inflight_endpoints(dev_hdl, "response timeout")
-        {
+    fn handle_response_timeout(&self, payload: &[u8], keep_session: bool) {
+        if !cb_state().device_present.load(Ordering::SeqCst) {
+            self.cleanup_after_failed_transfer("response timeout");
+        } else if keep_session {
             warn!(
                 "USB preserving session after response timeout for payload {:02x?}; caller will verify command outcome",
                 payload
             );
-        } else if let Err(err) = self.cleanup_device() {
-            warn!("USB cleanup after response timeout failed: {err}");
+        } else if let Err(err) = self.reset_bus_after_stall("IN timeout") {
+            warn!("USB bus reset after IN timeout failed: {err}");
+        }
+    }
+
+    fn cleanup_after_failed_transfer(&self, reason: &str) {
+        if let Err(err) = self.cleanup_device() {
+            warn!("USB cleanup after {reason} failed: {err}");
         }
     }
 
@@ -1064,6 +1172,16 @@ impl UsbHidBus {
         }
         let hid_intf = *self.hid_intf.lock().unwrap();
         let device_present = cb_state().device_present.load(Ordering::SeqCst);
+        if device_present
+            && !self.root_port_off.load(Ordering::SeqCst)
+            && (self.endpoint_has_inflight_transfer(self.ep_in.load(Ordering::SeqCst))
+                || self.endpoint_has_inflight_transfer(self.ep_out.load(Ordering::SeqCst)))
+        {
+            self.power_off_root_port("transfer still pending")?;
+            let cleaned = self.cleanup_device();
+            self.restore_root_port("transfer still pending")?;
+            return cleaned;
+        }
         let retired = if device_present {
             self.retire_inflight_endpoints(dev_hdl, "cleanup")
         } else {
@@ -1316,6 +1434,7 @@ fn open_device_at_addr(
     dev_addr: u8,
 ) -> Result<Option<OpenedDevice>, UsbHidError> {
     info!("USB: opening device at address {dev_addr}");
+    let epoch = cb_state().connection_epoch.load(Ordering::SeqCst);
 
     let dev_hdl = unsafe {
         let mut hdl: usb_device_handle_t = ptr::null_mut();
@@ -1386,7 +1505,23 @@ fn open_device_at_addr(
         }
     }
 
-    cb_state().device_present.store(true, Ordering::SeqCst);
+    let cb = cb_state();
+    let gone = {
+        let _event = cb.dev_event.0.lock().unwrap();
+        let gone = cb.connection_epoch.load(Ordering::SeqCst) != epoch;
+        if !gone {
+            cb.device_present.store(true, Ordering::SeqCst);
+        }
+        gone
+    };
+    if gone {
+        warn!("USB: device at address {dev_addr} left while it was being opened");
+        unsafe {
+            usb_host_interface_release(client_hdl, dev_hdl, hid_intf);
+            usb_host_device_close(client_hdl, dev_hdl);
+        }
+        return Ok(None);
+    }
     Ok(Some((dev_hdl, vid, pid, hid_intf, ep_in, ep_out)))
 }
 
@@ -1507,8 +1642,11 @@ unsafe extern "C" fn client_event_callback(
             cb.attach_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
         );
-        cb.connection_epoch.fetch_add(1, Ordering::SeqCst);
-        cb.device_present.store(false, Ordering::SeqCst);
+        {
+            let _event = cb.dev_event.0.lock().unwrap();
+            cb.connection_epoch.fetch_add(1, Ordering::SeqCst);
+            cb.device_present.store(false, Ordering::SeqCst);
+        }
         cb.last_attach_ms.store(0, Ordering::SeqCst);
         crate::led::set_device_ready(false);
     } else {

@@ -72,12 +72,7 @@ pub(crate) async fn rattle(cli: &Cli, args: &RattleArgs) -> Result<(), Box<dyn s
     let authorization = cli.authorization.as_deref();
     let request = args.request();
     RattlePlan::build(request.clone())?;
-    let id = cli
-        .device_index
-        .or(std::env::var("MINIDSP_INDEX")
-            .ok()
-            .and_then(|s| s.parse().ok()))
-        .unwrap_or(0);
+    let id = crate::device_index(cli)?;
     let path = format!("/devices/{id}/rattle");
     let body = serde_json::to_vec(&request)?;
     let interrupt = tokio::signal::ctrl_c();
@@ -358,70 +353,6 @@ fn parse_rattle_http_response(data: &[u8]) -> Result<Vec<u8>, Box<dyn std::error
     Ok(body)
 }
 
-/// TOML config file structure (minidsp-rs compatible).
-#[derive(Debug, serde::Deserialize, Default)]
-#[serde(default)]
-struct DaemonConfig {
-    max_volume_db: Option<f64>,
-    http_server: Option<HttpServerConfig>,
-    #[serde(default, deserialize_with = "one_or_many")]
-    tcp_server: Vec<TcpServerConfig>,
-    static_device: Vec<StaticDeviceConfig>,
-    ignore_advertisements: bool,
-    // Retain the original minidsp-open spelling as an extension.
-    advertise: Option<AdvertiseConfig>,
-}
-
-fn one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Entries<T> {
-        Many(Vec<T>),
-        One(T),
-    }
-    Ok(
-        match <Entries<T> as serde::Deserialize>::deserialize(deserializer)? {
-            Entries::Many(entries) => entries,
-            Entries::One(entry) => vec![entry],
-        },
-    )
-}
-
-#[derive(Debug, serde::Deserialize, Default)]
-#[serde(default)]
-struct HttpServerConfig {
-    bind_address: Option<String>,
-    #[serde(alias = "cors_origin")]
-    allowed_origins: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize, Default)]
-#[serde(default)]
-struct TcpServerConfig {
-    bind_address: Option<String>,
-    device_index: Option<usize>,
-    device_serial: Option<u32>,
-    advertise: Option<AdvertiseConfig>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct StaticDeviceConfig {
-    url: String,
-}
-
-#[derive(Debug, serde::Deserialize, Default)]
-#[serde(default)]
-struct AdvertiseConfig {
-    #[serde(alias = "name")]
-    hostname: Option<String>,
-    ip: Option<String>,
-    bind_address: Option<String>,
-}
-
 fn print_probe_device(
     index: usize,
     product_name: &str,
@@ -519,10 +450,6 @@ fn render_probe_devices(
     devices: &[DeviceJson],
     format: Option<&str>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    if devices.is_empty() {
-        return Ok(false);
-    }
-
     match format {
         Some("jsonline") => {
             for device in devices {
@@ -531,7 +458,7 @@ fn render_probe_devices(
         }
         Some("json") => println!("{}", serde_json::to_string_pretty(devices)?),
         _ => {
-            print_discovered_devices(devices);
+            return Ok(print_discovered_devices(devices));
         }
     }
 
@@ -590,6 +517,8 @@ pub async fn probe(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         } else if url.starts_with("usb://") || url.starts_with("usb:") {
             let client = crate::connect_transport_url(url, 0).await?;
             devices_out.push(device_json_from_info(&client.device_info()));
+        } else {
+            return Err(crate::unsupported_url(url).into());
         }
     } else if let Some(url) = cli.daemon_url.as_deref().or(env_daemon_url.as_deref()) {
         devices_out.extend(
@@ -601,18 +530,18 @@ pub async fn probe(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         devices_out.push(device_json_from_info(&client.device_info()));
     } else {
         #[cfg(unix)]
-        if std::path::Path::new("/tmp/minidsp.sock").exists()
-            && let Ok(devices) = discover_daemon_unix("/tmp/minidsp.sock").await
-        {
-            devices_out.extend(devices);
-        }
-        if devices_out.is_empty() {
+        let daemon = crate::daemon_is_listening().await;
+        #[cfg(not(unix))]
+        let daemon = false;
+        if daemon {
+            #[cfg(unix)]
+            devices_out.extend(discover_daemon_unix(crate::DEFAULT_SOCKET).await?);
+        } else {
             for client in crate::discover_local_clients().await? {
                 devices_out.push(device_json_from_info(&client.device_info()));
             }
         }
     }
-    devices_out.sort_by_key(|device| device.version.serial);
 
     let printed = render_probe_devices(&devices_out, cli.output.as_deref())?;
     if !printed {
@@ -634,240 +563,6 @@ pub async fn probe(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    Ok(())
-}
-
-/// Start the daemon server.
-pub async fn server(
-    bind: &str,
-    config_path: Option<&str>,
-    cli_advertise: Option<&str>,
-    cli_ip: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use minidsp_daemon::http::routes;
-    use minidsp_daemon::state::DaemonState;
-    use std::sync::Arc;
-
-    // Load optional TOML config
-    let mut config = if let Some(path) = config_path {
-        let contents = std::fs::read_to_string(path)?;
-        toml::from_str::<DaemonConfig>(&contents)?
-    } else {
-        DaemonConfig::default()
-    };
-
-    // Override bind address from config if not provided on CLI
-    let http_bind = config
-        .http_server
-        .as_ref()
-        .and_then(|h| h.bind_address.as_deref())
-        .unwrap_or(bind);
-    if config.tcp_server.is_empty() {
-        config.tcp_server.push(TcpServerConfig::default());
-    }
-
-    let state = Arc::new(DaemonState::new());
-    state.load_settings(config.max_volume_db).await?;
-
-    // Upstream indexes successfully probed devices by serial, not HID enumeration order.
-    for (i, client) in crate::discover_local_clients()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-    {
-        tracing::info!(
-            "Device {i}: {} (serial {})",
-            client.profile().name,
-            client.serial()
-        );
-        state.add_device(i, Arc::new(client)).await;
-    }
-
-    if state.device_count().await == 0 {
-        tracing::warn!("No MiniDSP devices found — starting server anyway");
-    }
-
-    for device in &config.static_device {
-        match crate::connect_transport_url(&device.url, 0).await {
-            Ok(client) => {
-                let id = state
-                    .devices
-                    .read()
-                    .await
-                    .keys()
-                    .max()
-                    .map_or(0, |id| id + 1);
-                state.add_device(id, Arc::new(client)).await;
-            }
-            Err(error) => tracing::warn!("Static device {}: {error}", device.url),
-        }
-    }
-
-    // Upstream discovers advertised devices unless explicitly disabled.
-    if !config.ignore_advertisements {
-        let discovery_state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                let devices = tokio::task::spawn_blocking(|| {
-                    crate::discover_network_devices(std::time::Duration::from_secs(8))
-                        .map_err(|error| error.to_string())
-                })
-                .await;
-                if let Ok(Ok(devices)) = devices {
-                    for device in devices {
-                        if device.hw_id == 0xff {
-                            continue;
-                        }
-                        // Do not connect to our own beacons, or duplicate USB/static devices.
-                        if discovery_state
-                            .devices
-                            .read()
-                            .await
-                            .values()
-                            .any(|client| client.serial() == device.serial)
-                        {
-                            continue;
-                        }
-                        let url = format!("tcp://{}:5333", device.ip);
-                        let client = crate::connect_transport_url(&url, 0).await.ok();
-                        if let Some(client) = client {
-                            let id = discovery_state
-                                .devices
-                                .read()
-                                .await
-                                .keys()
-                                .max()
-                                .map_or(0, |id| id + 1);
-                            discovery_state.add_device(id, Arc::new(client)).await;
-                        }
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        });
-    }
-
-    let app = routes::router_with_origins(
-        state.clone(),
-        config
-            .http_server
-            .as_ref()
-            .and_then(|http| http.allowed_origins.as_deref()),
-    )?;
-
-    for tcp in &config.tcp_server {
-        let tcp_state = state.clone();
-        let tcp_addr = tcp
-            .bind_address
-            .clone()
-            .unwrap_or_else(|| "0.0.0.0:5333".into());
-        let index = tcp.device_index;
-        let serial = tcp.device_serial;
-        tokio::spawn(async move {
-            if let Err(e) =
-                minidsp_daemon::tcp::serve_device(&tcp_addr, tcp_state, index, serial).await
-            {
-                tracing::error!("TCP bridge error: {e}");
-            }
-        });
-
-        let advertise = tcp.advertise.as_ref().or(config.advertise.as_ref());
-        let name = cli_advertise
-            .or_else(|| advertise.and_then(|a| a.hostname.as_deref()))
-            .map(str::to_owned);
-        let ip = cli_ip
-            .or_else(|| advertise.and_then(|a| a.ip.as_deref()))
-            .map(str::parse::<std::net::Ipv4Addr>)
-            .transpose()?;
-        let bind_address = advertise.and_then(|a| a.bind_address.clone());
-        let disc_state = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = minidsp_daemon::discovery::broadcast_loop_for_device(
-                disc_state,
-                ip,
-                name,
-                bind_address.as_deref(),
-                index,
-                serial,
-            )
-            .await
-            {
-                tracing::error!("UDP discovery error: {e}");
-            }
-        });
-    }
-
-    // Start Unix socket listener at /tmp/minidsp.sock
-    #[cfg(unix)]
-    {
-        let unix_app = app.clone();
-        tokio::spawn(async move {
-            let sock_path = "/tmp/minidsp.sock";
-            // Remove stale socket file
-            let _ = std::fs::remove_file(sock_path);
-            match tokio::net::UnixListener::bind(sock_path) {
-                Ok(unix_listener) => {
-                    // Set socket permissions to 0o766
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o766));
-                    tracing::info!("Unix socket listening on {sock_path}");
-                    if let Err(e) = axum::serve(unix_listener, unix_app.into_make_service()).await {
-                        tracing::error!("Unix socket server error: {e}");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to bind Unix socket at {sock_path}: {e}");
-                }
-            }
-        });
-    }
-
-    // Start mDNS advertisement unconditionally — `minidsp.local` should
-    // resolve whether or not a DSP is attached so `http://minidsp.local/`
-    // hits the daemon immediately after boot.
-    let (mdns_bind, mdns_port) = match http_bind.parse::<std::net::SocketAddr>() {
-        Ok(addr) => (addr.ip(), addr.port()),
-        Err(_) => (
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            http_bind
-                .rsplit(':')
-                .next()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(5380),
-        ),
-    };
-    let mdns_suffix = state
-        .get_device(0)
-        .await
-        .map(|client| client.serial().to_string());
-    let _mdns_handle = match minidsp_daemon::mdns::advertise(mdns_port, mdns_suffix, mdns_bind) {
-        Ok(mdns) => mdns,
-        Err(e) => {
-            tracing::warn!("mDNS advertisement failed: {e}");
-            None
-        }
-    };
-
-    println!("minidsp-open daemon listening on {http_bind}");
-    println!("  HTTP API: http://{http_bind}/devices");
-    for tcp in &config.tcp_server {
-        println!(
-            "  TCP bridge: {}",
-            tcp.bind_address.as_deref().unwrap_or("0.0.0.0:5333")
-        );
-    }
-    if _mdns_handle.is_some() {
-        println!("  mDNS: _http._tcp.local. (minidsp.local:{mdns_port})");
-    } else {
-        println!("  mDNS: off (HTTP is bound to {mdns_bind})");
-    }
-    #[cfg(unix)]
-    println!("  Unix socket: /tmp/minidsp.sock");
-
-    let listener = tokio::net::TcpListener::bind(http_bind).await?;
-    axum::serve(listener, app).await?;
     Ok(())
 }
 
@@ -1466,29 +1161,23 @@ pub async fn channel_command(
             if !is_input {
                 return Err("routing only available on input channels".into());
             }
-            let table = client
-                .profile()
-                .dsp_table
-                .ok_or("device does not support routing")?;
-            let routing = table.routing;
-            if channel >= routing.rows || output >= routing.cols {
-                return Err("routing index out of range".into());
-            }
-            let cell = channel as u16 * routing.cols as u16 + output as u16;
             match gain_db.as_str() {
                 "gain" => {
                     client
-                        .set_channel_gain(
-                            routing.gain_base + cell,
+                        .set_routing_gain(
+                            channel,
+                            output,
                             value.ok_or("missing routing gain")?.parse()?,
+                            false,
                         )
                         .await?
                 }
                 "enable" => {
                     client
-                        .set_channel_mute(
-                            routing.status_base + cell,
-                            !crate::parse_on_off(&value.ok_or("missing routing state")?)?,
+                        .set_routing_enabled(
+                            channel,
+                            output,
+                            crate::parse_on_off(&value.ok_or("missing routing state")?)?,
                         )
                         .await?
                 }
@@ -1586,57 +1275,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sent.lock().unwrap().last().unwrap()[..2], [0x19, 0x00]);
-    }
-
-    // minidsp-rs 8e987f9, daemon/src/config.rs:5-22, 49-84.
-    #[test]
-    fn upstream_config_arrays_selectors_and_unknown_keys() {
-        let config: DaemonConfig = toml::from_str(
-            r#"
-ignore_advertisements = true
-future_option = 1
-[http_server]
-bind_address = "127.0.0.1:5381"
-allowed_origins = "https://example.com"
-[[tcp_server]]
-bind_address = "127.0.0.1:5334"
-device_index = 1
-advertise = { ip = "192.0.2.1", name = "First", bind_address = "0.0.0.0:0" }
-[[tcp_server]]
-device_serial = 912345
-[[static_device]]
-url = "tcp://192.0.2.2:5333"
-"#,
-        )
-        .unwrap();
-        assert!(config.ignore_advertisements);
-        assert_eq!(config.tcp_server.len(), 2);
-        assert_eq!(config.tcp_server[0].device_index, Some(1));
-        assert_eq!(config.tcp_server[1].device_serial, Some(912345));
-        assert_eq!(
-            config.tcp_server[0]
-                .advertise
-                .as_ref()
-                .unwrap()
-                .hostname
-                .as_deref(),
-            Some("First")
-        );
-        assert_eq!(
-            config.http_server.unwrap().allowed_origins.as_deref(),
-            Some("https://example.com")
-        );
-        assert_eq!(config.static_device[0].url, "tcp://192.0.2.2:5333");
-        assert!(
-            toml::from_str::<DaemonConfig>("[tcp_server]\nbind_address = \"127.0.0.1:5333\"")
-                .is_ok()
-        );
-        let config: DaemonConfig =
-            toml::from_str("[http_server]\ncors_origin = \"https://ui.example\"").unwrap();
-        assert_eq!(
-            config.http_server.unwrap().allowed_origins.as_deref(),
-            Some("https://ui.example")
-        );
     }
 
     // ezBEQ bd981bf, ezbeq/minidsp.py:1185-1198 emits this crossover syntax;
@@ -1907,19 +1545,5 @@ url = "tcp://192.0.2.2:5333"
                 .collect()
         };
         assert!(parse(env!("CARGO_PKG_VERSION")) > parse("0.1.12"));
-    }
-
-    #[test]
-    fn advertise_config_accepts_upstream_name_and_legacy_hostname() {
-        for key in ["name", "hostname"] {
-            let config: DaemonConfig = toml::from_str(&format!(
-                "[advertise]\n{key} = \"Living room\"\nip = \"192.168.1.2\""
-            ))
-            .unwrap();
-            assert_eq!(
-                config.advertise.unwrap().hostname.as_deref(),
-                Some("Living room")
-            );
-        }
     }
 }

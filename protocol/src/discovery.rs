@@ -1,7 +1,7 @@
 //! UDP discovery packet encoding/decoding (port 3999).
 //!
-//! Wire format: 72 bytes, broadcast every 5 seconds to the per-interface
-//! broadcast address. Matches the MiniDSP Wi-DG beacon format exactly so that
+//! Wire format: 72 bytes, which both builds broadcast every second to the
+//! per-interface broadcast address. Matches the MiniDSP Wi-DG beacon format exactly so that
 //! Device Console discovers desktop-daemon and ESP32 targets as native Wi-DG
 //! devices. See `app/widg-re/beacon.md` for the byte-by-byte specification
 //! derived from the Wi-DG firmware binary.

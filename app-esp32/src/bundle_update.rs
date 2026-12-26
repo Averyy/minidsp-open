@@ -3,6 +3,8 @@ use std::path::Path;
 
 const INCOMPLETE: &str = ".update-incomplete";
 
+const PROXIED: &str = "database.json.gz";
+
 /// Sizes are rounded to LittleFS's allocation block before planning.
 pub struct PendingFile<'a> {
     pub name: &'a str,
@@ -10,18 +12,19 @@ pub struct PendingFile<'a> {
     pub new_size: u64,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct ReplacementPlan {
-    /// Indices into the caller's pending files, in download order.
-    pub order: Vec<usize>,
-    pub delete_before_download: bool,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    Delete(usize),
+    Download(usize),
+    Publish(usize),
 }
 
 pub fn replacement_plan(
     files: &[PendingFile<'_>],
     available: u64,
     margin: u64,
-) -> Result<ReplacementPlan, String> {
+) -> Result<Vec<Step>, String> {
+    use Step::{Delete, Download, Publish};
     fn blocks(size: u64) -> Result<i128, String> {
         size.checked_add(4095)
             .map(|size| i128::from(size / 4096) * 4096)
@@ -31,44 +34,81 @@ pub fn replacement_plan(
         .iter()
         .map(|file| Ok((blocks(file.old_size)?, blocks(file.new_size)?)))
         .collect::<Result<_, String>>()?;
+    let is_data = |i: usize| !files[i].name.starts_with("ui/");
     let mut order: Vec<_> = (0..files.len()).collect();
     // Shrinking files release space for growing/new files. The UI entry point
     // always publishes last, after all of its new assets have verified.
     order.sort_by_key(|&i| {
         (
             files[i].name == "ui/index.html",
+            !is_data(i),
             sizes[i].1 - sizes[i].0,
             files[i].name,
         )
     });
-    let fits = |delete_first| {
+    let one_at_a_time = |list: &[usize]| -> Vec<Step> {
+        list.iter()
+            .flat_map(|&i| [Download(i), Publish(i)])
+            .collect()
+    };
+    let data_together = |proxied: Option<usize>| -> Vec<Step> {
+        let (group, rest): (Vec<usize>, Vec<usize>) = order
+            .iter()
+            .partition(|&&i| is_data(i) && Some(i) != proxied);
+        let mut steps: Vec<Step> = proxied.map(Delete).into_iter().collect();
+        steps.extend(group.iter().map(|&i| Download(i)));
+        steps.extend(group.iter().map(|&i| Publish(i)));
+        steps.extend(one_at_a_time(&rest));
+        steps
+    };
+    let fits = |steps: &[Step]| {
         let mut free = i128::from(available);
-        for &i in &order {
-            let (old, new) = sizes[i];
-            if delete_first {
-                free += old;
+        let mut installed: Vec<_> = sizes.iter().map(|size| size.0).collect();
+        steps.iter().all(|&step| match step {
+            Delete(i) | Publish(i) => {
+                free += std::mem::take(&mut installed[i]);
+                true
             }
-            free -= new;
-            if free < i128::from(margin) {
-                return false;
+            Download(i) => {
+                free -= sizes[i].1;
+                free >= i128::from(margin)
             }
-            if !delete_first {
-                free += old;
+        })
+    };
+    let proxied = files.iter().position(|file| file.name == PROXIED);
+    let mut candidates = vec![data_together(None)];
+    if proxied.is_some() {
+        candidates.push(data_together(proxied));
+    }
+    candidates.push(one_at_a_time(&order));
+    candidates.push(
+        order
+            .iter()
+            .flat_map(|&i| [Delete(i), Download(i), Publish(i)])
+            .collect(),
+    );
+    candidates
+        .into_iter()
+        .find(|steps| fits(steps))
+        .ok_or_else(|| "insufficient space for the new bundle".into())
+}
+
+/// Rename `<path>.part` over `path`. LittleFS refuses to replace a file that is
+/// open, so wait for a request that is still reading it.
+pub fn publish(path: &Path) -> std::io::Result<()> {
+    const ATTEMPTS: u32 = 150;
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".part");
+    let mut attempt = 1;
+    loop {
+        match std::fs::rename(&temp, path) {
+            Err(e) if attempt < ATTEMPTS && e.kind() != std::io::ErrorKind::NotFound => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(200));
             }
+            result => return result,
         }
-        free >= i128::from(margin)
-    };
-    let delete_before_download = if fits(false) {
-        false
-    } else if fits(true) {
-        true
-    } else {
-        return Err("insufficient space for the new bundle".into());
-    };
-    Ok(ReplacementPlan {
-        order,
-        delete_before_download,
-    })
+    }
 }
 
 pub fn installed_version(root: &Path) -> Option<String> {
@@ -111,12 +151,11 @@ pub fn discard_downloads(root: &Path) -> std::io::Result<()> {
 }
 
 pub fn commit(root: &Path, version: &str) -> std::io::Result<()> {
-    let temp = root.join("version.txt.part");
-    let mut file = std::fs::File::create(&temp)?;
+    let mut file = std::fs::File::create(root.join("version.txt.part"))?;
     writeln!(file, "{version}")?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(temp, root.join("version.txt"))?;
+    publish(&root.join("version.txt"))?;
     std::fs::remove_file(root.join(INCOMPLETE))
 }
 

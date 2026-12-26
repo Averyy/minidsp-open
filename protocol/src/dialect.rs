@@ -101,17 +101,16 @@ pub fn decode_value(data: &[u8; 4], dialect: &Dialect) -> f32 {
 
 /// Convert IEEE float32 to 5.23 fixed-point (u32 big-endian on wire).
 ///
-/// Format: 1 sign + 8 integer + 23 fractional bits. Range: [-256.0, +256.0).
+/// The DSP word is 28 bits: range [-16.0, +16.0). Out-of-range values
+/// saturate; negative words are sign extended to 32 bits.
 pub fn float_to_fixed_point(value: f32) -> u32 {
-    let scaled = value * (1 << 23) as f32;
-    // Clamp to i32 range to prevent overflow
-    let clamped = scaled.clamp(i32::MIN as f32, i32::MAX as f32);
-    clamped as i32 as u32
+    ((value * (1 << 23) as f32) as i32).clamp(-(1 << 27), (1 << 27) - 1) as u32
 }
 
-/// Convert 5.23 fixed-point to IEEE float32.
+/// Convert 5.23 fixed-point to IEEE float32. The sign is bit 27, so words
+/// with and without sign extension decode alike.
 pub fn fixed_point_to_float(raw: u32) -> f32 {
-    (raw as i32) as f32 / (1 << 23) as f32
+    (((raw << 4) as i32) >> 4) as f32 / (1 << 23) as f32
 }
 
 /// Encode mute value for the wire.
@@ -129,26 +128,6 @@ pub fn encode_mute(muted: bool, dialect: &Dialect) -> Vec<u8> {
             } else {
                 0x00800000u32.to_be_bytes().to_vec()
             }
-        }
-    }
-}
-
-/// Decode mute value from wire bytes.
-pub fn decode_mute(data: &[u8], dialect: &Dialect) -> Option<bool> {
-    match dialect.value_format {
-        ValueFormat::Float32 => {
-            if data.len() < 2 {
-                return None;
-            }
-            let val = u16::from_le_bytes([data[0], data[1]]);
-            Some(val == 1)
-        }
-        ValueFormat::FixedPoint => {
-            if data.len() < 4 {
-                return None;
-            }
-            let val = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-            Some(val == 0x00000000)
         }
     }
 }
@@ -175,23 +154,20 @@ pub fn polarity_value(inverted: bool, dialect: &Dialect) -> f32 {
     }
 }
 
-// encode_invert removed — use polarity_value() + write_dsp() instead.
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn fixed_point_roundtrip() {
-        let values = [1.0f32, -1.0, 0.0, 0.5, -0.5, 127.999, -128.0];
-        for &v in &values {
-            let fp = float_to_fixed_point(v);
-            let back = fixed_point_to_float(fp);
-            assert!(
-                (v - back).abs() < 0.0001,
-                "roundtrip failed for {v}: got {back}"
-            );
+    fn fixed_point_is_a_28_bit_word() {
+        for v in [1.0f32, -1.0, 0.0, 0.5, -0.5, 15.999, -16.0] {
+            let back = fixed_point_to_float(float_to_fixed_point(v));
+            assert!((v - back).abs() < 0.0001, "{v} became {back}");
         }
+        assert_eq!(float_to_fixed_point(-1.0), 0xFF80_0000);
+        assert_eq!(float_to_fixed_point(20.0), 0x07FF_FFFF);
+        assert_eq!(float_to_fixed_point(-20.0), 0xF800_0000);
+        assert_eq!(fixed_point_to_float(0x0F80_0000), -1.0);
     }
 
     #[test]

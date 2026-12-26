@@ -9,7 +9,8 @@
 //! and a binary coefficient index, plus a sorted feed used for slot metadata.
 
 use crate::device::DeviceState;
-use crate::http_server::SharedDeviceState;
+use crate::http::{read_request_body, usb_status, SharedDeviceState, OPERATION_WAIT};
+use crate::service_input::{parse_digest_prefix, truncate_utf8};
 use crate::storage;
 use log::info;
 use minidsp_protocol::status::StatusSummary;
@@ -119,85 +120,103 @@ pub struct ChannelValue<T: Clone> {
     pub value: T,
 }
 
+pub enum PresetChange {
+    Reset(usize),
+    ResetAll,
+    Copied(usize),
+}
+
 /// Shared ezBEQ state.
 pub struct EzBeqState {
     pub slots: [SlotState; NUM_SLOTS],
-    /// Compatibility notification trigger used by the shared HTTP control paths.
-    /// Always aliases the first state sender; broadcasts use the full list below.
-    #[cfg(esp_idf_httpd_ws_support)]
-    pub ws_sender: Option<esp_idf_svc::http::server::ws::EspHttpWsDetachedSender>,
-    #[cfg(esp_idf_httpd_ws_support)]
-    pub ws_senders: Vec<(u64, esp_idf_svc::http::server::ws::EspHttpWsDetachedSender)>,
-    #[cfg(esp_idf_httpd_ws_support)]
+    device: Option<(u32, u8, u8)>,
+    pub has_clients: bool,
     pub pending_state: Option<String>,
+    pub pending_error: Option<String>,
+    pub refresh: bool,
 }
 
 pub type SharedEzBeqState = Arc<Mutex<EzBeqState>>;
 
-impl EzBeqState {
-    pub fn new(inputs: u8, outputs: u8) -> Self {
-        let slots = core::array::from_fn::<SlotState, NUM_SLOTS, _>(|i| SlotState {
-            id: (i + 1).to_string(),
-            last: "Empty".into(),
-            active: i == 0,
-            author: None,
-            gains: (0..inputs)
-                .map(|ch| ChannelValue {
-                    id: (ch + 1).to_string(),
-                    value: 0.0,
-                })
-                .collect(),
-            mutes: (0..inputs)
-                .map(|ch| ChannelValue {
-                    id: (ch + 1).to_string(),
-                    value: false,
-                })
-                .collect(),
-            can_activate: true,
-            inputs,
-            outputs,
-            optimise: true,
-            coefficients: None,
-            profile: None,
-            output_gains: (0..outputs)
-                .map(|ch| ChannelValue {
-                    id: (ch + 1).to_string(),
-                    value: 0.0,
-                })
-                .collect(),
-            output_mutes: (0..outputs)
-                .map(|ch| ChannelValue {
-                    id: (ch + 1).to_string(),
-                    value: false,
-                })
-                .collect(),
-        });
-        Self {
-            slots,
-            #[cfg(esp_idf_httpd_ws_support)]
-            ws_sender: None,
-            #[cfg(esp_idf_httpd_ws_support)]
-            ws_senders: Vec::new(),
-            #[cfg(esp_idf_httpd_ws_support)]
-            pending_state: None,
-        }
+fn empty_slots(inputs: u8, outputs: u8) -> [SlotState; NUM_SLOTS] {
+    fn channels<T: Clone + Default>(count: u8) -> Vec<ChannelValue<T>> {
+        (0..count)
+            .map(|ch| ChannelValue {
+                id: (ch + 1).to_string(),
+                value: T::default(),
+            })
+            .collect()
     }
+    core::array::from_fn(|i| SlotState {
+        id: (i + 1).to_string(),
+        last: "Empty".into(),
+        active: i == 0,
+        author: None,
+        gains: channels(inputs),
+        mutes: channels(inputs),
+        can_activate: true,
+        inputs,
+        outputs,
+        optimise: true,
+        coefficients: None,
+        profile: None,
+        output_gains: channels(outputs),
+        output_mutes: channels(outputs),
+    })
 }
 
-#[path = "service_input.rs"]
-mod input;
-use input::{parse_digest_prefix, truncate_utf8};
+impl EzBeqState {
+    pub fn new(inputs: u8, outputs: u8) -> Self {
+        Self {
+            slots: empty_slots(inputs, outputs),
+            device: None,
+            has_clients: false,
+            pending_state: None,
+            pending_error: None,
+            refresh: false,
+        }
+    }
 
-fn read_request_body<C: esp_idf_svc::http::server::Connection>(
-    req: &mut esp_idf_svc::http::server::Request<C>,
-    max_len: usize,
-) -> Result<Vec<u8>, (u16, &'static str)> {
-    let declared_len = req
-        .header("Content-Length")
-        .map(|value| value.parse::<usize>())
-        .transpose()
-        .map_err(|_| (400, "invalid Content-Length"))?;
-    input::read_body(declared_len, max_len, |buf| req.read(buf))
+    pub fn device_connected(&mut self, serial: u32, inputs: u8, outputs: u8) {
+        let device = Some((serial, inputs, outputs));
+        if self.device != device {
+            self.slots = empty_slots(inputs, outputs);
+            self.device = device;
+        }
+        self.refresh = true;
+    }
+
+    pub fn presets_changed(&mut self, change: PresetChange) {
+        match change {
+            PresetChange::Reset(preset) if preset < NUM_SLOTS => {
+                reset_slot(&mut self.slots[preset]);
+                self.activate(preset);
+            }
+            PresetChange::Reset(_) => return,
+            PresetChange::ResetAll => {
+                self.slots.iter_mut().for_each(reset_slot);
+                self.activate(0);
+            }
+            PresetChange::Copied(from) if from < NUM_SLOTS => {
+                let source = self.slots[from].clone();
+                for slot in &mut self.slots {
+                    *slot = SlotState {
+                        id: std::mem::take(&mut slot.id),
+                        active: slot.active,
+                        ..source.clone()
+                    };
+                }
+            }
+            PresetChange::Copied(_) => return,
+        }
+        self.refresh = true;
+    }
+
+    fn activate(&mut self, slot_idx: usize) {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            slot.active = i == slot_idx;
+        }
+    }
 }
 
 type EntryBiquads = (u8, f32, Vec<[f32; 5]>, bool);
@@ -219,6 +238,12 @@ pub fn read_entry_biquads_by_digest(
         entry.coefficients,
         entry.optimised,
     ))
+}
+
+const INDEX_MISMATCH: &str = "catalogue metadata/index mismatch; update the bundle";
+
+fn needs_refresh(error: &str) -> bool {
+    error.contains("not found") || error.contains("No such file") || error == INDEX_MISMATCH
 }
 
 /// Resolve display metadata on the board, using the same binary index as the
@@ -243,9 +268,10 @@ fn entry_metadata(digest: &str) -> Result<(String, String), String> {
     feed.take(4096)
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
-    let row: Vec<serde_json::Value> = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    // A stale offset usually lands inside a row, which doesn't parse.
+    let row: Vec<serde_json::Value> = serde_json::from_str(&line).map_err(|_| INDEX_MISMATCH)?;
     if row.first().and_then(|v| v.as_str()) != Some(digest) {
-        return Err("catalogue metadata/index mismatch; update the bundle".into());
+        return Err(INDEX_MISMATCH.into());
     }
     let title = row
         .get(1)
@@ -258,17 +284,17 @@ fn entry_metadata(digest: &str) -> Result<(String, String), String> {
     ))
 }
 
-/// Load an ezBEQ filter into the device's input PEQ bands.
-///
-/// Writes biquad coefficients to all input channels' PEQ bands.
-/// Unused bands are set to bypass (identity filter).
-pub fn load_filter(
-    device: &DeviceState,
-    digest: &str,
-    title: &str,
-    _author: &str,
-) -> Result<(f32, bool), String> {
-    let (filter_count, mv_adjust, coeffs, optimised) =
+struct Filter {
+    title: String,
+    author: String,
+    mv_adjust: f32,
+    coeffs: Vec<[f32; 5]>,
+    optimised: bool,
+}
+
+fn prepare_filter(device: &DeviceState, digest: &str) -> Result<Filter, String> {
+    let (title, author) = entry_metadata(digest)?;
+    let (_, mv_adjust, coeffs, optimised) =
         read_entry_biquads_by_digest(digest, device.profile().sample_rate)
             .map_err(|e| e.to_string())?;
     let table = device
@@ -276,12 +302,7 @@ pub fn load_filter(
         .dsp_table
         .ok_or("device has no DSP table")?;
 
-    if table.inputs.is_empty()
-        || table
-            .inputs
-            .iter()
-            .any(|ch| ch.peq.len() < filter_count as usize)
-    {
+    if table.inputs.is_empty() || table.inputs.iter().any(|ch| ch.peq.len() < coeffs.len()) {
         return Err("device has insufficient input PEQ bands for this catalogue entry".into());
     }
     if optimised
@@ -289,35 +310,42 @@ pub fn load_filter(
     {
         return Err("optimised catalogue coefficients require a float32 DSP".into());
     }
-    info!("loading BEQ: {title} ({filter_count} filters, mv={mv_adjust:+.1}dB)");
+    Ok(Filter {
+        title,
+        author,
+        mv_adjust,
+        coeffs,
+        optimised,
+    })
+}
 
-    // Write filters to input PEQ bands on ALL input channels
-    for (ch_idx, input) in table.inputs.iter().enumerate() {
+/// Write a filter to the input PEQ bands of every input channel. Unused bands
+/// are set to bypass (identity filter).
+fn write_filter(device: &DeviceState, filter: &Filter) -> Result<(), String> {
+    let table = device
+        .profile()
+        .dsp_table
+        .ok_or("device has no DSP table")?;
+    info!(
+        "loading BEQ: {} ({} filters, mv={:+.1}dB)",
+        filter.title,
+        filter.coeffs.len(),
+        filter.mv_adjust
+    );
+
+    for input in table.inputs {
         for (band_idx, band) in input.peq.iter().enumerate() {
-            if band_idx < filter_count as usize {
-                device
-                    .write_biquad(band.addr, &coeffs[band_idx])
-                    .map_err(|e| e.to_string())?;
-                device
-                    .bypass_filter(band.addr, false)
-                    .map_err(|e| e.to_string())?;
-            } else {
-                device
-                    .write_biquad(band.addr, &BYPASS_COEFFS)
-                    .map_err(|e| e.to_string())?;
-                device
-                    .bypass_filter(band.addr, true)
-                    .map_err(|e| e.to_string())?;
-            }
+            let coeffs = filter.coeffs.get(band_idx);
+            device
+                .write_biquad(band.addr, coeffs.unwrap_or(&BYPASS_COEFFS))
+                .map_err(|e| e.to_string())?;
+            device
+                .bypass_filter(band.addr, coeffs.is_none())
+                .map_err(|e| e.to_string())?;
         }
-
-        log::debug!(
-            "  ch{ch_idx}: wrote {filter_count}/{} PEQ bands, mv={mv_adjust:+.1}dB",
-            input.peq.len()
-        );
     }
 
-    Ok((mv_adjust, optimised))
+    Ok(())
 }
 
 /// Clear all input PEQ bands (set to bypass).
@@ -339,7 +367,7 @@ pub fn clear_filter(device: &DeviceState) -> Result<(), String> {
         // Match ezBEQ clear: reset input gain and mute.
         if let Some(gain_addr) = input.gain {
             device
-                .set_channel_gain(gain_addr, 0.0)
+                .set_channel_gain_persisted(gain_addr, 0.0)
                 .map_err(|e| e.to_string())?;
         }
         if let Some(mute_addr) = input.mute {
@@ -375,7 +403,7 @@ fn set_input_gain_mute_state(
     for gain in gains {
         if !gain.value.is_finite() || !(-72.0..=12.0).contains(&gain.value) {
             return Err(format!(
-                "gain for input {} out of range (must be finite, |gain| <= 120 dB)",
+                "gain for input {} out of range (-72 to 12 dB)",
                 gain.id
             ));
         }
@@ -391,7 +419,7 @@ fn set_input_gain_mute_state(
             .gain
             .ok_or_else(|| format!("input {} has no gain control", gain.id))?;
         device
-            .set_channel_gain(addr, gain.value)
+            .set_channel_gain_persisted(addr, gain.value)
             .map_err(|e| format!("set input {} gain: {e}", gain.id))?;
     }
 
@@ -439,7 +467,7 @@ fn set_output_gain_mute_state(
             .get(ch.checked_sub(1).ok_or("channel ids start at 1")?)
             .ok_or("output channel out of range")?;
         device
-            .set_channel_gain(output.gain, gain.value)
+            .set_channel_gain_persisted(output.gain, gain.value)
             .map_err(|e| e.to_string())?;
     }
     for mute in mutes {
@@ -516,23 +544,7 @@ fn validate_patch(device: &DeviceState, json: &serde_json::Value) -> Result<(), 
         if let Some(entry) = slot.get("entry") {
             let digest = entry.as_str().ok_or("slot entry must be a string")?;
             if !digest.is_empty() {
-                entry_metadata(digest)?;
-                let (count, _, _, optimised) =
-                    read_entry_biquads_by_digest(digest, device.profile().sample_rate)
-                        .map_err(|e| e.to_string())?;
-                if table.inputs.is_empty()
-                    || table.inputs.iter().any(|ch| ch.peq.len() < count as usize)
-                {
-                    return Err(
-                        "device has insufficient input PEQ bands for this catalogue entry".into(),
-                    );
-                }
-                if optimised
-                    && device.profile().dialect.value_format
-                        != minidsp_protocol::dialect::ValueFormat::Float32
-                {
-                    return Err("optimised catalogue coefficients require a float32 DSP".into());
-                }
+                prepare_filter(device, digest)?;
             }
         }
         for key in ["title", "author"] {
@@ -626,29 +638,6 @@ fn sync_slot_state(
     }
 }
 
-/// Keep the legacy notification trigger in sync with the bounded state-client list.
-#[cfg(esp_idf_httpd_ws_support)]
-pub fn remove_ws_sender(state: &mut EzBeqState, token: u64) {
-    state.ws_senders.retain(|(id, _)| *id != token);
-    state.ws_sender = state.ws_senders.first().map(|(_, sender)| sender.clone());
-}
-
-/// Detached sends wait for httpd work: never call them on the single httpd task.
-/// The shared WS worker broadcasts the latest update to at most four state clients.
-#[cfg(esp_idf_httpd_ws_support)]
-pub fn broadcast_state(
-    beq_state: SharedEzBeqState,
-    _sender: esp_idf_svc::http::server::ws::EspHttpWsDetachedSender,
-    json: String,
-) {
-    // Coalesce updates into the latest complete state. The shared WS worker
-    // performs detached sends off httpd, with a fixed thread/stack budget.
-    beq_state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_state = Some(json);
-}
-
 /// The ezBEQ device object, borrowed from the slot state and serialized directly.
 #[derive(serde::Serialize)]
 struct DeviceStateBody<'a> {
@@ -659,7 +648,7 @@ struct DeviceStateBody<'a> {
     master_volume: f32,
     mute: bool,
     connected: bool,
-    // Null is understood by 2.12.4: hide the sticky toggle and profile
+    // Null is understood by: hide the sticky toggle and profile
     // comparisons, while still rendering each loaded slot's provenance chip.
     optimisation: (),
     slots: SlotsView<'a>,
@@ -682,22 +671,123 @@ fn device_state_body<'a>(device: &DeviceState, beq_state: &'a EzBeqState) -> Dev
     }
 }
 
-/// Build the DeviceState JSON for the ezBEQ WebSocket protocol.
-pub fn device_state_json(device: &DeviceState, beq_state: &EzBeqState) -> String {
-    #[derive(serde::Serialize)]
-    struct Envelope<'a> {
-        message: &'static str,
-        data: DeviceStateBody<'a>,
-    }
-    serde_json::to_string(&Envelope {
-        message: "DeviceState",
-        data: device_state_body(device, beq_state),
-    })
-    .unwrap_or_default()
+fn state_message(body: &str) -> String {
+    format!(r#"{{"message":"DeviceState","data":{body}}}"#)
 }
 
-fn device_state_json_plain(device: &DeviceState, beq_state: &EzBeqState) -> String {
-    serde_json::to_string(&device_state_body(device, beq_state)).unwrap_or_default()
+/// Build the DeviceState JSON for the ezBEQ WebSocket protocol.
+pub fn device_state_json(device: &DeviceState, beq_state: &EzBeqState) -> String {
+    let body = serde_json::to_string(&device_state_body(device, beq_state)).unwrap_or_default();
+    state_message(&body)
+}
+
+/// Sending stays with the WebSocket worker: detached sends wait for the httpd task.
+pub fn publish(device: &DeviceState, beq_state: &mut EzBeqState) -> String {
+    let body = serde_json::to_string(&device_state_body(device, beq_state)).unwrap_or_default();
+    if beq_state.has_clients {
+        beq_state.pending_state = Some(state_message(&body));
+    }
+    body
+}
+
+fn fail_slot(device: &DeviceState, beq_state: &SharedEzBeqState, slot_idx: usize) {
+    device.persist_peq_shadow();
+    let mut state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut state.slots[slot_idx];
+    slot.last = "ERROR".into();
+    slot.author = None;
+    slot.coefficients = None;
+    slot.profile = None;
+    publish(device, &mut state);
+}
+
+fn clear_slot(slot: &mut SlotState) {
+    slot.last = "Empty".into();
+    slot.author = None;
+    slot.coefficients = None;
+    slot.profile = None;
+    for gain in &mut slot.gains {
+        gain.value = 0.0;
+    }
+    for mute in &mut slot.mutes {
+        mute.value = false;
+    }
+}
+
+fn reset_slot(slot: &mut SlotState) {
+    clear_slot(slot);
+    for gain in &mut slot.output_gains {
+        gain.value = 0.0;
+    }
+    for mute in &mut slot.output_mutes {
+        mute.value = false;
+    }
+}
+
+fn channel_values<T: Clone + serde::de::DeserializeOwned>(
+    patch: &serde_json::Value,
+    key: &str,
+) -> Result<Vec<ChannelValue<T>>, String> {
+    patch.get(key).map_or_else(
+        || Ok(Vec::new()),
+        |value| serde_json::from_value(value.clone()).map_err(|_| format!("invalid slot {key}")),
+    )
+}
+
+fn apply_slot(
+    device: &DeviceState,
+    patch: &serde_json::Value,
+    steps: &[command_text::SlotStep],
+    slot_idx: usize,
+    slot: &mut SlotState,
+) -> Result<(), String> {
+    device
+        .set_preset(slot_idx as u8)
+        .map_err(|e| format!("set_preset: {e}"))?;
+    for step in steps {
+        match step {
+            command_text::SlotStep::Inputs => {
+                let gains = channel_values::<f32>(patch, "gains")?;
+                let mutes = channel_values::<bool>(patch, "mutes")?;
+                set_input_gain_mute_state(device, &gains, &mutes)?;
+                sync_slot_state(slot, None, None, &gains, &mutes);
+            }
+            command_text::SlotStep::Outputs => {
+                let gains = channel_values::<f32>(patch, "outputGains")?;
+                let mutes = channel_values::<bool>(patch, "outputMutes")?;
+                set_output_gain_mute_state(device, &gains, &mutes)?;
+                for gain in gains {
+                    if let Some(ch) = slot.output_gains.iter_mut().find(|ch| ch.id == gain.id) {
+                        ch.value = gain.value;
+                    }
+                }
+                for mute in mutes {
+                    if let Some(ch) = slot.output_mutes.iter_mut().find(|ch| ch.id == mute.id) {
+                        ch.value = mute.value;
+                    }
+                }
+            }
+            command_text::SlotStep::Entry => {
+                let Some(entry) = patch.get("entry") else {
+                    continue;
+                };
+                let digest = entry.as_str().ok_or("slot entry must be a string")?;
+                if digest.is_empty() {
+                    clear_filter(device)?;
+                    clear_slot(slot);
+                } else {
+                    let filter = prepare_filter(device, digest)?;
+                    write_filter(device, &filter)?;
+                    set_provenance(slot, filter.optimised);
+                    slot.last = filter.title;
+                    slot.author = (!filter.author.is_empty()).then_some(filter.author);
+                }
+            }
+            // Every mutation above already selects this preset.
+            command_text::SlotStep::Activate => {}
+        }
+    }
+    Ok(())
 }
 
 fn storage_json_or_default(path: &str, default: &str) -> String {
@@ -737,7 +827,7 @@ fn send_recent_changes<C: esp_idf_svc::http::server::Connection>(
                 let number = match value.parse::<i64>() {
                     Ok(number) => number,
                     Err(_) => {
-                        return crate::http_server::send_error(
+                        return crate::http::send_error(
                             req,
                             400,
                             "since and limit must be integers",
@@ -754,23 +844,28 @@ fn send_recent_changes<C: esp_idf_svc::http::server::Connection>(
     }
     let file = match std::fs::File::open(storage::full_path("recent-changes.jsonl")) {
         Ok(file) => file,
-        Err(_) => return crate::http_server::send_json(req, 200, "[]"),
+        Err(_) => return crate::http::send_json(req, 200, "[]"),
     };
     let mut resp = req.into_response(
         200,
         None,
         &[
             ("Content-Type", "application/json"),
-            ("Access-Control-Allow-Origin", "*"),
             ("Cache-Control", "no-store"),
         ],
     )?;
     resp.write_all(b"[")?;
     let mut count = 0i64;
     for (idx, line) in std::io::BufReader::new(file).lines().enumerate() {
-        let row = line
-            .ok()
-            .and_then(|line| serde_json::from_str::<Vec<serde_json::Value>>(&line).ok());
+        // A read error repeats forever, so it ends the listing.
+        let line = match line {
+            Ok(line) => line,
+            Err(e) => {
+                log::warn!("recent-changes read failed: {e}");
+                break;
+            }
+        };
+        let row = serde_json::from_str::<Vec<serde_json::Value>>(&line).ok();
         let Some(row) = row.filter(|row| row.len() == 10) else {
             log::warn!("invalid recent-changes row");
             continue;
@@ -823,22 +918,31 @@ fn send_recent_changes<C: esp_idf_svc::http::server::Connection>(
 /// already understands Error messages, so surface the explanation there without
 /// rewriting browser fetch() or changing upstream UI code.
 fn send_beq_error<C: esp_idf_svc::http::server::Connection>(
-    _beq: &SharedEzBeqState,
+    beq: &SharedEzBeqState,
     req: esp_idf_svc::http::server::Request<C>,
     status: u16,
     message: &str,
 ) -> Result<(), C::Error> {
-    #[cfg(esp_idf_httpd_ws_support)]
-    if let Ok(mut state) = _beq.try_lock() {
-        // Some hardware-error paths already hold the slot-state lock. Never
-        // recursively lock it from the httpd task; HTTP still carries the error
-        // if an explanatory WS notification cannot be queued in that case.
-        state.pending_state = Some(
+    let mut state = beq.lock().unwrap_or_else(|e| e.into_inner());
+    if state.has_clients {
+        state.pending_error = Some(
             serde_json::json!({"message": "Error", "data": message, "persistent": false})
                 .to_string(),
         );
     }
-    crate::http_server::send_error(req, status, message)
+    drop(state);
+    crate::http::send_error(req, status, message)
+}
+
+fn send_refreshing<C: esp_idf_svc::http::server::Connection>(
+    req: esp_idf_svc::http::server::Request<C>,
+    nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition,
+    error: &str,
+) -> Result<(), C::Error> {
+    let started =
+        crate::updater::trigger_background_refresh(nvs.clone(), "catalogue entry unavailable");
+    let body = serde_json::json!({"error": error, "refreshStarted": started});
+    crate::http::send_json(req, 404, &body.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -853,7 +957,7 @@ pub fn register_routes(
     beq_state: SharedEzBeqState,
     nvs: esp_idf_svc::nvs::EspDefaultNvsPartition,
 ) -> Result<(), esp_idf_svc::sys::EspError> {
-    use crate::http_server::{get_device, reject_hid_during_playback, send_error, send_json};
+    use crate::http::{get_device, reject_hid_during_playback, send_error, send_json};
     use esp_idf_svc::http::Method;
 
     // GET /api/1/version
@@ -904,9 +1008,9 @@ pub fn register_routes(
                 Some(d) => d,
                 None => return send_json(req, 200, "{}"),
             };
-            let _op = match dev.try_begin_operation() {
+            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
                 Some(op) => op,
-                None => return send_error(req, 409, crate::http_server::DEVICE_BUSY),
+                None => return send_error(req, 409, crate::http::DEVICE_BUSY),
             };
             let beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
             let json = device_state_json_rest(&dev, &beq_guard);
@@ -927,13 +1031,13 @@ pub fn register_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
-            let _op = match dev.try_begin_operation() {
+            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
                 Some(op) => op,
-                None => return send_error(req, 409, crate::http_server::DEVICE_BUSY),
+                None => return send_error(req, 409, crate::http::DEVICE_BUSY),
             };
             match dev.get_status_summary() {
                 Ok(status) => send_json(req, 200, &levels_json("master", &status)),
-                Err(e) => send_error(req, 500, &format!("read_levels: {e}")),
+                Err(e) => send_error(req, usb_status(&e), &format!("read_levels: {e}")),
             }
         })?;
     }
@@ -970,94 +1074,35 @@ pub fn register_routes(
                 None => return send_beq_error(&beq, req, 400, "missing entryId"),
             };
 
-            let (title, author) = match entry_metadata(digest) {
-                Ok(metadata) => metadata,
-                Err(e) if e.contains("not found") => {
-                    let started = crate::updater::trigger_background_refresh(
-                        nvs.clone(),
-                        "catalogue entry missing during metadata lookup",
-                    );
-                    return send_json(
-                        req,
-                        404,
-                        &serde_json::json!({
-                            "error": e, "refreshStarted": started,
-                        })
-                        .to_string(),
-                    );
-                }
-                Err(e) => return send_beq_error(&beq, req, 400, &e),
-            };
             if let Err(e) = parse_digest_prefix(digest) {
                 return send_beq_error(&beq, req, 400, &e);
             }
-            let _op = match dev.try_begin_operation() {
-                Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http_server::DEVICE_BUSY),
+            let filter = match prepare_filter(&dev, digest) {
+                Ok(filter) => filter,
+                Err(e) if needs_refresh(&e) => return send_refreshing(req, &nvs, &e),
+                Err(e) => return send_beq_error(&beq, req, 400, &e),
             };
-            if let Err(e) = read_entry_biquads_by_digest(digest, dev.profile().sample_rate) {
-                let message = e.to_string();
-                if message.contains("not found") {
-                    let started = crate::updater::trigger_background_refresh(
-                        nvs.clone(),
-                        "catalogue entry missing during filter load",
-                    );
-                    return send_json(
-                        req,
-                        404,
-                        &serde_json::json!({
-                            "error": message, "refreshStarted": started,
-                        })
-                        .to_string(),
-                    );
-                }
-                return send_beq_error(&beq, req, 400, &message);
+            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
+                Some(op) => op,
+                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
+            };
+            let loaded = dev
+                .set_preset(slot_idx as u8)
+                .map_err(|e| format!("set_preset: {e}"))
+                .and_then(|()| write_filter(&dev, &filter));
+            if let Err(e) = loaded {
+                fail_slot(&dev, &beq, slot_idx);
+                return send_beq_error(&beq, req, 500, &e);
             }
-            if let Err(e) = dev.set_preset(slot_idx as u8) {
-                return send_beq_error(&beq, req, 500, &format!("set_preset: {e}"));
-            }
-
-            match load_filter(&dev, digest, &title, &author) {
-                Ok((_, optimised)) => {
-                    dev.save_peq_shadow_to_nvs(&nvs);
-                    let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-                    set_provenance(&mut beq_guard.slots[slot_idx], optimised);
-                    beq_guard.slots[slot_idx].last = title.to_string();
-                    beq_guard.slots[slot_idx].author = Some(author.to_string());
-                    // Mark this slot as active, all others inactive
-                    for (i, slot) in beq_guard.slots.iter_mut().enumerate() {
-                        slot.active = i == slot_idx;
-                    }
-                    #[cfg(esp_idf_httpd_ws_support)]
-                    let ws_update = beq_guard
-                        .ws_sender
-                        .as_ref()
-                        .cloned()
-                        .map(|sender| (sender, device_state_json(&dev, &beq_guard)));
-                    let body = device_state_json_plain(&dev, &beq_guard);
-                    drop(beq_guard);
-                    #[cfg(esp_idf_httpd_ws_support)]
-                    if let Some((sender, json)) = ws_update {
-                        broadcast_state(beq.clone(), sender, json);
-                    }
-                    send_json(req, 200, &body)
-                }
-                Err(e) => {
-                    if e.contains("not found") {
-                        let started = crate::updater::trigger_background_refresh(
-                            nvs.clone(),
-                            "catalogue entry missing during filter load",
-                        );
-                        let body = serde_json::json!({
-                            "error": e,
-                            "refreshStarted": started,
-                        });
-                        send_json(req, 404, &serde_json::to_string(&body).unwrap_or_default())
-                    } else {
-                        send_beq_error(&beq, req, 500, &e)
-                    }
-                }
-            }
+            dev.persist_peq_shadow();
+            let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
+            set_provenance(&mut beq_guard.slots[slot_idx], filter.optimised);
+            beq_guard.slots[slot_idx].last = filter.title;
+            beq_guard.slots[slot_idx].author = Some(filter.author);
+            beq_guard.activate(slot_idx);
+            let body = publish(&dev, &mut beq_guard);
+            drop(beq_guard);
+            send_json(req, 200, &body)
         })?;
     }
 
@@ -1066,7 +1111,6 @@ pub fn register_routes(
         let st = device_state.clone();
         let audio = audio_state.clone();
         let beq = beq_state.clone();
-        let nvs = nvs.clone();
         let path = format!("/api/1/devices/master/filter/{}", slot_idx + 1);
         server.fn_handler(&path, Method::Delete, move |req| {
             let req = match reject_hid_during_playback(req, &audio)? {
@@ -1077,47 +1121,25 @@ pub fn register_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
-            let _op = match dev.try_begin_operation() {
+            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
                 Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http_server::DEVICE_BUSY),
+                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
             };
-            if let Err(e) = dev.set_preset(slot_idx as u8) {
-                return send_beq_error(&beq, req, 500, &format!("set_preset: {e}"));
+            let cleared = dev
+                .set_preset(slot_idx as u8)
+                .map_err(|e| format!("set_preset: {e}"))
+                .and_then(|()| clear_filter(&dev));
+            if let Err(e) = cleared {
+                fail_slot(&dev, &beq, slot_idx);
+                return send_beq_error(&beq, req, 500, &e);
             }
-
-            match clear_filter(&dev) {
-                Ok(()) => {
-                    dev.save_peq_shadow_to_nvs(&nvs);
-                    let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-                    beq_guard.slots[slot_idx].last = "Empty".into();
-                    beq_guard.slots[slot_idx].author = None;
-                    beq_guard.slots[slot_idx].coefficients = None;
-                    beq_guard.slots[slot_idx].profile = None;
-                    for gain in &mut beq_guard.slots[slot_idx].gains {
-                        gain.value = 0.0;
-                    }
-                    for mute in &mut beq_guard.slots[slot_idx].mutes {
-                        mute.value = false;
-                    }
-                    for (i, slot) in beq_guard.slots.iter_mut().enumerate() {
-                        slot.active = i == slot_idx;
-                    }
-                    #[cfg(esp_idf_httpd_ws_support)]
-                    let ws_update = beq_guard
-                        .ws_sender
-                        .as_ref()
-                        .cloned()
-                        .map(|sender| (sender, device_state_json(&dev, &beq_guard)));
-                    let body = device_state_json_plain(&dev, &beq_guard);
-                    drop(beq_guard);
-                    #[cfg(esp_idf_httpd_ws_support)]
-                    if let Some((sender, json)) = ws_update {
-                        broadcast_state(beq.clone(), sender, json);
-                    }
-                    send_json(req, 200, &body)
-                }
-                Err(e) => send_beq_error(&beq, req, 500, &e.to_string()),
-            }
+            dev.persist_peq_shadow();
+            let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
+            clear_slot(&mut beq_guard.slots[slot_idx]);
+            beq_guard.activate(slot_idx);
+            let body = publish(&dev, &mut beq_guard);
+            drop(beq_guard);
+            send_json(req, 200, &body)
         })?;
     }
 
@@ -1144,205 +1166,61 @@ pub fn register_routes(
                 Ok(v) => v,
                 Err(_) => return send_beq_error(&beq, req, 400, "invalid JSON"),
             };
-            let _op = match dev.try_begin_operation() {
+            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
                 Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http_server::DEVICE_BUSY),
+                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
             };
             if let Err(e) = validate_patch(&dev, &json) {
+                if needs_refresh(&e) {
+                    crate::updater::trigger_background_refresh(
+                        nvs.clone(),
+                        "catalogue entry unavailable",
+                    );
+                }
                 return send_beq_error(&beq, req, 400, &e);
             }
-            let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
 
             if let Some(vol) = json.get("masterVolume").and_then(|v| v.as_f64()) {
                 if let Err(e) = dev.set_volume_db(vol as f32) {
-                    return send_beq_error(&beq, req, 500, &format!("set_volume: {e}"));
+                    return send_beq_error(&beq, req, usb_status(&e), &format!("set_volume: {e}"));
                 }
             }
             if let Some(mute) = json.get("mute").and_then(|v| v.as_bool()) {
                 if let Err(e) = dev.set_mute(mute) {
-                    return send_beq_error(&beq, req, 500, &format!("set_mute: {e}"));
+                    return send_beq_error(&beq, req, usb_status(&e), &format!("set_mute: {e}"));
                 }
             }
 
-            if let Some(slots) = json.get("slots").and_then(|v| v.as_array()) {
-                for slot in slots {
-                    let slot_id = match slot.get("id").and_then(|v| v.as_str()) {
-                        Some(id) => id,
-                        None => return send_beq_error(&beq, req, 400, "slot patch missing id"),
-                    };
-                    let slot_idx = match parse_slot_index(slot_id) {
-                        Ok(idx) => idx,
-                        Err(e) => return send_beq_error(&beq, req, 400, &e),
-                    };
-
-                    let steps = command_text::slot_steps(slot).unwrap(); // validated above
-                    if !steps.is_empty() {
-                        if let Err(e) = dev.set_preset(slot_idx as u8) {
-                            return send_beq_error(&beq, req, 500, &format!("set_preset: {e}"));
-                        }
-                    }
-                    for step in &steps {
-                        match step {
-                            command_text::SlotStep::Inputs => {
-                                let gains = match slot.get("gains") {
-                                    Some(value) => {
-                                        match serde_json::from_value::<Vec<ChannelValue<f32>>>(
-                                            value.clone(),
-                                        ) {
-                                            Ok(gains) => gains,
-                                            Err(_) => {
-                                                return send_beq_error(
-                                                    &beq,
-                                                    req,
-                                                    400,
-                                                    "invalid slot gains",
-                                                )
-                                            }
-                                        }
-                                    }
-                                    None => Vec::new(),
-                                };
-                                let mutes = match slot.get("mutes") {
-                                    Some(value) => {
-                                        match serde_json::from_value::<Vec<ChannelValue<bool>>>(
-                                            value.clone(),
-                                        ) {
-                                            Ok(mutes) => mutes,
-                                            Err(_) => {
-                                                return send_beq_error(
-                                                    &beq,
-                                                    req,
-                                                    400,
-                                                    "invalid slot mutes",
-                                                )
-                                            }
-                                        }
-                                    }
-                                    None => Vec::new(),
-                                };
-
-                                if let Err(e) = set_input_gain_mute_state(&dev, &gains, &mutes) {
-                                    return send_beq_error(&beq, req, 500, &e);
-                                }
-                                sync_slot_state(
-                                    &mut beq_guard.slots[slot_idx],
-                                    None,
-                                    None,
-                                    &gains,
-                                    &mutes,
-                                );
-                            }
-                            command_text::SlotStep::Outputs => {
-                                let output_gains: Vec<ChannelValue<f32>> = serde_json::from_value(
-                                    slot.get("outputGains")
-                                        .cloned()
-                                        .unwrap_or_else(|| serde_json::json!([])),
-                                )
-                                .unwrap();
-                                let output_mutes: Vec<ChannelValue<bool>> = serde_json::from_value(
-                                    slot.get("outputMutes")
-                                        .cloned()
-                                        .unwrap_or_else(|| serde_json::json!([])),
-                                )
-                                .unwrap();
-                                if let Err(e) =
-                                    set_output_gain_mute_state(&dev, &output_gains, &output_mutes)
-                                {
-                                    return send_beq_error(&beq, req, 500, &e);
-                                }
-                                for gain in output_gains {
-                                    if let Some(ch) = beq_guard.slots[slot_idx]
-                                        .output_gains
-                                        .iter_mut()
-                                        .find(|ch| ch.id == gain.id)
-                                    {
-                                        ch.value = gain.value;
-                                    }
-                                }
-                                for mute in output_mutes {
-                                    if let Some(ch) = beq_guard.slots[slot_idx]
-                                        .output_mutes
-                                        .iter_mut()
-                                        .find(|ch| ch.id == mute.id)
-                                    {
-                                        ch.value = mute.value;
-                                    }
-                                }
-                            }
-                            command_text::SlotStep::Entry => {
-                                if let Some(entry) = slot.get("entry") {
-                                    let digest = match entry.as_str() {
-                                        Some(digest) => digest,
-                                        None => {
-                                            return send_beq_error(
-                                                &beq,
-                                                req,
-                                                400,
-                                                "slot entry must be a string",
-                                            )
-                                        }
-                                    };
-                                    if digest.is_empty() {
-                                        if let Err(e) = clear_filter(&dev) {
-                                            return send_beq_error(&beq, req, 500, &e);
-                                        }
-                                        beq_guard.slots[slot_idx].last = "Empty".into();
-                                        beq_guard.slots[slot_idx].author = None;
-                                        beq_guard.slots[slot_idx].coefficients = None;
-                                        beq_guard.slots[slot_idx].profile = None;
-                                        for gain in &mut beq_guard.slots[slot_idx].gains {
-                                            gain.value = 0.0;
-                                        }
-                                        for mute in &mut beq_guard.slots[slot_idx].mutes {
-                                            mute.value = false;
-                                        }
-                                    } else {
-                                        let (title, author) = match entry_metadata(digest) {
-                                            Ok(metadata) => metadata,
-                                            Err(e) => return send_beq_error(&beq, req, 400, &e),
-                                        };
-                                        let optimised =
-                                            match load_filter(&dev, digest, &title, &author) {
-                                                Ok((_, optimised)) => optimised,
-                                                Err(e) => {
-                                                    return send_beq_error(&beq, req, 400, &e)
-                                                }
-                                            };
-                                        set_provenance(&mut beq_guard.slots[slot_idx], optimised);
-                                        beq_guard.slots[slot_idx].last = title.to_string();
-                                        beq_guard.slots[slot_idx].author = if author.is_empty() {
-                                            None
-                                        } else {
-                                            Some(author.to_string())
-                                        };
-                                    }
-                                }
-                            }
-                            // Every mutation above already selects this preset.
-                            command_text::SlotStep::Activate => {}
-                        }
-                    }
-                    if !steps.is_empty() {
-                        for (i, state_slot) in beq_guard.slots.iter_mut().enumerate() {
-                            state_slot.active = i == slot_idx;
-                        }
-                    }
+            let slots = json.get("slots").and_then(|v| v.as_array());
+            for slot in slots.into_iter().flatten() {
+                let Some(slot_id) = slot.get("id").and_then(|v| v.as_str()) else {
+                    return send_beq_error(&beq, req, 400, "slot patch missing id");
+                };
+                let slot_idx = match parse_slot_index(slot_id) {
+                    Ok(idx) => idx,
+                    Err(e) => return send_beq_error(&beq, req, 400, &e),
+                };
+                let steps = command_text::slot_steps(slot).unwrap(); // validated above
+                if steps.is_empty() {
+                    continue;
+                }
+                // The WebSocket handlers on the web server's own task need this
+                // lock, so it isn't held while the MiniDSP is being written.
+                let mut updated =
+                    beq.lock().unwrap_or_else(|e| e.into_inner()).slots[slot_idx].clone();
+                let applied = apply_slot(&dev, slot, &steps, slot_idx, &mut updated);
+                let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
+                beq_guard.slots[slot_idx] = updated;
+                beq_guard.activate(slot_idx);
+                drop(beq_guard);
+                if let Err(e) = applied {
+                    fail_slot(&dev, &beq, slot_idx);
+                    return send_beq_error(&beq, req, 500, &e);
                 }
             }
 
-            dev.save_peq_shadow_to_nvs(&nvs);
-            #[cfg(esp_idf_httpd_ws_support)]
-            let ws_update = beq_guard
-                .ws_sender
-                .as_ref()
-                .cloned()
-                .map(|sender| (sender, device_state_json(&dev, &beq_guard)));
-            let body = device_state_json_plain(&dev, &beq_guard);
-            drop(beq_guard);
-            #[cfg(esp_idf_httpd_ws_support)]
-            if let Some((sender, json)) = ws_update {
-                broadcast_state(beq.clone(), sender, json);
-            }
+            dev.persist_peq_shadow();
+            let body = publish(&dev, &mut beq.lock().unwrap_or_else(|e| e.into_inner()));
             send_json(req, 200, &body)
         })?;
     }
@@ -1352,7 +1230,6 @@ pub fn register_routes(
         let st = device_state.clone();
         let audio = audio_state.clone();
         let beq = beq_state.clone();
-        let nvs = nvs.clone();
         server.fn_handler("/api/1/devices/master/commands", Method::Put, move |mut req| {
             req = match reject_hid_during_playback(req, &audio)? {
                 Some(req) => req,
@@ -1416,30 +1293,36 @@ pub fn register_routes(
             if targets.is_empty() {
                 return send_beq_error(&beq, req, 400, "select at least one input or output channel");
             }
-            let _op = match dev.try_begin_operation() {
+            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
                 Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http_server::DEVICE_BUSY),
+                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
             };
-            if let Err(e) = dev.set_preset(slot_idx as u8) {
-                return send_beq_error(&beq, req, 500, &format!("set_preset: {e}"));
-            }
-            for bands in targets {
-                for action in command_text::band_actions(&biquads, overwrite, bands.len()) {
-                    let result = match action {
-                        command_text::BandAction::Write { index, coefficients } => dev
-                            .write_biquad(bands[index].addr, &coefficients)
-                            .and_then(|_| dev.bypass_filter(bands[index].addr, false)),
-                        command_text::BandAction::Bypass { index } =>
-                            dev.bypass_filter(bands[index].addr, true),
-                    };
-                    if let Err(e) = result {
-                        return send_beq_error(&beq, req, 500, &format!("write biquad: {e}"));
+            let written = dev
+                .set_preset(slot_idx as u8)
+                .map_err(|e| format!("set_preset: {e}"))
+                .and_then(|()| {
+                    for bands in targets {
+                        for action in command_text::band_actions(&biquads, overwrite, bands.len()) {
+                            match action {
+                                command_text::BandAction::Write { index, coefficients } => dev
+                                    .write_biquad(bands[index].addr, &coefficients)
+                                    .and_then(|_| dev.bypass_filter(bands[index].addr, false)),
+                                command_text::BandAction::Bypass { index } => {
+                                    dev.bypass_filter(bands[index].addr, true)
+                                }
+                            }
+                            .map_err(|e| format!("write biquad: {e}"))?;
+                        }
                     }
-                }
+                    Ok(())
+                });
+            if let Err(e) = written {
+                fail_slot(&dev, &beq, slot_idx);
+                return send_beq_error(&beq, req, 500, &e);
             }
-            dev.save_peq_shadow_to_nvs(&nvs);
+            dev.persist_peq_shadow();
             let mut guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-            for (idx, slot) in guard.slots.iter_mut().enumerate() { slot.active = idx == slot_idx; }
+            guard.activate(slot_idx);
             if has_inputs {
                 let slot = &mut guard.slots[slot_idx];
                 slot.last = "CUSTOM".into();
@@ -1447,12 +1330,8 @@ pub fn register_routes(
                 slot.coefficients = Some("standard".into());
                 slot.profile = None;
             }
-            let body = device_state_json_plain(&dev, &guard);
-            #[cfg(esp_idf_httpd_ws_support)]
-            let update = guard.ws_sender.clone().map(|sender| (sender, device_state_json(&dev, &guard)));
+            let body = publish(&dev, &mut guard);
             drop(guard);
-            #[cfg(esp_idf_httpd_ws_support)]
-            if let Some((sender, json)) = update { broadcast_state(beq.clone(), sender, json); }
             send_json(req, 200, &body)
         })?;
     }
@@ -1472,29 +1351,17 @@ pub fn register_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
-            let _op = match dev.try_begin_operation() {
+            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
                 Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http_server::DEVICE_BUSY),
+                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
             };
             if let Err(e) = dev.set_preset(slot_idx as u8) {
-                return send_beq_error(&beq, req, 500, &format!("set_preset: {e}"));
+                return send_beq_error(&beq, req, usb_status(&e), &format!("set_preset: {e}"));
             }
             let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-            for (i, slot) in beq_guard.slots.iter_mut().enumerate() {
-                slot.active = i == slot_idx;
-            }
-            #[cfg(esp_idf_httpd_ws_support)]
-            let ws_update = beq_guard
-                .ws_sender
-                .as_ref()
-                .cloned()
-                .map(|sender| (sender, device_state_json(&dev, &beq_guard)));
-            let body = device_state_json_plain(&dev, &beq_guard);
+            beq_guard.activate(slot_idx);
+            let body = publish(&dev, &mut beq_guard);
             drop(beq_guard);
-            #[cfg(esp_idf_httpd_ws_support)]
-            if let Some((sender, json)) = ws_update {
-                broadcast_state(beq.clone(), sender, json);
-            }
             send_json(req, 200, &body)
         })?;
     }
