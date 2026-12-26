@@ -37,6 +37,7 @@ pub struct Memory {
     pub remote_switch: Option<(u16, u8)>,
     /// Status reads that still report the previous preset after a switch.
     pub slow_switch: usize,
+    pub unplugged: bool,
     pub unsolicited: Vec<Vec<u8>>,
     pub sent: Vec<Vec<u8>>,
     pending_preset: Option<u8>,
@@ -166,6 +167,9 @@ impl Transport for FakeHd {
         payload: &[u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
         let memory = &mut *self.memory.lock().unwrap();
+        if memory.unplugged {
+            return Box::pin(async { Err(TransportError::Disconnected) });
+        }
         memory.dsp_write = false;
         memory.sent.push(payload.to_vec());
         let mut reply = memory.answer(payload);
@@ -214,6 +218,9 @@ impl Transport for FakeHd {
     }
     fn reconnect(&self, _: Option<u32>) -> ReconnectFuture<'_> {
         Box::pin(async {
+            if self.memory.lock().unwrap().unplugged {
+                return Err(TransportError::NotFound);
+            }
             Ok(Box::new(FakeHd {
                 memory: self.memory.clone(),
                 acks: self.acks.clone(),

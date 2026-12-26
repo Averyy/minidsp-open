@@ -26,6 +26,7 @@ live in [PROGRESS.md](PROGRESS.md).
 
 ### Changed
 
+- A failed request on the desktop says why, for example that the MiniDSP is unplugged. Many only said `Internal Server Error`.
 - The board's status, firmware, login and WiFi setup pages are redesigned, for phones first and in light and dark. The setup page lists the networks it can see.
 - Hosted ezBEQ is 2.13.5: better search ranking, no stale connection error after unlocking a phone, and entries compared by their TMDb id.
 - `POST /devices/{id}` and `master_status` in `/config` check everything first and never play louder on the way than before or after: mute comes first, unmute last, and a quieter volume is set before the preset or source changes, not after.

@@ -334,7 +334,7 @@ Additional `/config` request compatibility:
 - `GET /config` lists what the server supports in `"write_options": ["persist"]`. Older versions ignore `persist` without an error and don't have `write_options`, so check it first.
 - The device needs a moment to store what it was sent. Don't cut its power right after a write.
 
-Error responses retain minidsp-open's existing `{"error":"message"}` envelope and HTTP status distinctions (`400`, `404`, `409`, `503` as applicable). Every error has this JSON envelope, including a body that can't be parsed.
+Error responses retain minidsp-open's existing `{"error":"message"}` envelope and HTTP status distinctions (`400`, `404`, `409`, `503` as applicable). Every error has this JSON envelope, including a body that can't be parsed. The message says what went wrong. When the MiniDSP doesn't answer or is unplugged, the desktop's message contains `transport error` or `timeout`; clients look for those words, so keep them.
 
 409 with `device busy` means the device is in the middle of something that can't be mixed with the request: a snapshot, a preset copy or reset, measurement mode being entered or left, or a rattle session. Status reads get it too during those. During a `/config` write or a `/play` signal on desktop, status reads and the master controls keep working and only other writes of that kind are refused.
 

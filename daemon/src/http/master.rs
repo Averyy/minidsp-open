@@ -1,11 +1,10 @@
-use super::routes::{get_ready_device_or_404, get_ready_device_or_status};
+use super::routes::get_ready_device_or_404;
 use crate::http::json::*;
 use crate::http::{ApiError, ApiResult, config};
 use crate::playback;
 use crate::state::DaemonState;
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use minidsp::client::{ClientError, MiniDspClient};
 use minidsp_protocol::config_api::{ConfigOp, plan};
@@ -108,82 +107,65 @@ pub(super) async fn sync_clock(Json(body): Json<SyncRequest>) -> impl IntoRespon
 pub(super) async fn volume_direction(
     State(state): State<Arc<DaemonState>>,
     Path((id, direction)): Path<(usize, String)>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
     let _master = state.lock_master(&client).await;
-    let master = client
-        .get_master_status()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let master = client.get_master_status().await.map_err(ApiError::failed)?;
 
     match direction.as_str() {
         "up" => {
             let new_vol = Settings::OFF.relative_steps(master.volume, 1);
-            client
-                .set_volume(new_vol)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            client.set_volume(new_vol).await.map_err(ApiError::failed)?;
         }
         "down" => {
             let new_vol = Settings::OFF.relative_steps(master.volume, -1);
-            client
-                .set_volume(new_vol)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            client.set_volume(new_vol).await.map_err(ApiError::failed)?;
         }
         "toggle_mute" => {
             client
                 .set_mute(!master.is_muted())
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(ApiError::failed)?;
         }
-        _ => return Err(StatusCode::BAD_REQUEST),
+        _ => {
+            return Err(ApiError::bad_request(
+                "direction must be up, down or toggle_mute",
+            ));
+        }
     }
 
-    let updated = client
-        .get_master_status()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let updated = client.get_master_status().await.map_err(ApiError::failed)?;
     Ok(master_response(&client, updated).await)
 }
 
 pub(super) async fn set_source(
     State(state): State<Arc<DaemonState>>,
     Path((id, source)): Path<(usize, String)>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
     let src = minidsp_protocol::source::Source::from_str_lowercase(&source)
         .or_else(|| minidsp_protocol::source::Source::from_str_pascal(&source))
-        .ok_or(StatusCode::BAD_REQUEST)?;
+        .ok_or_else(|| ApiError::bad_request(format!("this device has no source {source}")))?;
     let idx = client
         .profile()
         .sources
         .index_for_source(src)
-        .ok_or(StatusCode::BAD_REQUEST)?;
+        .ok_or_else(|| ApiError::bad_request(format!("this device has no source {source}")))?;
     let _master = state.lock_master(&client).await;
-    client
-        .set_source(idx)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    client.set_source(idx).await.map_err(ApiError::failed)?;
 
-    let master = client
-        .get_master_status()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let master = client.get_master_status().await.map_err(ApiError::failed)?;
     Ok(master_response(&client, master).await)
 }
 
 pub(super) async fn set_preset(
     State(state): State<Arc<DaemonState>>,
     Path((id, preset)): Path<(usize, u8)>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
     if preset >= client.profile().presets {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request("unknown preset"));
     }
-    let master = client
-        .set_config(preset)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let master = client.set_config(preset).await.map_err(ApiError::failed)?;
     Ok(master_response(&client, master).await)
 }

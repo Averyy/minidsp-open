@@ -1,5 +1,5 @@
-use super::routes::{get_ready_device_or_404, get_ready_device_or_status};
-use crate::http::{ApiError, ApiResult, WorkGuard, client_error_to_status};
+use super::routes::get_ready_device_or_404;
+use crate::http::{ApiError, ApiResult, WorkGuard};
 use crate::state::DaemonState;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -12,10 +12,10 @@ use std::sync::Arc;
 pub(super) async fn get_display(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
     if !client.profile().has_display {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Not Found"));
     }
     // Read display settings from EEPROM
     let resp = client
@@ -24,7 +24,7 @@ pub(super) async fn get_display(
             minidsp::queue::Priority::Normal,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(ApiError::failed)?;
     match resp {
         minidsp_protocol::commands::Response::FlashData(data) if data.len() >= 2 => {
             Ok(Json(serde_json::json!({
@@ -33,7 +33,7 @@ pub(super) async fn get_display(
             }))
             .into_response())
         }
-        _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        _ => Err(ApiError::internal("unexpected answer from the device")),
     }
 }
 
@@ -74,10 +74,10 @@ pub(super) async fn set_display(
 pub(super) async fn get_dre(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
     if !client.profile().has_dre {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Not Found"));
     }
     let resp = client
         .raw_command(
@@ -85,12 +85,12 @@ pub(super) async fn get_dre(
             minidsp::queue::Priority::Normal,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(ApiError::failed)?;
     match resp {
         minidsp_protocol::commands::Response::FlashData(data) if !data.is_empty() => {
             Ok(Json(serde_json::json!({ "enabled": data[0] != 0 })).into_response())
         }
-        _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        _ => Err(ApiError::internal("unexpected answer from the device")),
     }
 }
 
@@ -119,15 +119,15 @@ pub(super) async fn set_dre(
 pub(super) async fn get_tokens(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
     let resp = client
         .raw_command(
             minidsp_protocol::commands::read_flash(0xFF, 0xC8, 16),
             minidsp::queue::Priority::Normal,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(ApiError::failed)?;
     match resp {
         minidsp_protocol::commands::Response::FlashData(data) => {
             let mut tokens = Vec::new();
@@ -138,22 +138,22 @@ pub(super) async fn get_tokens(
             }
             Ok(Json(serde_json::json!({ "tokens": tokens })).into_response())
         }
-        _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        _ => Err(ApiError::internal("unexpected answer from the device")),
     }
 }
 
 pub(super) async fn get_verify_program(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
     let resp = client
         .raw_command(
             minidsp_protocol::commands::read_flash(0xFF, 0xA3, 9),
             minidsp::queue::Priority::Normal,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(ApiError::failed)?;
     match resp {
         minidsp_protocol::commands::Response::FlashData(bytes) => {
             let status = bytes.first().copied().unwrap_or(0);
@@ -164,7 +164,7 @@ pub(super) async fn get_verify_program(
             }))
             .into_response())
         }
-        _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        _ => Err(ApiError::internal("unexpected answer from the device")),
     }
 }
 
@@ -199,8 +199,8 @@ pub(super) async fn reset_peq_to_defaults(
 pub(super) async fn get_default_peq_frequencies(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<Json<serde_json::Value>> {
+    let client = get_ready_device_or_404(&state, id).await?;
     Ok(Json(serde_json::json!({
         "frequencies_hz": client.default_peq_frequencies(),
     })))
@@ -362,12 +362,9 @@ pub(super) async fn initialize_all_presets_to_defaults(
 pub(super) async fn reboot_device_route(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
-    client
-        .reboot_device()
-        .await
-        .map_err(|err| client_error_to_status(&err))?;
+) -> ApiResult<Json<serde_json::Value>> {
+    let client = get_ready_device_or_404(&state, id).await?;
+    client.reboot_device().await.map_err(ApiError::client)?;
     Ok(Json(serde_json::json!({
         "status": "rebooted",
     })))

@@ -41,6 +41,9 @@ impl ApiError {
     fn conflict(msg: impl Into<String>) -> (StatusCode, Json<Self>) {
         Self::new(StatusCode::CONFLICT, msg)
     }
+    fn failed(err: ClientError) -> (StatusCode, Json<Self>) {
+        Self::internal(err.to_string())
+    }
     fn client(err: ClientError) -> (StatusCode, Json<Self>) {
         Self::new(client_error_to_status(&err), err.to_string())
     }

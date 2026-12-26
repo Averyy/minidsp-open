@@ -227,6 +227,25 @@ async fn device_console_cannot_copy_a_preset_that_is_being_measured() {
     assert_eq!(copy().await.unwrap(), [RESP_OK]);
 }
 
+/// Clients look for "transport error" to tell that the MiniDSP is gone.
+#[tokio::test(start_paused = true)]
+async fn a_failed_request_says_whether_the_device_is_gone() {
+    let bench = Bench::new("reasons").await;
+    let restore = r#"{"if_snapshot_token":"old","outputs":[{"index":0,"mute":true}]}"#;
+    let path = "/devices/0/config/restore-mutes";
+    let (status, body) = bench.request("POST", path, restore).await;
+    let reason = body["error"].as_str().unwrap();
+    assert_eq!(status, 409);
+    assert!(reason.contains("snapshot token") && !reason.contains("transport error"));
+
+    bench.memory.lock().unwrap().unplugged = true;
+    for path in ["/devices/0", "/devices/0/config"] {
+        let (status, body) = bench.request("GET", path, "").await;
+        assert_eq!(status, 500, "{path}");
+        assert!(body["error"].as_str().unwrap().contains("transport error"));
+    }
+}
+
 #[tokio::test]
 async fn a_preset_that_does_not_exist_is_a_bad_request() {
     let bench = Bench::new("presets").await;

@@ -1,11 +1,12 @@
 use super::json::*;
-use super::routes::{get_ready_device_or_404, get_ready_device_or_status};
+use super::routes::get_ready_device_or_404;
 use super::{ApiError, ApiResult, WorkGuard, client_error_to_status};
 use crate::state::DaemonState;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::{Json, http::StatusCode};
 use minidsp::client::{ClientError, MiniDspClient};
+use minidsp::transport::TransportError;
 use minidsp_protocol::config_api::{ConfigOp, PlanError, PlanErrorKind, plan};
 use std::sync::Arc;
 
@@ -133,11 +134,14 @@ pub(super) async fn execute(
     }
 }
 
+const STALE_TOKEN: &str =
+    "the device changed since this snapshot token was given; read the config again";
+
 pub(super) async fn restore_config_mutes(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
     Json(body): Json<MuteRestoreJson>,
-) -> Result<StatusCode, StatusCode> {
+) -> ApiResult<StatusCode> {
     if body.outputs.is_empty()
         || body.if_snapshot_token.is_empty()
         || body.if_snapshot_token.len() > 256
@@ -146,20 +150,22 @@ pub(super) async fn restore_config_mutes(
             .bytes()
             .all(|b| (0x21..=0x7e).contains(&b))
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request(
+            "outputs must not be empty, and if_snapshot_token must be a snapshot token",
+        ));
     }
-    let client = get_ready_device_or_status(&state, id).await?;
+    let client = get_ready_device_or_404(&state, id).await?;
     let table = client
         .profile()
         .dsp_table
-        .ok_or(StatusCode::NOT_IMPLEMENTED)?;
+        .ok_or_else(|| ApiError::client(ClientError::Unsupported))?;
     let mut seen = std::collections::HashSet::new();
     if body
         .outputs
         .iter()
         .any(|output| output.index as usize >= table.outputs.len() || !seen.insert(output.index))
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request("unknown or repeated output index"));
     }
     let values = body
         .outputs
@@ -169,12 +175,17 @@ pub(super) async fn restore_config_mutes(
     client
         .restore_output_mutes_if_snapshot(&values, &body.if_snapshot_token)
         .await
-        .map_err(|err| client_error_to_status(&err))?;
+        .map_err(|err| match err {
+            ClientError::Transport(TransportError::PreconditionFailed) => {
+                ApiError::conflict(STALE_TOKEN)
+            }
+            err => ApiError::client(err),
+        })?;
     state
         .persist_device_shadow_after_preset_mutation(&client)
         .await;
     if client.queue().snapshot_token().as_deref() != Some(body.if_snapshot_token.as_str()) {
-        return Err(StatusCode::CONFLICT);
+        return Err(ApiError::conflict(STALE_TOKEN));
     }
     Ok(StatusCode::OK)
 }
@@ -192,16 +203,16 @@ pub(super) async fn write_config(
 pub(super) async fn read_config(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
     let table = client
         .profile()
         .dsp_table
-        .ok_or(StatusCode::NOT_IMPLEMENTED)?;
+        .ok_or_else(|| ApiError::client(ClientError::Unsupported))?;
     let mut config = client
         .read_device_config()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(ApiError::failed)?;
 
     let mut readback = config.readback.take().unwrap_or_default();
     let token = readback.snapshot_token.take();

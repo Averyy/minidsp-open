@@ -43,16 +43,6 @@ pub(super) async fn get_ready_device_or_404(
     get_device_or_404(state, id).await
 }
 
-pub(super) async fn get_ready_device_or_status(
-    state: &DaemonState,
-    id: usize,
-) -> Result<Arc<minidsp::client::MiniDspClient>, StatusCode> {
-    if state.device_operation_active(id) {
-        return Err(StatusCode::CONFLICT);
-    }
-    state.get_device(id).await.ok_or(StatusCode::NOT_FOUND)
-}
-
 pub fn router(state: Arc<DaemonState>) -> Router {
     router_with_origins(state, None).expect("default CORS origin is valid")
 }

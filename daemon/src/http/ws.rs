@@ -1,9 +1,9 @@
-use super::routes::get_ready_device_or_status;
+use super::routes::get_ready_device_or_404;
+use super::{ApiError, ApiResult};
 use crate::state::DaemonState;
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{FromRequest, Path, Query, State, WebSocketUpgrade};
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use minidsp::client::{ClientError, MiniDspClient};
 use minidsp_protocol::commands;
@@ -26,8 +26,8 @@ pub(super) async fn device_get_or_ws(
     Path(id): Path<usize>,
     Query(params): Query<WsQueryParams>,
     req: axum::extract::Request,
-) -> Result<axum::response::Response, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<axum::response::Response> {
+    let client = get_ready_device_or_404(&state, id).await?;
 
     // Check if this is a WebSocket upgrade request
     let is_ws = req
@@ -39,7 +39,7 @@ pub(super) async fn device_get_or_ws(
     if is_ws {
         let ws = WebSocketUpgrade::from_request(req, &state)
             .await
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
+            .map_err(|err| ApiError::bad_request(err.to_string()))?;
         let poll = params.poll.is_some();
         let levels = params.levels.is_some();
         return Ok(ws
@@ -50,7 +50,7 @@ pub(super) async fn device_get_or_ws(
     let status = client
         .get_status_summary()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(ApiError::failed)?;
     Ok(Json(DeviceStatus {
         status: &status,
         dsp: client.profile().dsp_info(),
@@ -146,8 +146,8 @@ pub(super) async fn ws_raw_bridge(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
     ws: WebSocketUpgrade,
-) -> Result<impl IntoResponse, StatusCode> {
-    let client = get_ready_device_or_status(&state, id).await?;
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
     Ok(ws.on_upgrade(move |socket| ws_raw_handler(socket, client, state)))
 }
 

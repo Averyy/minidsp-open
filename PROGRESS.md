@@ -64,6 +64,8 @@ Details in the [parity plan](docs/plan-widg-parity.md) and the
 
 ## Plans
 
+The order for all of it is in [next steps](docs/TODO1-next-steps.md).
+
 1. [First hardware session](docs/TODO1-hardware-session.md), then a release.
 2. [ESP32 token sync](docs/TODO2-token-sync.md): keep each preset's values trustworthy when other tools write to the device.
 3. [Apple TV companion](docs/TODO2-ATV-Companion.md): prove reconnecting on the ESP32 before building a page for it.
