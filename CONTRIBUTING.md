@@ -21,6 +21,8 @@ Don't paste your serial number or LAN addresses if you'd rather not; they aren't
 | `daemon/` | Desktop HTTP/WebSocket API, TCP bridge, UDP discovery. |
 | `app-desktop/` | The `minidsp` CLI binary. |
 | `app-esp32/` | ESP32-S3 firmware (blocking std on ESP-IDF). Not part of the Cargo workspace. |
+| `atv-companion-spike/` | Disposable Apple TV Companion protocol experiment. In the Cargo workspace, not in releases. |
+| `packaging/` | Files shipped alongside release binaries, such as the Linux udev rules. |
 | `tools/` | Flashing, OTA push, catalogue bundle builder, live validation harness. |
 | `docs/` | `ref-*.md` are stable references; `TODO*.md` are open work. |
 
@@ -73,6 +75,7 @@ In override mode, `ESP_IDF_GLOB_UAC2_*` tracks the driver's C sources, headers, 
 
 - `tools/flash-esp32.sh --port <serial-port>` builds the firmware and the ezBEQ bundle, then flashes both over USB. You need this the first time, for the first move from ESP-IDF 5.4 to 6.x, and whenever the partition table or bootloader changes. Later 6.x builds can use OTA.
 - `tools/ota-push.sh --board http://<board-ip>:5380` builds and installs over WiFi. A build that can't reach the network rolls back on its own.
+- `node tools/mock-board.mjs [port] [address]` serves the board's own pages with made-up data, so you can work on `app-esp32/static/` without a board.
 - `tools/run-live-validation.py` exercises the HTTP/WebSocket/TCP/CLI surfaces against a desktop daemon or a board. `--allow-destructive` restores a snapshot afterwards; `--allow-audio` plays test sweeps.
 
 `docs/ref-esp32-boot.md`, `docs/ref-esp32-logging.md`, and `docs/ref-firmware-updates.md` cover the boot sequence, debug endpoints, and OTA.
@@ -80,8 +83,16 @@ In override mode, `ESP_IDF_GLOB_UAC2_*` tracks the driver's C sources, headers, 
 ## Pull requests
 
 - One topic per PR, with a description of what changed and how you tested it (host tests, which hardware, which client).
-- CI runs `cargo test`, an ESP32 release build, and the host tests for the tools and status page (`uv run --no-project python tools/test-build-catalogue.py`, `uv run --offline --no-project python tools/test-live-validation.py`, `node --test tools/test-status-page.cjs`). Run them locally first.
-- Run `cargo fmt` on the files you touch.
+- CI enforces formatting and lints on Linux. Run these locally first:
+
+  ```bash
+  cargo fmt --all -- --check
+  cargo fmt --manifest-path app-esp32/Cargo.toml -- --check
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+  cargo test --workspace --locked
+  ```
+
+- CI also runs `cargo test` on macOS and Windows, builds the ESP32 firmware (with and without `dev-updater-override`), runs `tools/esp-cargo clippy` on it (warnings don't fail the job), and runs the host tests for the tools and status page: `uv run --no-project python tools/test-build-catalogue.py`, `uv run --offline --no-project python tools/test-live-validation.py`, `node --test tools/test-status-page.cjs`.
 - Note anything you couldn't verify on hardware.
 - Record user-visible changes under Unreleased in [CHANGELOG.md](CHANGELOG.md), and keep [PROGRESS.md](PROGRESS.md) limited to current status and open items.
 

@@ -3,6 +3,7 @@
 Canonical reference for the additive measurement-playback surface:
 
 - `POST /devices/{id}/play`
+- `POST /devices/{id}/play/stop`
 - `GET /devices/{id}/play`
 - `POST /sync`
 
@@ -10,7 +11,7 @@ This file defines the stable endpoint contract and the current verified baseline
 Temporary validation state belongs in:
 
 - `PROGRESS.md`
-- `docs/todo-checker.md`
+- `docs/ref-live-validation.md`
 
 Implementation history is in [CHANGELOG.md](../CHANGELOG.md). Remaining ESP32
 audio checks are in [TODO1-esp32-usb-audio.md](TODO1-esp32-usb-audio.md).
@@ -45,6 +46,12 @@ request surface is the canonical marker-aware form:
 - `decaySec`
 - `sampleRate`
 - `bitDepth`
+- `levelDbfs`
+
+`levelDbfs` is the peak level of the sweep and its markers: a finite number at
+or below `0`, default `0`. It changes neither the timing nor the master volume.
+`level_dbfs` is accepted too. Versions up to 0.2.1 refuse unknown fields with
+`400`, so a client can tell when it isn't supported.
 
 Legacy nested request fields such as `sweep`, `toneBurst`, `tailToneBurst`,
 `preambleSec`, and `gapSec` are intentionally rejected.
@@ -95,13 +102,20 @@ after `/play` returned `200`:
 - `last` is the most recent run that returned `200`, identified by its
   `startedAtUs`. A run that fails before starting answers `/play` with an
   error and leaves `last` unchanged.
-- `state` is `playing`, `completed`, or `failed`. `failed` carries `error`
+- `state` is `playing`, `completed`, `stopped`, or `failed`. `failed` carries `error`
   (a write failure, unplug, or driver stream error cut the signal short).
 - `sourceRestoreError` is set when the source switched for playback could not
   be restored, including when the restore was skipped after an interrupted run.
 
 Poll until `playing` is false and `last.startedAtUs` matches the run's
 `/play` response.
+
+### `POST /devices/{id}/play/stop`
+
+Fades the signal out over about 30 ms, stops, and restores the source as at a
+normal end. Returns `200` with the same body as `GET /play`, or `409` if nothing
+is playing. Poll `GET /play` until `playing` is false; `last.state` is then
+`stopped`.
 
 ### `POST /sync`
 
@@ -215,8 +229,10 @@ If teardown cannot be confirmed, the session volume is left in place and
 `volumeRestoreError` is `skipped: stream may still be running`. Teardown failure
 also fails the run. A failed restore goes in `volumeRestoreError`. Source switch and
 restore follow `/play`, including PascalCase `previousSource` and a restore
-attempt on startup failure. HID endpoints answer `409` while a session streams,
-as during `/play`.
+attempt on startup failure. Requests that need the MiniDSP's control interface
+answer `409` while a session streams. The ESP32 does the same during `/play`; on
+desktop, status reads and the master controls keep working during `/play`, and
+only config writes, snapshots and resets are refused.
 
 Quieter steps scale PCM by `10^((volumeDb - masterVolumeDb) / 20)`, so no HID
 traffic is needed while streaming. Both channels carry the same sine at the

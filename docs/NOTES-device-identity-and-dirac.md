@@ -1,6 +1,6 @@
 # Device Console identity boundary, selectable sources, and Dirac layout
 
-Static research, 2026-10-29. No device, application session, firmware execution, or local capture was used. Only this note was added; existing documentation and code were left unchanged.
+Static research, 2026-10-29. No device, application session, firmware execution, or local capture was used.
 
 The inspected bundle identifies itself as **1.2.3** (`Contents/Info.plist`, lines 19–22; extracted `package.json`, line 4), the same bundle the address tables came from. Conclusions below concern these local assets.
 
@@ -202,7 +202,7 @@ The inspected desktop package contains both the full Dirac data block for DSP 11
 
 ## Suggested next steps
 
-1. Add a typed selectable-source **bitmap** parser at `0xFFEA`, using unsigned LE bits indexed by source ID and HW metadata for valid sources. Cover HT `0x1E`, HTx `0x1F`, and a partial mask such as HT `0x12`; validate payload length. Keep writing/reloading explicit, and decide whether a partial-update API preserves out-of-range bits, since the vendor writer does not.
+1. The typed selectable-source bitmap parser and encoder exist in [protocol/src/eeprom.rs](../protocol/src/eeprom.rs); no client reads or writes the bitmap, and the HT/HTx masks still need live confirmation.
 2. Add importer metadata for Dirac **preset-block** base, byte stride, channel count, word offsets, and raw-u32 defaults for DSP 101/105/111/113/115. Keep these separate from live `DspTable` addresses; omit a fabricated `iir-ctrl`. A typed `0x39` descriptor is justified by the native consumer trace.
 3. Retain all five PID hints, but add no guessed HW/DSP probe entries. Annotate Harmony's **name alias** and the shared native calibration path; remove any inference that the HT-only DSP-113 fallback identifies Harmony. Promote a product to an exact pair only after obtaining the evidence described above.
 4. Review the existing Dirac address-unit and DSP-115 capability notes against this bundle. Preserve the distinction between desktop descriptor availability, license/firmware activation, and older Android capability lists.

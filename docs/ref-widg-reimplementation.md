@@ -1,44 +1,15 @@
-# Wi-DG Clean-Room Reimplementation Spec
+# Wi-DG Behaviour Reference
 
-**Scope.** Full behavioral spec for reimplementing the MiniDSP Wi-DG
-(firmware v0.9.6, built 2022-08-26) on ESP32-S3 so that the result is
-**indistinguishable from a real Wi-DG to every external client**: the stock
-MiniDSP Device Console, the Wi-DG web UI (if we serve it), and any LAN
-observer running Wireshark.
+**Scope.** What a MiniDSP Wi-DG (firmware v0.9.6, built 2022-08-26) does as
+seen by the MiniDSP Device Console and other LAN clients, from static reverse
+engineering. It covers discovery, wire format, network services and boot; it has
+no DSP protocol content, because the Wi-DG binary is a transparent 64-byte pipe.
+What minidsp-open still has to build, and where it deliberately differs, is in
+[plan-widg-parity.md](plan-widg-parity.md).
 
-**What this spec is NOT.** This is a compatibility / discovery / wire-format
-reference, not a DSP protocol reference. The Wi-DG binary has zero DSP
-protocol logic inside it — it's a transparent 64-byte pipe — so this
-reverse-engineering pass revealed no new knowledge about DSP control,
-compressor readback, FIR state, or any other DSP feature quirk. DSP
-control-surface parity is a separate, ongoing workstream tracked in
-[PROGRESS.md](../PROGRESS.md#device-control-and-compatibility). See `docs/plan-widg-parity.md` for the
-relationship between these two workstreams and the "Relationship to the
-control-surface workstream" section there.
-
-The concrete value of this spec is:
-
-1. **Device Console auto-discovers minidsp-open on any LAN with zero config.**
-2. **Target end state: Device Console drives the full DSP feature set through our bridge**
-   (because the bridge is intended to be transparent, so once the remaining
-   bridge-parity and end-to-end Device Console verification work closes,
-   every feature Device Console supports on a real Wi-DG should work
-   through us — effectively a feature-coverage safety net for anything our
-   own API hasn't implemented yet).
-3. **Desktop daemon becomes a rack-mounted Wi-DG replacement** for any
-   host running Linux/macOS/Windows with one or more USB MiniDSPs attached.
-
-**Status.** Static RE is complete. Every file in the extracted Wi-DG rootfs
-is classified. Every user function in `/IoT/minidsp` is decompiled. Every
-rpcd plugin is byte-level Ghidra-audited and confirmed stock (no MiniDSP
-patches). Every server response fingerprint (uhttpd, dropbear, TLS cert,
-dnsmasq, avahi, sysctl) is documented verbatim. The 17 uci-defaults files,
-the Alexa WebSocket schema, and the kernel/DTB layout are all captured. A
-final cross-doc gap audit (`app/widg-re/gap-audit.md`) resolved every
-STATIC discrepancy. The only residual work is a short list of live-capture
-tests in `app/widg-re/live-verification-plan.md` — all either MEDIUM/LOW
-priority or confirming-not-discovering findings — that require a physical
-Wi-DG to settle.
+**Confidence.** Every file in the extracted rootfs is classified, every user
+function in `/IoT/minidsp` is decompiled and both rpcd plugins are stock. The
+items that need a physical Wi-DG are in section 7.
 
 **Interoperability research.** The implementation is original; this is not a
 claim of a separated clean-room process. Findings in this spec and its companion docs are derived
@@ -53,10 +24,7 @@ are not checked in — they contain verbatim excerpts of MiniDSP's firmware
 configs, decompiled C pseudocode, and strings from the extracted image,
 and are for local developer reference only.
 
-See `app/ref-widg-firmware.md` for the earlier summary reference (kept
-for historical context, local only). **This document is the definitive
-rebuild instructions** — everything you need to produce a byte-for-byte
-compatible replacement.
+`app/ref-widg-firmware.md` holds an earlier summary, local only.
 
 **Detailed RE companions (22 files under `app/widg-re/`, local-only):**
 
@@ -93,7 +61,7 @@ changing any external-facing behavior.
 
 ---
 
-## 1. The complete MiniDSP footprint (everything we must replicate)
+## 1. The complete MiniDSP footprint
 
 ### 1.1 `/IoT/` directory
 
@@ -130,8 +98,8 @@ in v0.9.6 — the wireless customization is in `51_linkit_config`.
 | `/www/build/zh-cn.app.js`    | Same SPA, Simplified Chinese strings.              |
 | `/www/build/zh-tw.app.js`    | Same SPA, Traditional Chinese strings.             |
 | `/www/build/main.css`        | SPA CSS (Riona Sans fonts referenced).             |
-| `/www/build/riona-sans-*.otf` | Proprietary MediaTek LinkIt SDK fonts. **License encumbrance — do not redistribute.** Replace with Inter or a system font stack in our reimplementation. |
-| `/www/build/7688*.png`       | Board photos. MediaTek branding. Remove or replace. |
+| `/www/build/riona-sans-*.otf` | MediaTek LinkIt SDK fonts. |
+| `/www/build/7688*.png`       | Board photos with MediaTek branding. |
 
 Every other file under `/www/` (`index_7688.html`, `webcam/`, `luci-static/`,
 `cgi-bin/luci`) is stock LinkIt cruft the SPA never references. Skip.
@@ -150,8 +118,7 @@ unpatched stock OpenWrt 15.05.1 rpcd plugins (`app/widg-re/rpcd-plugins.md`).
 Everything in `/lib/`, `/bin/`, `/sbin/`, `/rom/`, `/etc/config/*` (except the
 uci-defaults generating it at first boot), and the remaining `/etc/` and
 `/usr/` trees is stock OpenWrt 15.05.1 + stock LinkIt Smart 7688 Duo base
-image. We do not need to replicate any of it — only its externally visible
-behavior.
+image. 
 
 ---
 
@@ -189,16 +156,9 @@ Factory partition layout (read at first boot):
 | 0x0400   | variable| Board-type string                              |
 | 0x8000   | variable| WiFi RF calibration EEPROM (MT7628 radio tap)  |
 
-**ESP32 implication.** We do not need to replicate the flash partition
-layout. We do need to expose a MAC-derived identifier for the SSID and
-beacon. See §3.3.
-
----
-
 ## 3. Externally visible contract (what every LAN client sees)
 
-This is the minimum behavior set to be indistinguishable from a real Wi-DG
-on the wire.
+This is what a LAN client can observe.
 
 ### 3.1 WiFi / LAN
 
@@ -215,20 +175,8 @@ on the wire.
 | STA mode               | Dual-mode `apcli0` AP-client on MediaTek proprietary wireless stack. After provisioning, the AP remains up and STA joins the user's network simultaneously. |
 | STA credential store   | UCI (`wireless.sta.ssid` / `wireless.sta.key`) persisted in the JFFS2 overlay |
 
-ESP32 implementation must replicate the **structural** behavior: same
-SSID template format with MAC suffix (but using `miniDSP-open_XXYYZZ`
-instead of `miniDSP-Wi-DG_XXYYZZ` for self-identification), open AP by
-default, LAN IP `192.168.100.1`, DHCP range, the dual-mode AP+STA
-concurrent operation. Our netif hostname is `miniDSP-open` (DHCP option
-12, router client list) and our mDNS hostname is `minidsp` (resolves as
-`minidsp.local`) — both diverge from Wi-DG's `miniDSP-Wi-DG` label
-deliberately.
-
-**Security note: the factory firmware ships with open WiFi AND empty root SSH
-password AND WAN input=ACCEPT.** Our reimplementation should fix all three
-(WPA2 SoftAP with default password, web UI password change required on first
-login, no SSH by default). This is a deliberate, documented deviation from
-Wi-DG parity — parity on insecurity is not parity we want.
+The factory firmware ships with open WiFi, an empty root SSH password and
+WAN `input=ACCEPT`.
 
 ### 3.2 Open ports (steady state)
 
@@ -245,15 +193,12 @@ Wi-DG parity — parity on insecurity is not parity we want.
 | **3999**   | UDP   | —        | `/IoT/minidsp` **broadcast only** — not bound for input. |
 | **5353**   | UDP   | 0.0.0.0  | Avahi mDNS.                          |
 
-**Required for Device Console parity:** 5333, 3999.
-**Required for the web UI:** 80, 443, 53, 67.
-**Optional (skip for Phase 1):** 22 (SSH), 5334, 8080 (Alexa).
+Device Console needs only 5333 and 3999; the web UI uses 80, 443, 53 and 67.
 
 ### 3.3 UDP discovery beacon (port 3999, broadcast, every 5 s) — 72 BYTES
 
 The single most important byte-level contract. See `app/widg-re/beacon.md`
-for the full derivation. ESP32 must produce a 72-byte payload **identical**
-to the Wi-DG's to be recognized by stock Device Console.
+for the full derivation.
 
 ```
 offset  width  field           value / source
@@ -292,9 +237,8 @@ interface's IP, then `sendto(sock, beacon, 0x48, 0, ifa_broadaddr, 0x10)`.
 
 **Appliance-mode (no DSP attached).** Leave bytes 0x12–0x17 and 0x23–0x47 as
 `0xFF` (the memset baseline). Device Console's discovery check is only on the
-magic header `d[0]==0x80 && d[2]==0x05 && d[3]==0xA0`, so an ESP32 running
-minidsp-open with no DSP still shows up as a Wi-DG in the client's device
-list — useful for provisioning and status.
+magic header `d[0]==0x80 && d[2]==0x05 && d[3]==0xA0`, so a bridge with no DSP
+still shows up in the client's device list.
 
 ### 3.4 TCP bridge (port 5333) — raw 64-byte pipe
 
@@ -316,22 +260,11 @@ USB → TCP:
   write(client_fd, buf, 64)   ← fan out to every connected client
 ```
 
-**ESP32 deviations from Wi-DG (intentional improvements):**
-
-1. **Add `SO_KEEPALIVE`.** Wi-DG omits it; a silently dead DC connection
-   blocks the accept slot forever.
-2. **Fan out to N clients.** Wi-DG is limited to 1 DC + 1 Alexa client. ESP32
-   should allow any number of concurrent Device Console clients.
-3. **Serialize writes behind a mutex.** Wi-DG has no locking on concurrent
-   USB OUT transfers — its DC and Alexa threads can theoretically interleave
-   bytes on the USB bus (see `tcp-framing.md` §11). We add a write mutex so
-   only one 64-byte HID OUT transfer is in flight at a time.
-4. **Bounded retry on `LIBUSB_ERROR_TIMEOUT`.** Wi-DG busy-loops; add a yield.
-5. **Error recovery without process exit.** Wi-DG's entire retry logic is at
-   `main()` level (device re-enumeration). ESP32 does not have a process
-   model — handle errors in-thread with `usbh_reset_dev` + reopen.
-
-Everything else matches byte-for-byte.
+Limits of this design: there is no `SO_KEEPALIVE`, so a silently dead client
+blocks the accept slot; there is no lock between the Device Console and Alexa
+threads, so their USB OUT transfers can interleave (`tcp-framing.md` §11; in
+practice the two send non-overlapping commands); a libusb timeout busy-loops; and
+the only retry is device re-enumeration in `main()`.
 
 ### 3.4.1 State model — the bridge is stateless; the DSP is canonical
 
@@ -342,61 +275,19 @@ crossover, every preset, every compressor parameter lives in the DSP's
 flash and RAM. The bridge transports bytes; the DSP is the single source
 of truth.
 
-What Device Console does on each connect (through a real Wi-DG or our
-bridge — identical in both cases):
-
-1. Read `hw_id`, `serial`, `dsp_no`, firmware version (direct HID queries,
-   passed through transparently).
-2. Read live DSP state from RAM — all PEQs, XO, levels, current preset
-   index.
-3. Read per-preset modification tokens (opcodes `0x06`/`0x07`).
-4. Display whatever it just read.
-
-There is no `sync` step, no `push cached state to bridge`, no
-`bridge-confirms-session-version`. Device Console trusts the DSP every
-time it connects and re-reads from scratch.
-
-**Our bridge has the same contract: hold zero DSP state, forward bytes.**
-The shadow-state cache in `daemon/` is local to our own HTTP 5380 /
-ezBEQ / CLI API — it is never exposed over TCP 5333, it is never sent to
-Device Console, and it never influences the bridge's byte forwarding. If
-we delete it the Wi-DG bridge keeps working exactly the same.
+The transport is the same on every connect: Device Console's identity queries,
+reads and token checks pass straight through to the DSP, with no bridge-side
+sync, session or version step. What Device Console can and can't read back from
+the DSP is in [TODO2-token-sync.md](TODO2-token-sync.md).
 
 **Identity stability.** The three identity values (hw_id, dsp_no, serial)
-all come from the attached DSP's flash, not from the bridge. If a user
-hot-swaps the same physical 2x4 HD between a real Wi-DG and our bridge,
-Device Console sees the same identity bytes on both sides and cannot tell
-the difference.
-
-**Concurrent-client consistency.** With the write mutex added in P0-4
-(see `plan-widg-parity.md`), two clients (e.g. Device Console + ezBEQ)
-can talk to our bridge simultaneously with these semantics:
-
-- **Reads fan out.** Every USB IN (64-byte HID report) is broadcast to
-  every connected client. Both clients see the same meter updates, the
-  same post-write ACKs, the same state.
-- **Writes serialize.** Only one TCP → USB OUT transfer in flight at a
-  time. Clients' writes interleave at the frame boundary (not the byte
-  boundary), matching the MiniDSP protocol's request/response assumption.
-- **No lock held across reads.** Read fan-out is independent of the write
-  path.
-- **Staleness is handled at the protocol layer.** Each client sends its
-  own read-back commands after writes. If client A mutates a PEQ while
-  client B is displaying the same PEQ, client B sees the new value on its
-  next read — same as the "another MiniDSP app is running in the
-  background" case Device Console already tolerates.
-
-This is strictly better than the Wi-DG's behavior. The Wi-DG has no
-locking, so its DC and Alexa threads race on USB OUT. In practice the
-race is benign because the two clients send non-overlapping command sets
-(Alexa only writes volume/mute/preset; DC writes everything else), but
-it's a latent bug. We close it.
+all come from the attached DSP's flash, not from the bridge. The same
+MiniDSP therefore shows the same identity behind any transparent bridge.
 
 ### 3.5 TCP Alexa bridge (port 5334) — identical protocol, optional
 
-Same code path as 5333. Skip for Phase 1. If reimplemented later, note the
-Alexa client itself is unreproducible because it uses MiniDSP's private
-`earsdb.com` relay (`app/widg-re/alexa-client.md`).
+Same code path as 5333. Its client depends on MiniDSP's private `earsdb.com`
+relay (`app/widg-re/alexa-client.md`).
 
 ### 3.6 mDNS (Avahi)
 
@@ -404,11 +295,6 @@ The Wi-DG advertises **three stock services** — `_http._tcp:80`,
 `_ssh._tcp:22`, `_smb._tcp:445` — all pointing at hostname
 `miniDSP-Wi-DG.local`. **There is no `_minidsp._tcp` service.** Device Console
 discovery is UDP 3999 broadcast only; mDNS plays no role in it.
-
-**ESP32 requirement.** Publish `_http._tcp:80` (or :443) with TXT record
-`path=/` at mDNS hostname `minidsp` (resolves as `minidsp.local`). Skip
-`_ssh._tcp` and `_smb._tcp`. This is sufficient for the web UI to be
-reachable via `.local` names.
 
 **mDNS service-name fingerprint.** The Wi-DG's Avahi service files name the
 instances as literal strings containing `"LinkIt Smart7688"`:
@@ -418,14 +304,8 @@ instances as literal strings containing `"LinkIt Smart7688"`:
 "LinkIt Smart7688 SSH on miniDSP-Wi-DG"
 ```
 
-A client that fingerprints mDNS by instance name can distinguish a real Wi-DG
-from most alternatives by looking for the `LinkIt Smart7688` prefix. **ESP32
-decision:** we will NOT copy this fingerprint (using `miniDSP-open` as the
-mDNS instance name instead) because (a) the `LinkIt Smart7688` prefix is a
-brand reference MiniDSP never cleaned up, and (b) Device Console does not
-parse mDNS at all (discovery is UDP 3999 only). A future scanner built
-specifically to detect "is this a real Wi-DG" would fail on our firmware —
-this is acceptable and arguably desirable for branding clarity.
+Device Console does not parse mDNS, so only a scanner looking for the
+`LinkIt Smart7688` prefix would see the difference.
 
 ### 3.7 Server fingerprint details (uhttpd / dropbear / TLS)
 
@@ -489,15 +369,6 @@ does NOT advertise DHCP option 12 (hostname) unless explicitly configured,
 and the Wi-DG's UCI config does not configure it. Upstream routers that log
 DHCP client hostnames will see no name for the Wi-DG.
 
-**ESP32 deviations (intentional, for security and self-identification):**
-- Mint a fresh ECDSA-P256 TLS cert with subject `CN=miniDSP-open`. Do NOT
-  replicate the `L=Uknown` typo or the 1024-bit RSA key.
-- Skip SSH entirely (no Dropbear on ESP32).
-- DHCP client should advertise hostname `miniDSP-open` via option 12.
-- Send `Server: miniDSP-open` HTTP header for explicit identification.
-- mDNS hostname is `minidsp` (resolves as `minidsp.local`) — distinct
-  from the netif/DHCP/TLS identity so the user-facing URL stays short.
-
 ### 3.8 USB HID boot-time queries (required to fill beacon)
 
 Three HID queries sent on boot, each 64-byte OUT + 64-byte IN, 5 s timeout,
@@ -516,7 +387,7 @@ Opcode `0x31` is the dedicated hw_id query.
 `app/widg-re/beacon.md` §2 has the full pseudocode including the response
 validation logic and retry conditions.
 
-### 3.9 Alexa TCP bridge + cloud relay (optional, Phase 2+)
+### 3.9 Alexa TCP bridge + cloud relay
 
 Full detail in `app/widg-re/alexa-protocol.md`. This section is a summary.
 
@@ -564,31 +435,19 @@ All 5 DSP commands use the standard MiniDSP HID framing
 5. Amazon → earsdb cloud → earsdb pushes `authKey` via WS.
 6. SPA shows "paired" and stores `authKey` in `status.json` permanently.
 
-**Hard blockers to reimplementation:**
+**Server side:** `earsdb.com` is a private MiniDSP relay that authenticates the
+device, translates Amazon Smart Home directives into the message types above and
+holds the Alexa skill registration. A replacement needs its own skill and relay.
 
-- `earsdb.com` is a private MiniDSP-operated relay. The WS protocol is
-  documented above but the server side — authentication against
-  `*.earsdb.com`, translation from Amazon Smart Home directives to the WS
-  message types, maintaining an Alexa skill registration — is entirely
-  proprietary.
-- No clean-room substitute unless we register our own Alexa Smart Home skill
-  + operate our own relay.
+**Security flaws in the stock implementation:**
 
-**Security flaws in the stock implementation (do NOT copy):**
-
-- `authKey` persisted at `/IoT/alexa-client/status.json` is served
-  unauthenticated at `http://<device>/alexa/status.json` (symlink). Any LAN
-  client can steal the pairing token.
-- HTTP port 8080 re-link trigger has no auth — any LAN client can unlink.
-- WebSocket `JSON.parse` has no try/catch — malformed cloud message crashes
-  the daemon.
-- No process supervision — crash = dead until reboot.
-
-**Phase 1 ESP32 decision:** Skip entirely. Document as deprecated parity.
-If Alexa is ever needed, it requires a new cloud relay + new Amazon Smart
-Home skill registration — the device-side protocol is fully spec'd in
-`alexa-protocol.md` and can be reimplemented in hours on top of an existing
-TCP 5334 client.
+- `authKey` in `/IoT/alexa-client/status.json` is served unauthenticated at
+  `http://<device>/alexa/status.json`, so any LAN client can steal the pairing
+  token.
+- The port 8080 re-link trigger has no auth, so any LAN client can unlink.
+- WebSocket `JSON.parse` has no try/catch: a malformed cloud message crashes the
+  daemon.
+- No process supervision: a crash means dead until reboot.
 
 ---
 
@@ -624,12 +483,10 @@ See `app/widg-re/device-table.md` §2 for the full table. Key pairs:
 (8, 96)  nanoAVR-BM               (31, 113) miniDSP Flex HT
 ```
 
-**ESP32 implication.** Do **NOT** copy this table verbatim into
-minidsp-open. `docs/ref-devices.md` is our canonical device registry; use
-the Wi-DG table as supplementary evidence to add confirmed `dsp_ver` values
-for OpenDRC-2x2 (60), MiniSharc-4x8 (66), MiniSharc-4x8-96k (67), HA-DSP
-(102), HA-DSP-CF (104), nanoAVR-DL (94), nanoAVR-BM (96), DDRC-22 (61).
-These additions are **flagged for human review** in `device-table.md` §8.
+`docs/ref-devices.md` is the canonical device registry. This table is
+supplementary evidence for `dsp_ver` values: OpenDRC-2x2 (60), MiniSharc-4x8
+(66), MiniSharc-4x8-96k (67), HA-DSP (102), HA-DSP-CF (104), nanoAVR-DL (94),
+nanoAVR-BM (96) and DDRC-22 (61), flagged for review in `device-table.md` §8.
 
 ### 4.3 USB VID/PID accept list (12 entries)
 
@@ -657,7 +514,7 @@ which every real MiniDSP provides.
 
 ---
 
-## 5. Web UI / RPC surface (20 ubus methods)
+## 5. Web UI / RPC surface (15 ubus methods)
 
 Source: `app/widg-re/rpc-surface.md` — which contains the definitive
 method-by-method contract. Summary only here.
@@ -792,9 +649,6 @@ sections outside the ones the SPA writes.
 Total boot-to-first-beacon time: ≈ 45–55 seconds. Most of that is the 30-second
 init.sh sleep plus the 10-second libusb stabilization.
 
-**ESP32 target.** With TinyUSB host + lwip + existing minidsp-open control
-surface, we should comfortably hit boot-to-first-beacon under 10 seconds.
-
 ---
 
 ## 7. Residual unknowns (the "live verification" list)
@@ -813,96 +667,14 @@ on the network to fully settle:
 | 6 | TCP disconnect handling: after a DC client closes, how soon does the Wi-DG accept the next connection? | LOW | Affects reconnect UX. |
 | 7 | 30-second init.sh sleep + 10-second minidsp sleep — does the first beacon go out at T+45s? | LOW | Just a timing confirmation. |
 
-None of these block an ESP32 reimplementation — they only affect whether we
-get the Wi-DG's behavior **exactly** right or just **almost** right. For
-Phase 1 we can mirror the static-RE-derived values and fix any discrepancies
-when we next have a real Wi-DG on the bench.
+The implementation emits the static-analysis byte values, so these affect only
+what the fields mean and the timing.
 
 ---
 
-## 8. ESP32 reimplementation checklist
+## 8. Other findings
 
-This is the order of operations to produce an indistinguishable-on-the-wire
-ESP32 Wi-DG replacement. Items marked `[done]` already exist in
-minidsp-open.
-
-### Core (required for Device Console parity)
-
-- [ ] WiFi SoftAP with `miniDSP-open_XXYYZZ` SSID template (open AP — factory
-      default — with an ESP32-side opt-in to upgrade to WPA2-PSK).
-- [ ] WiFi STA provisioning via the management web UI with UCI-equivalent
-      persistence (NVS).
-- [ ] LAN IP `192.168.100.1/24`, DHCP server `.100–.249`, 12 h lease.
-- [ ] Netif hostname `miniDSP-open` (DHCP option 12 / router client list).
-- [ ] mDNS hostname `minidsp` (resolves as `minidsp.local`).
-- [ ] mDNS advertise `_http._tcp:80` with TXT `path=/`.
-- [done] USB host with MiniDSP VID/PID filter (12-entry table from §4.3).
-- [done] USB HID interrupt transfer OUT/IN at 64 bytes.
-- [ ] Boot-time HID info gather: 3 queries, exact bytes from §3.7, 5 retries,
-      1 s sleep between, 5 s per-transfer timeout.
-- [ ] 72-byte UDP discovery beacon — bytes exactly per §3.3. Broadcast every
-      5 s from the STA interface when provisioned, from the SoftAP interface
-      always.
-- [done] TCP 5333 listener with raw 64-byte pass-through in both directions,
-      `TCP_NODELAY`, `SO_REUSEADDR`. Add `SO_KEEPALIVE` which the Wi-DG omits.
-      Fan out USB IN reads to N connected clients (not limited to 1).
-- [ ] Appliance-mode beacon (no DSP): keep magic bytes, leave device identity
-      and name as `0xFF`.
-
-### Management UI
-
-- [ ] uhttpd-equivalent HTTP server on 80 (→ 443 redirect) and 443
-      (self-signed cert).
-- [ ] Serve `index.html` + `build/en.app.js` (or our own replacement SPA).
-- [ ] `POST /ubus` handler implementing the 15 methods in §5.2. Most map
-      trivially to NVS read/write, WiFi scan, reboot, and "upgrade" (which we
-      can map to ESP OTA).
-- [ ] `POST /cgi-bin/cgi-upload` multipart handler writing to a temp buffer,
-      then invoking the ESP OTA writer.
-- [ ] Session token management (`session.login` → NVS-stored password hash).
-- [ ] First-boot flow: empty-password login → force password set.
-
-### Out of scope for Phase 1
-
-- [ ] TCP 5334 / Alexa bridge. The Alexa client itself is unreproducible
-      (proprietary earsdb.com relay). Skip entirely; document as deprecated
-      parity.
-- [ ] SSH server. Use the ESP32 serial console for admin.
-- [ ] Chinese localization bundles. Ship English only; add localization via
-      standard i18n if/when needed.
-- [ ] LuCI compatibility layer. Not referenced by the SPA.
-- [ ] Riona Sans fonts. Replaced with Inter / system stack.
-
-### Deliberate security improvements over Wi-DG
-
-The Wi-DG ships with a long list of security holes that we will **not**
-replicate. This is an intentional break from byte-for-byte parity — on the
-specific axes listed below, our ESP32 reimplementation is tighter than the
-original. A client that deliberately probes for these flaws will detect the
-difference; Device Console, which only uses the UDP 3999 beacon and TCP 5333
-raw pipe, will not.
-
-| Axis                              | Wi-DG (stock)                                         | minidsp-open ESP32 (target)                                  |
-|-----------------------------------|-------------------------------------------------------|---------------------------------------------------------------|
-| SoftAP encryption                 | **None (open)**                                       | **WPA2-PSK** with printed-on-label password                  |
-| Root SSH                          | **Enabled, empty password, 0.0.0.0:22**               | **Disabled entirely**                                         |
-| WAN firewall input                | `input=ACCEPT` (all ports open on STA uplink)         | Match LAN policy; explicit rules for 5333, 80, 443           |
-| TLS cert                          | Self-signed **RSA-1024**, `L=Uknown` typo             | Self-signed **ECDSA-P256**, `CN=miniDSP-open`                 |
-| TLS cert validity                 | 730 days                                              | 3650 days (avoids nuisance re-gen)                            |
-| `/www/log-minidsp.txt`            | Unauthenticated, public HTTP                          | Authenticated only (or removed)                               |
-| `/alexa/status.json`              | Public HTTP — leaks auth token                        | N/A (Alexa skipped Phase 1)                                   |
-| Port 8080 re-link trigger         | `0.0.0.0:8080`, no auth                               | N/A (Alexa skipped Phase 1)                                   |
-| `Server:` HTTP header             | Omitted (no identification)                           | `Server: miniDSP-open` (explicit self-identification)         |
-| DHCP client hostname              | Not advertised (empty option 12)                      | Advertises `miniDSP-open`                                     |
-| USB fd synchronization            | No locking (race between TCP and USB threads)        | Proper mutex or single-consumer model                         |
-| USB timeout retry                 | Tight loop, no yield, no bound                        | Yield + bounded retry                                         |
-| Process supervision               | None — crash = dead until reboot                      | ESP task watchdog + restart                                   |
-| Riona Sans fonts                  | Proprietary MediaTek typeface (license risk)          | Inter or system font stack                                    |
-
-### Orphaned findings (noted for future work)
-
-These are facts we've documented in detail docs but don't directly affect
-Phase 1 parity:
+Documented in the companion files, with no effect on LAN behaviour:
 
 - **I2C + WM8960 audio codec** is loaded at boot via `i2c_wm8960.ko` but
   I2S is disabled in the DTB. This is a dormant audio-output capability in
@@ -962,32 +734,6 @@ Phase 1 parity:
   GCC 4.8.3, built 2022-08-26. Embedded DTB confirms stock LinkIt Smart
   7688 board definition. No MiniDSP patches. See
   `app/widg-re/firmware-image.md`.
-- **External observable behaviors (beacon, TCP framing, HID opcodes, web UI
-  RPC surface, server fingerprints, mDNS, Alexa WS protocol)** are all
-  specified to byte level in the companion docs.
-- **Gap audit.** A final cross-document consistency pass resolved 7
-  contradictions, confirmed 6 STATIC-resolvable items (all now answered),
-  and bucketed the 16 LIVE-hardware items into the `live-verification-plan.md`
-  priority list. The corpus is internally consistent as of 2026-04-10. See
-  `app/widg-re/gap-audit.md`.
-- **Residual unknowns** are enumerated in §7. All are LOW–MEDIUM confidence
-  items about the *semantics* of confirmed-byte-value fields — the
-  implementation emits the exact bytes the Wi-DG would, so any downstream
-  client that accepts the Wi-DG will accept our ESP32 output regardless of
-  how those fields are interpreted.
-
-**Completeness statement (final).** To the best of the available evidence,
-there is no externally observable Wi-DG behavior not documented by this
-spec + its 22 companion docs. The static-RE knowledge budget is exhausted.
-Any reimplementation that matches §3 and §5 byte-for-byte and produces the
-boot timing described in §6 will be **indistinguishable from a real Wi-DG**
-to every LAN client including stock MiniDSP Device Console, with the
-explicit exceptions listed in §8 "Deliberate security improvements" where
-we intentionally diverge to fix Wi-DG security holes.
-
-**Nothing left to know that is answerable by reading files.** The remaining
-7 live-verification tests are confirmations, not discoveries. The Phase 1
-ESP32 implementation can proceed today using the static-RE values in this
-spec; live testing when a physical Wi-DG is next on the bench will either
-validate the implementation or highlight a small correction to a MEDIUM-confidence
-byte-semantics call — none of which will require a structural redesign.
+- **Gap audit.** A cross-document pass resolved 7 contradictions and 6
+  statically answerable items, and put the 16 items that need hardware into
+  `live-verification-plan.md`. See `app/widg-re/gap-audit.md`.

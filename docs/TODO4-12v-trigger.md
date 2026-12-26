@@ -7,7 +7,7 @@ ESP32 GPIO-controlled power switching for MiniDSP devices. Solves minidsp-rs #66
 The trigger API, CLI commands, NVS pin/state settings, and switching hardware
 validation remain unimplemented. [PROJECT.md](../PROJECT.md) lists the routes
 as planned; neither [the CLI](../app-desktop/src/cli.rs) nor
-[ESP32 HTTP routes](../app-esp32/src/http_server.rs) implements them. Keep the
+[ESP32 HTTP routes](../app-esp32/src/http/device.rs) implements them. Keep the
 wiring and behavior design below for that future work.
 
 ## Why
@@ -98,4 +98,4 @@ ESP32-S3-WROOM module, USB-A male plug, LDO, MOSFET for trigger. USB stick form 
 ## Related
 
 - minidsp-rs #663: "Feature request: standby/power control"
-- PROJECT.md: Device Behavior Notes (no standby control via USB/TCP)
+- PROJECT.md: Device behaviour notes (no standby control via USB/TCP)

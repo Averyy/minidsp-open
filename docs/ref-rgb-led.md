@@ -69,7 +69,7 @@ The next tuning pass changed the unavailable-state amber behavior:
 Production integration landed later on 2026-04-12:
 
 - the real firmware now owns the LED through a dedicated controller thread in normal task context
-- `app-esp32/src/main.rs`, `app-esp32/src/wifi.rs`, and `app-esp32/src/updater.rs` now feed coarse state changes into that controller
+- `main.rs`, `wifi.rs`, `updater.rs`, `ota.rs` and `auth.rs` in `app-esp32/src/` feed coarse state changes into that controller
 - live post-flash board checks on the same `led-test-board` dev board confirmed the production blue and amber states were driving correctly
 
 If a later board revision proves otherwise, update this note with the exact board photo, silk labels, and working pin/order.
@@ -117,7 +117,7 @@ Current `app-esp32` state:
 - the current checked-in `led-demo` entrypoint loops the amber-only breathe test while `MiniDspUnavailable` is being tuned
 - the production firmware now has a real LED status controller wired into `app-esp32/src/main.rs`
 - that production path also consumes WiFi reconnect/provisioning signals from `app-esp32/src/wifi.rs`
-- real ezBEQ download/write activity now drives the update state from `app-esp32/src/updater.rs`
+- real ezBEQ download/write activity drives the update state from `app-esp32/src/updater.rs`, and a firmware install drives it from `app-esp32/src/ota.rs`
 
 So the LED hardware, GPIO selection, `GRB` ordering, the state-demo timing/brightness choices, the amber-floor workaround, and the production coarse-state plumbing are now all in place. The demo binary remains the tuning/bring-up tool; the real firmware now uses the same shared WS2812 write path and state-rendering behavior for normal runtime status.
 
@@ -175,6 +175,7 @@ Suggested high-level states for `minidsp-open`:
 - `MiniDspUnavailable`
 - `MiniDspReady`
 - `BackgroundUpdate`
+- `Recovery`
 - `Fatal`
 
 This is intentionally minimal. A one-pixel status LED should answer a coarse question, not encode lots of internal software nuance.
@@ -189,6 +190,7 @@ Final recommended color/pattern mapping:
 - `MiniDspUnavailable`: slow amber breathe
 - `MiniDspReady`: dim solid green
 - `BackgroundUpdate`: slow green breathe
+- `Recovery`: red and blue alternating, 200 ms each
 - `Fatal`: solid red
 
 Current tuned demo behavior on the tested board:
@@ -219,7 +221,8 @@ State meaning:
 - `WifiConnecting` means the device is trying to get onto the network.
 - `MiniDspUnavailable` intentionally covers both "waiting for first device" and "device path down and retrying". The LED does not try to distinguish those two cases.
 - `MiniDspReady` means the box is operational for its core job.
-- `BackgroundUpdate` means real ezBEQ catalogue update work is happening, i.e. real download/write activity rather than a trivial no-op check.
+- `BackgroundUpdate` means an ezBEQ catalogue or firmware update is downloading or writing, not just checking.
+- `Recovery` means the BOOT button is being held for recovery.
 - `Fatal` is reserved for latched failures where the device cannot perform its core role and is not in a meaningful automatic recovery path.
 
 Design rules:
@@ -232,15 +235,14 @@ Design rules:
 
 ## Priority Rules
 
-Recommended priority order:
+Priority order:
 
-1. `Fatal`
-2. `ProvisioningAp`
-3. `WifiConnecting`
-4. `MiniDspUnavailable`
+1. `Recovery`
+2. `Fatal`
+3. `Booting`, `ProvisioningAp` or `WifiConnecting`, whichever mode the firmware is in
+4. Once operational: `MiniDspUnavailable`
 5. `BackgroundUpdate`
 6. `MiniDspReady`
-7. `Booting`
 
 Override policy:
 
@@ -292,6 +294,10 @@ Good hook points:
   - provisioning fallback after repeated credential failure
 - `app-esp32/src/updater.rs`
   - real catalogue update/download work
+- `app-esp32/src/ota.rs`
+  - firmware install
+- `app-esp32/src/auth.rs`
+  - BOOT-hold recovery
 
 The LED should mirror coarse state transitions, not every low-level event.
 
@@ -309,6 +315,7 @@ The real firmware now uses the following behavior:
   - `MiniDspUnavailable`: amber breathe between `AMBER_MIN` and `AMBER`
   - `MiniDspReady`: dim solid green
   - `BackgroundUpdate`: green breathe to black
+  - `Recovery`: red and blue alternating
   - `Fatal`: solid red
 - preserve the current breathing style:
   - period `4.5 s`

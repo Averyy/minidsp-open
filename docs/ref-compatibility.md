@@ -11,7 +11,7 @@ minidsp-open's compatibility target is drop-in replacement for minidsp-rs on des
 This file defines the contract the code is expected to satisfy. Verification status and release-gate testing live in:
 
 - `PROGRESS.md` — current project status and open issues
-- `docs/todo-checker.md` — master compatibility verification checklist
+- [Manual hardware checks](ref-live-validation.md#manual-hardware-checks) for what only a person with the hardware can verify
 
 That means existing clients should continue to work without changes:
 - ezBEQ
@@ -33,8 +33,6 @@ The source/host audit targets minidsp-rs `dev` at
 [`8e987f9`](https://github.com/mrene/minidsp-rs/tree/8e987f9d16c580482eda1b52692b3238c18d7ab8)
 and ezBEQ at
 [`bd981bf`](https://github.com/3ll3d00d/ezbeq/tree/bd981bf778f76e5ffc7b0ecbfff94c82c4320321).
-The [audit inventory](NOTES-compatibility-audit.md) records all 55 initially
-unchecked checklist items, source citations, fixes, and remaining runtime gates.
 Source and in-memory host verification do not certify Device Console operation,
 LAN discovery reception, or additional physical device families.
 
@@ -110,9 +108,13 @@ The compatibility CLI must continue to support the existing command shapes used 
 Additional accepted inputs:
 - `--force-kind` accepts all upstream `DeviceKind` spellings, including `m2x4` and `generic`, plus the existing minidsp-open aliases.
 - `--force-device` and `--force-dsp` remain accepted no-ops. They are absent from the audited upstream `dev` CLI; use `--force-kind` for a profile override.
-- `--usb path=...` and percent-encoded probe URLs (`usb:%2Fpath?vid=...&pid=...`) select the decoded HID path; `--tcp host` defaults to port `5333`.
+- `--usb` and `MINIDSP_USB` take a HID path, `path=...`, or a `vid[:pid]` pair in hex, which `--device-index` then narrows down. Percent-encoded probe URLs (`usb:%2Fpath?vid=...&pid=...`) select the decoded HID path; `--tcp host` defaults to port `5333`.
+- Environment variables stand in for the matching flag, which wins over them: `MINIDSP_URL`, `MINIDSPD_URL` (`--daemon-url`), `MINIDSP_SOCK`, `MINIDSP_TCP`, `MINIDSP_USB`, `MINIDSP_INDEX`, `MINIDSP_LOG` (`--log`) and `MINIDSP_PASSWORD`. A `MINIDSP_INDEX` that isn't a number is an error instead of meaning the first device; an empty `MINIDSP_PASSWORD` counts as unset.
+- `gain --relative` stays within -127.5 to 0 dB.
+- `probe -o json` prints `[]` when nothing is found. A URL with an unknown scheme is an error.
+- `server --bind` wins over the config file's `bind_address`.
 - `--all-local-devices` fans out only across local USB devices. Explicit remote transports are rejected. Two physical USB devices still need live verification.
-- Local devices are indexed in serial order after successful probing, consistently for direct CLI discovery and initial daemon USB discovery. Runtime attachment of static/network devices appends new daemon indexes; do not assume indexes persist across topology changes. Use `device_serial` for TCP bindings that must identify one unit.
+- Local devices are indexed in serial order after successful probing, consistently for direct CLI discovery and initial daemon USB discovery. The daemon looks for USB devices every 3 s, so one plugged in later appears without a restart. A device that comes back keeps its index while the daemon runs; a new one gets the lowest free index. Static devices from the config file are tried for up to 3 s before the first `GET /devices` is answered, then every 5 s. Do not assume indexes persist across daemon restarts. Use `device_serial` for TCP bindings that must identify one unit.
 - Upstream `output N crossover GROUP INDEX set -- b0 b1 b2 a1 a2`, `bypass on|off`, and `clear` are accepted, including `all` targets. Existing whole-group `crossover set GROUP ...` remains accepted.
 - Upstream compressor flags `-b/--bypass`, `-t/--threshold`, `-k/--ratio`, `-a/--attack`, `-r/--release` are accepted alongside the existing `compressor set` and `compressor bypass` commands.
 - Upstream routing `input N routing M gain -- dB` and `enable on|off` are accepted alongside the existing numeric gain/`--off` form.
@@ -247,6 +249,7 @@ Compatibility requirement:
 - additive fields are allowed only if they do not break tolerant parsers
 - `GET` returns the model-level `StatusSummary` — null `master` fields are **omitted** (`skip_serializing_if`)
 - `dirac` is present only on devices that support Dirac Live; omitted otherwise
+- minidsp-open adds `"dsp": {"sample_rate": 96000, "max_output_delay_ms": 80.0}`: the rate filters must be computed for and the longest output delay. The 2x4 HD exists with a 96 kHz and a 48 kHz DSP. The object is left out on a model whose tables aren't known.
 
 #### `POST /devices/0`
 
@@ -265,6 +268,9 @@ Compatibility requirement:
 - live 2026-04-09 verification on the physical 2x4 HD confirmed this exact shape remains the tested compatible request body; wrapper bodies like `{"master":{...}}` are not part of the compatibility contract
 - do not replace this compatibility shape with incompatible wrapper objects
 - the convenience routes below are also part of compatibility and should continue to work
+- the whole body is checked before anything is written: an unknown source, a preset the device doesn't have or a volume that isn't finite gets 400, and nothing has changed
+- a request never plays louder on the way than before or after it: mute is switched on first and off last, a quieter volume is set before the preset and source, a louder one after them; the same order applies to `master_status` in `/config`
+- like every POST, it runs to the end even if the client disconnects
 - all POST endpoints (`/devices/{id}`, `/volume/:direction`, `/source/:source`, `/preset/:preset`) return the **protocol-level** `MasterStatus` — null fields are **included** (e.g., `"dirac": null`), unlike the GET response which omits them
 
 #### `POST /devices/0/volume/up`
@@ -316,9 +322,23 @@ Additional `/config` request compatibility:
 - Routing accepts upstream `{"index":2,"mute":true}` and `{"index":2,"gain":-3.5}` entries. Omitted fields leave the other routing control unchanged. Existing `output` / `enabled` / `gain_db` fields remain accepted.
 - Crossover accepts upstream `{"index":1,"coeff":[{"index":2,"b0":1,"b1":0,"b2":0,"a1":0,"a2":0}]}` groups. Existing nested `filters` / `coeff` objects remain accepted.
 - Coefficient objects use upstream identity defaults for omitted numeric fields; malformed numeric values still fail deserialization.
-- These request aliases are desktop changes. ESP32 verification recorded before this audit covers its existing request shapes; the new aliases have not been ported or hardware-verified there.
+- Both builds share one request parser and write plan (`protocol/src/config_api.rs`), so the aliases work on both. They have not been checked on ESP32 hardware yet.
+- A volume above 0 is taken as its negative (20 means -20 dB), as minidsp-rs does.
 
-Error responses retain minidsp-open's existing `{"error":"message"}` envelope and HTTP status distinctions (`400`, `404`, `409`, `503` as applicable). Empty error responses from desktop status-only handlers now also have this JSON envelope. This deliberately differs from upstream `dev`'s HTTP `500` and `{"message":...,"error":{"type":...}}` errors. Upstream `/api` Redoc and `*.schema` metadata routes are not provided; minidsp-open exposes `/openapi.json` instead.
+#### Additions to `/config` writes
+
+- The whole request is checked first: channel, filter and group indexes, numbers that aren't finite, gains beyond 120 dB, delays beyond the model's limit, FIR length and features the model lacks. A request that fails the check writes nothing and gets 400, or 501 for a missing feature.
+- The writes then run to the end even if the client disconnects. One `/config` write runs per device; a second one gets 409 until the first is done.
+- An error names the field by its path, as in `readback`: `{"error":"outputs.2.peq.4.coeff: device busy"}`. Fields before it in the request have been written, later ones haven't.
+- `"persist": true` at the top level saves channel gains, delays, route switches and route gains with the active preset. Filters, bypass switches, mutes, polarity, crossovers, FIR and compressor settings are saved with or without it. Without it, gains, delays and routes go to working memory only, as minidsp-rs does, and are lost at the next preset change or power cycle.
+- `GET /config` lists what the server supports in `"write_options": ["persist"]`. Older versions ignore `persist` without an error and don't have `write_options`, so check it first.
+- The device needs a moment to store what it was sent. Don't cut its power right after a write.
+
+Error responses retain minidsp-open's existing `{"error":"message"}` envelope and HTTP status distinctions (`400`, `404`, `409`, `503` as applicable). Every error has this JSON envelope, including a body that can't be parsed.
+
+409 with `device busy` means the device is in the middle of something that can't be mixed with the request: a snapshot, a preset copy or reset, measurement mode being entered or left, or a rattle session. Status reads get it too during those. During a `/config` write or a `/play` signal on desktop, status reads and the master controls keep working and only other writes of that kind are refused.
+
+ This deliberately differs from upstream `dev`'s HTTP `500` and `{"message":...,"error":{"type":...}}` errors. Upstream `/api` Redoc and `*.schema` metadata routes are not provided; minidsp-open exposes `/openapi.json` instead.
 
 ### Config readback provenance
 
@@ -332,18 +352,18 @@ Error responses retain minidsp-open's existing `{"error":"message"}` envelope an
 ]}}
 ```
 
-Each path names one field by its physical channel, output, filter or group index, not by its position in the JSON arrays. One record covers each of: `master_status.*`; `inputs.I.gain`, `.mute`, `.peq.B.coeff`, `.peq.B.bypass`, `.routing.O.enabled`, `.gain_db`, `.polarity_inverted`; `outputs.O.gain`, `.mute`, `.delay`, `.invert`, `.peq.B.*`, `.crossover.G.filters.B.coeff`, `.crossover.G.bypass`, `.fir.bypass`, `.fir.active_taps`, and the compressor fields. A `.coeff` record covers all five coefficients. Features a device doesn't have are left out, except the always-present zero `delay`, which is marked `default`.
+Each path names one field by its physical channel, output, filter or group index, not by its position in the JSON arrays. One record covers each of: `master_status.*`; `inputs.I.gain`, `.mute`, `.peq.B.coeff`, `.peq.B.bypass`, `.routing.O.enabled`, `.gain_db`, `.polarity_inverted`; `outputs.O.gain`, `.mute`, `.delay`, `.invert`, `.peq.B.*`, `.crossover.G.filters.B.coeff`, `.crossover.G.bypass`, `.fir.bypass`, `.fir.active_taps`, and the compressor fields. A `.coeff` record covers all five coefficients. Features a device doesn't have are left out, except the always-present zero `delay`, which is marked `default`. The 2x4 HD can't report how many FIR taps are in use, so `active_taps` there is what this controller loaded, or `default`.
 
 | `source` | Meaning |
 |---|---|
 | `device` | Read from the device in this connection. |
 | `shadow` | Written by this controller and acknowledged in this connection. It isn't a fresh read, and it can't see a change made elsewhere (front panel, Device Console on another computer). |
-| `default` | A fallback: a compatibility default, a value stored before provenance existed, or a read the device is known to report unreliably (mutes and routing on the 2x4 HD and Flex). |
+| `default` | A fallback: a compatibility default, a value this controller wrote before the last preset change, reload or reconnect, a value stored before provenance existed, or a read the device is known to report unreliably (mutes and routing on the 2x4 HD and Flex). |
 | `unavailable` | The value couldn't be established, for example after a read error or a reconnect during the request. A legacy value may still be present. |
 
 `error` appears only when there is one, and a read error stays an error even when a fallback filled in the value. `complete` is true when every listed field is `device` or `shadow` with no error; it doesn't mean the read was atomic or acoustically checked. A client that depends on particular fields should check those paths and treat a missing path, an unknown `version`, a duplicate path, an error, `default` or `unavailable` as unknown.
 
-Field knowledge (`shadow`) is dropped before each write is sent and comes back only when that write is acknowledged. A raw write to one word of a biquad drops knowledge of that whole biquad. A preset switch or reload, reset, reboot, copy or reconnect drops all of it. Stored-preset snapshot trust is separate: switching, reloading, resetting, rebooting and reconnecting leave the stored presets alone and keep it. A write that fails or isn't acknowledged, a copy, a raw flash write outside the modification tokens, or a snapshot restore that fails partway revokes it for the presets affected. Snapshot learning keeps a capture it can't trust as an untrusted copy instead of refusing.
+Field knowledge (`shadow`) is dropped before each write is sent and comes back only when that write is acknowledged. A raw write to one word of a biquad drops knowledge of that whole biquad. A preset switch or reload, reset, reboot, copy or reconnect drops all of it, for saved values too. Values that were only in working memory are forgotten then, since the device has reloaded its saved ones. A change made on the device or its remote is noticed without a client asking: the server reads the active preset every second and also listens for the message the device sends when it has loaded a preset. Stored-preset snapshot trust is separate: switching, reloading, resetting, rebooting and reconnecting leave the stored presets alone and keep it. A write that fails or isn't acknowledged, a copy, a raw flash write outside the modification tokens, or a snapshot restore that fails partway revokes it for the presets affected. Snapshot learning keeps a capture it can't trust as an untrusted copy instead of refusing.
 
 #### Conditional output-mute restore
 
@@ -353,7 +373,7 @@ The token changes on a preset switch or reload (including the same slot), reset,
 
 The server checks the token immediately before sending each mute, and sends the mutes as one batch that is never replayed after an uncertain exchange. A token that no longer matches gets 409. That includes a change detected after the last mute was sent, because the caller can't then know which context its mutes went into. A transport error or an unacknowledged write is an error with no rollback, and some mutes may already be written. Don't retry old mute values in a new context.
 
-The token doesn't give exclusive control. It can't catch a change that is made and undone between two observations, so a measurement tool still needs its own physical checks.
+The token doesn't give exclusive control. It can miss a change that is made and undone within a second if the device doesn't announce it, so a measurement tool still needs its own physical checks.
 
 ## WebSocket Contract
 
@@ -425,6 +445,8 @@ The transport may be internally arbitrated and serialized, but wire-level compat
 
 Upstream accepts multiple clients; rejecting a second client is not an upstream requirement. Desktop accepts up to eight clients per listener, serialized through the device queue. ESP32 currently services one bridge connection at a time; broader multi-client parity remains open. It waits up to 8 s for a running device operation, such as a preset change, before answering busy.
 
+Every complete request gets one reply. When a command can't be carried out (no device attached, a timeout, or a snapshot, preset copy or similar running), the reply is the single byte `00`, and the connection stays open. That byte is what Device Console reads as an error; it takes `02 00` for "flash block 0 finished". minidsp-rs skips zero bytes and runs into its own timeout, as it did when nothing was sent. `/devices/{id}/ws` sends the same byte in its own framing, `02 00 02`. Older versions answered nothing or closed the connection, which left the client out of step with its next reply.
+
 Desktop supports multiple `[[tcp_server]]` listeners mapped by `device_index` or `device_serial`; serial takes precedence. Each listener's discovery advertisement uses the same device binding. With neither selector, prefer the first local USB device. Host tests cover two mock devices and concurrent bridge/HTTP traffic; actual socket acceptance and physical multi-device operation remain release gates.
 
 ### TCP response framing requirement
@@ -454,7 +476,8 @@ Representative behavior:
 - bridge forwards USB HID frames for official-app compatibility
 - request `02 31 33` is a length-prefixed command plus checksum
 - ordinary TCP replies contain a self-inclusive length and payload **without checksum**; e.g. a fake hardware-ID reply is `05 31 01 0d 0a`
-- a zero-padded 64-byte request selects padded replies on desktop; the reply is the same checksum-free response followed by zeros to 64 bytes
+- a write is acknowledged with `01`, a finished reset or preset change with `02 AA` or `02 AB`, never with the echoed command
+- a zero-padded 64-byte request selects padded replies on desktop; the reply is the same response followed by zeros to 64 bytes
 - source: upstream `minidsp/src/transport/net/codec.rs:10-12,126-172`; in-memory stream regressions also cover fragmentation and concurrent clients
 
 ## UDP Discovery Contract
@@ -575,7 +598,8 @@ This surface is required for Device Console and ecosystem discovery compatibilit
 
 - The daemon creates this Unix socket alongside the HTTP TCP listener on Unix platforms
 - Permissions: `0o766` (world-readable/writable, allowing other users on the same host to connect)
-- If the socket file already exists at startup, delete and recreate it
+- A socket file left behind by a daemon that has ended is replaced. When another daemon is still answering on it, it is left alone and the new one runs without a socket
+- The file is removed when the daemon ends
 - The socket serves the same HTTP API as the TCP listener (same routes, same handlers)
 
 ### CLI discovery order
@@ -586,7 +610,7 @@ The upstream CLI tries transports in this order:
 3. `--url` (direct device URL)
 4. `--daemon-url` (HTTP/WebSocket to remote daemon)
 5. `--usb` (explicit HID device)
-6. **Default fallback:** Try `/tmp/minidsp.sock` first, then default USB HID enumeration
+6. **Default fallback:** Try `/tmp/minidsp.sock` first, then default USB HID enumeration. USB is used only when no daemon is listening: if the daemon answers with an error, the CLI reports that error, because the daemon already has the device open
 
 This means: if the daemon is running, the CLI automatically uses it via the Unix socket without any flags. This is critical for drop-in compatibility — users expect `minidsp` (no args) to "just work" whether the daemon is running or not.
 
@@ -655,7 +679,7 @@ by this ceiling. LAN clients can raise/clear the setting; it is not authenticati
 
 Both HTTP servers allow native clients that omit `Origin`, including ezBEQ's Python server, Home Assistant, the minidsp CLI, scripts, and driver tools. `Host: nas:5380` works without a hostname allowlist. The board's hosted ezBEQ UI, `/status`, and `/update` remain same-origin.
 
-For POST/PUT/PATCH/DELETE and WebSocket upgrades, a browser `Origin` must be a local UI: `localhost`, a single-label host (`http://nas:5380`), a `*.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain` name, or a loopback/private/link-local IP literal (RFC 1918, `fc00::/7`, `fe80::/10`). An IP-literal origin may also address that same IP literal, so a global IPv6 address works too. Anything else must match the daemon's configured `cors_origin`; other origins, including `null`, get JSON `403`. An explicit `cors_origin = "*"` opts out. GET responses and preflights echo only allowed origins; native GETs remain available.
+For POST/PUT/PATCH/DELETE and WebSocket upgrades, a browser `Origin` must be a local UI: `localhost`, a single-label host (`http://nas:5380`), a `*.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain` name, or a loopback, private, link-local or Tailscale IP literal (RFC 1918, `100.64.0.0/10`, `fc00::/7`, `fe80::/10`). An IP-literal origin may also address that same IP literal, so a global IPv6 address works too. Anything else must match the daemon's configured `cors_origin`; other origins, including `null`, get JSON `403`. An explicit `cors_origin = "*"` opts out. GET responses and preflights echo only allowed origins; native GETs remain available.
 
 A page served from a public DNS name is refused even when its Host matches, because that's exactly what DNS rebinding produces: an attacker's name resolving to the board. If you reach the board through your own public-suffix name, use its IP or `.local` name in the browser, or set `cors_origin` (desktop) to that origin. Requests without `Origin` are never checked, so hostname-addressed native clients are unaffected.
 
@@ -691,14 +715,14 @@ These are allowed, but they are not part of the compatibility contract unless la
 - extended `/devices/{id}/config` fields beyond the compatibility request body documented above (including the optional `polarity_inverted` per routing entry on families whose `RoutingMatrix.polarity_base` is populated — DSP_110 Flex Eight, DSP_113 / DSP_115 Flex HT/HTx, legacy DDRC-88BM)
 - controller-side snapshot backup / restore routes:
   - `GET /devices/{id}/snapshot` — export a strict `DeviceSnapshot` when every preset is complete, otherwise return `409` with the incomplete snapshot body
-  - `POST /devices/{id}/snapshot` — restore a previously exported snapshot, verify it immediately with a follow-up export, and return the verified snapshot body
+  - `POST /devices/{id}/snapshot` — restore a previously exported snapshot, verify it immediately with a follow-up export, and return the verified snapshot body. A snapshot of another model or with invalid content gets 400, an incomplete one 409
   - `POST /devices/{id}/snapshot/learn` — sweep presets, seed the controller's trusted snapshot cache, and return the learned snapshot (`200` when strict, `409` when incomplete)
 - controller-side snapshot CLI:
   - `minidsp snapshot export <file>`
   - `minidsp snapshot import <file>`
   - `snapshot export --allow-partial` writes an explicitly incomplete artifact instead of refusing it
 - `GET /status` — ESP32 status/rattle UI; no upstream counterpart and no desktop page
-- measurement-mode endpoints
+- measurement-mode endpoints. 409 when the mode is already on, the current bypass switches aren't known, or another preset is active; restoring with nothing saved gets 404. A bypass switch that is written while the mode is on (a filter loaded, a reset, a snapshot) keeps its new value when the mode ends
 - measurement playback endpoints:
   - `POST /sync` echoes `clientTimeUs` and returns `serverTimeUs` from the same platform clock basis used by `/play.startedAtUs`
   - desktop currently uses `SystemTime`-derived Unix-epoch microseconds for both values; ESP32 uses the `esp_timer_get_time()` domain, with `/play.startedAtUs` preferring the UAC2 hardware start timestamp and falling back into that same timer domain
@@ -707,6 +731,8 @@ These are allowed, but they are not part of the compatibility contract unless la
   - omitted `markerBefore`/`markerAfter` default to `true`, omitted `markerCycles` defaults to `1`, and omitted `markerGapMs` defaults to `50`
   - `markerCycles = 0` disables both marker sections entirely and removes their gaps, even if `markerBefore` / `markerAfter` remain `true`
   - sweep-only playback is explicit via `{"markerBefore":false,"markerAfter":false}`
+  - `levelDbfs` (or `level_dbfs`, 0 or below, default 0) sets the level of the sweep and its markers. Servers that don't know it answer 400, so a client can tell
+  - `POST /devices/{id}/play/stop` fades a running signal out, restores the source and returns the playback status, which then says `stopped`; 409 when nothing is playing
   - legacy nested request fields such as `sweep`, `toneBurst`, `tailToneBurst`, `preambleSec`, and `gapSec` are rejected
 - display endpoints
 - DRE endpoints
@@ -727,7 +753,7 @@ Additive rule:
 - additive features should prefer new routes over behavior changes on compatibility routes
 
 Current verification note:
-- TCP bridge write-ack framing is fixed and wire-verified on the physical 2x4 HD (2026-04-10) via Python TCP client against the live daemon: `WriteDSP` shrank from 64 bytes to 9 bytes, `SetVolume` from 64 to 3 bytes, `SetMute` from 64 to 3 bytes, and read responses are unchanged at 12 bytes each. The follow-up live official-app check on 2026-04-13 also proved the stock macOS Device Console can now complete the network-device `Initialize to Default Settings` flow over the ESP32 bridge without the previous parser/reload failure. Remaining official-app work is the broader interactive surface: status reads, volume/mute/preset/source writes, routing edits, and PEQ edits. Tracked in [PROGRESS.md](../PROGRESS.md#device-control-and-compatibility) and `docs/todo-checker.md` Section 4.2.
+- TCP bridge write-ack framing is fixed and wire-verified on the physical 2x4 HD (2026-04-10) via Python TCP client against the live daemon: `WriteDSP` shrank from 64 bytes to 9 bytes, `SetVolume` from 64 to 3 bytes, `SetMute` from 64 to 3 bytes, and read responses are unchanged at 12 bytes each. The follow-up live official-app check on 2026-04-13 also proved the stock macOS Device Console can now complete the network-device `Initialize to Default Settings` flow over the ESP32 bridge without the previous parser/reload failure. Remaining official-app work is the broader interactive surface: status reads, volume/mute/preset/source writes, routing edits, and PEQ edits. Tracked in [PROGRESS.md](../PROGRESS.md#device-control-and-compatibility) and the [manual hardware checks](ref-live-validation.md#manual-hardware-checks).
 - Desktop `GET /devices/{id}` is live-verified on the physical 2x4 HD after the 2026-04-10 meter fallback fix: malformed DSP100 meter replies now degrade to `-140 dB` silence instead of stalling compatibility status.
 - Desktop config read-back is implemented, but on DSP100 / 2x4 HD some fields still rely on verified shadow state rather than authoritative live hardware readback. Fresh-daemon `/devices/{id}/config` now clamps bogus low-address DSP100 scalar/tap reads to verified shadow or conservative zero instead of surfacing garbage values.
 - Desktop daemon preset-content writes now also mirror the official app's explicit modification-token save model on the physical 2x4 HD, so `/devices/{id}/config` shadow restore is keyed by a real active-preset freshness marker rather than by raw runtime writes that never touched `0xFFC8`.
@@ -735,6 +761,7 @@ Current verification note:
 - Controller-side snapshot backup / restore is now live-verified on the physical 2x4 HD `912345` on both desktop paths:
   - raw USB CLI export -> destructive mutate -> import -> export matches baseline once metadata fields are ignored
   - daemon-backed destructive harness run `20260415T234640Z` completed with `44` passed, `3` skipped, `0` failed and a matching post-restore strict snapshot
+- mDNS: both builds advertise `_minidsp._tcp` with the HTTP port (5380). The board adds `hw_id`, `dsp_version`, `serial` and `product` records once a MiniDSP is attached. The daemon also advertises `_http._tcp`, with a `path=/` record on both services, and advertises nothing when it is bound to loopback.
 - Desktop WebSocket compatibility surfaces are live-verified on the physical 2x4 HD: `/devices/{id}?poll=true` sends an immediate status frame, `/devices/{id}?levels=true&poll=true` keeps source writes fast and still allows preset writes to complete, and `/devices/{id}/ws` ignores text frames without breaking framed binary commands.
 - ESP32 `/devices/0/config` is now verified on the physical 2x4 HD for typed scalar read/write behavior and PEQ write/readback through the same PEQ shadow/default model used on desktop when live PEQ `0x14` reads return the all-zero placeholder.
 
@@ -765,7 +792,7 @@ Before release, verify:
 | TCP | Device Console coexistence through the bridge |
 | UDP | discovery packet recognized by existing clients |
 
-`PROGRESS.md` and `docs/todo-checker.md` should track these as explicit release gates.
+`PROGRESS.md` and the [manual hardware checks](ref-live-validation.md#manual-hardware-checks) track these as release gates.
 
 ## Final Freeze Checklist
 

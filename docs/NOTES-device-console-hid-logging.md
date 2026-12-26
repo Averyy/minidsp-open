@@ -192,7 +192,7 @@ tools/restore_device_console_app.sh
   - so modification tokens are not passive runtime-state mirrors on this path; the controller explicitly rewrites them as part of its local-state/save model
 - The desktop daemon now mirrors that controller behavior for `/config` and measurement-mode preset-content writes by saving a fresh active-preset token before persisting shadow state.
 
-## FIR Tap Count Model (2026-04-10 RE)
+## FIR Tap Count Model
 
 Device Console does NOT read FIR tap count from hardware address `0x0054` (or any other
 parameter-space address). The hardware low-address tap-count slot reads back garbage on DSP100.
@@ -205,10 +205,6 @@ Actual model used by Device Console:
   - Response: 4-byte DSP message; tap count = `response.readUInt16BE(0x02)`
   - Example: `[0x04, 0x39, 0x08, 0x00]` → available taps = `0x0800 = 2048`
   - NOT called during startup/attach; only when FIR data is about to be written
-
-Note: the `[0x39, 0x08, 0x00]` bytes described in `docs/NOTES-cli-verification.md` section 6
-under "FirLoadStart" are the response bytes for this `GetNumFirTaps (0x39)` command. The old
-label "FirLoadStart" was the pre-identification name for what is now confirmed as `0x39`.
 
 ## Preset Change Notification (0xAB)
 
@@ -223,7 +219,7 @@ notification:
 
 Also: opcode `0xAA` = `ResetCompleted` (async notification after device reset via `0x03`)
 
-## Full Opcode Table (2026-04-10 RE — all confirmed or identified)
+## Full Opcode Table
 
 Commands confirmed on the physical 2x4 HD across live captures are marked with ★.
 The canonical fixture covers only the 13 request opcodes listed above; in particular,
@@ -274,3 +270,49 @@ Confirmed from "Initialize to default Settings" flash-save capture (2026-04-10):
 - Selector word encoding: `2 = active`, `1 = inactive`
 - Default values at addresses 6..13: `6=2, 7=1, 8=1, 9=1, 10=1, 11=2, 12=1, 13=1`
 - Routing gain at addresses 32..39: all `0.00000000` (float32 `0x00000000`, i.e. 0 dB)
+
+## Replies Device Console expects over TCP
+
+Device Console's TCP parser (in the extracted Electron JS) needs these exact
+logical replies for the preset-save path:
+
+| Request | Reply |
+|---------|-------|
+| `0x06` WriteFlashBlock | `[01]` |
+| `0x07` FinishFlashBlock | `[02, block_id]` |
+| `0x25` ChangePreset, mode `0x00` | `[01]` |
+| `0x25` ChangePreset, mode `0x01` or `0x02` | `[02, AB]` |
+
+`encode_device_console_tcp_response` in
+[protocol/src/packet.rs](../protocol/src/packet.rs) produces them for both
+bridges. Untrimmed write acknowledgements made the app fail with
+`Unexpected DSP command code 1`; the trimming rule is in
+[ref-compatibility.md](ref-compatibility.md).
+
+## DSP100 readback and write behaviour (physical 2x4 HD)
+
+Slot addresses and run-time behaviour not covered above. Command timing
+(preset switch, copy, reset, `FirLoadEnd`, the stale `0xFFA9` source payload) is
+in [ref-command-pacing.md](ref-command-pacing.md).
+
+Selector and low-address reads are not authoritative:
+
+- Routing status words `6..13` read back non-zero whether a route is on or off. A diff of the whole readable DSP space (`0..34959`) around one route toggle found no other mirror of the route, and the modification tokens at `0xFFC8` did not change.
+- FIR and compressor bypass status words read `1` or `3` for bypassed and `2` for enabled. This repo writes `3` to bypass and `2` to enable.
+- A direct `0x02` read got no usable reply: the request payload came back unframed, followed by garbage.
+- Short `ReadFloats` replies in the selector/status range are valid as typed words but meaningless as floats. Examples: `22..23` read `1, 1`; `24..25` read `2, 1`; `43` read `1`.
+- The FIR tap-count slot at word 84 (`0x0054`) reads `0` or garbage (`0x4A039901` seen).
+- Raw reads at PEQ addresses returned zeros, so PEQ coefficients and bypass come from controller shadow.
+
+Gains are quantized: a requested `-1.5 dB` channel gain read back as
+`-1.638082 dB`, and a `-3 dB` routing gain as about `-3.059 dB`. Compare with a
+tolerance, not for float equality.
+
+Compressor on output 1 (first output): threshold `0x800028`, ratio `0x80002a`,
+attack `0x80002c`, release `0x80002d`, status `0x800016`, matching
+`DSP100_OUTPUTS`. The default threshold is `-30 dBFS`, so a quiet test signal
+never triggers it; an audible test needs loud material or a lower threshold.
+
+FIR: DSP100 output FIR takes 2048 taps per channel. `FirLoadEnd (0x3B)` is
+answered by a bare `[01]` seconds after the packet; upstream minidsp-rs times out
+on it with the same unit.

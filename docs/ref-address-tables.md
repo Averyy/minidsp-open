@@ -27,7 +27,7 @@ Cross-verified against minidsp-rs address tables for DSP 100 (2x4 HD) — all ad
 | **113** | **Flex HT/HTx old FW** | **Yes** | **Partial (HTx only)** | **Implemented in minidsp-open for Flex HT and Flex HTx** |
 | **115** | **Flex HT/HTx new FW** | **Yes** | **No** | **Implemented in minidsp-open** |
 
-All 7 DSP structures are fully decoded and are implemented in `minidsp-open`. This file remains the canonical address reference; hardware verification status is tracked separately in `PROGRESS.md` and `docs/todo-checker.md`.
+All 7 DSP structures are fully decoded and are implemented in `minidsp-open`. This file remains the canonical address reference; hardware verification status is tracked separately in `PROGRESS.md`.
 
 ## DSP 110 — Flex Eight (2 in / 8 out, 96kHz, FIR on input)
 

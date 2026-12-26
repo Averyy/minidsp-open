@@ -21,13 +21,22 @@ First install, over USB, with the `-full.bin` from the latest release:
 uvx --from esptool==5.6.0 esptool --chip esp32s3 write-flash 0x0 minidsp-open-esp32-X.Y.Z-full.bin
 ```
 
-The board then starts a WiFi network called `miniDSP-Open-XXXXXX`. Join it and enter your WiFi details. Once it's connected it downloads the ezBEQ UI and catalogue, then serves them at `http://<board-ip>:5380` and as `minidsp-<serial>.local`. `/status` shows the board and MiniDSP, and has a rattle finder.
+The board then starts a WiFi network called `miniDSP-Open-XXXXXX`. Join it, pick your network on the page that opens and enter its password. Once it's connected it downloads the ezBEQ UI and catalogue, then serves them at `http://<board-ip>:5380` and as `minidsp-<serial>.local`. `/status` shows the board and MiniDSP, and has a rattle finder.
 
 Later firmware updates go over WiFi from `http://<board-ip>:5380/update`, and a build that can't get back on the network rolls back by itself. A board moving from ESP-IDF 5.4 to 6.x needs one more USB flash. See [docs/ref-firmware-updates.md](docs/ref-firmware-updates.md).
 
 ## Desktop CLI and daemon
 
 Download the archive for your platform and check it with `shasum -a 256 -c SHA256SUMS --ignore-missing`. Linux builds need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Raspberry Pi OS Bookworm and later) and the libudev and ALSA libraries. The macOS binaries aren't signed; if macOS blocks `minidsp`, run `xattr -d com.apple.quarantine minidsp`.
+
+On Linux, install the udev rule from the archive once, then replug the MiniDSP. Without it only root can open the device:
+
+```bash
+sudo cp 70-minidsp.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+The rule gives access to whoever is logged in at the machine. For a daemon that runs as a service, add `GROUP="plugdev", MODE="0660"` to each line and put the service's user in `plugdev`.
 
 ```bash
 minidsp                      # status

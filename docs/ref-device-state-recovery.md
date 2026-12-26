@@ -1,96 +1,59 @@
-# Device State Recovery
+# Device state recovery
 
-This document describes the stable first-pass recovery surfaces in
-`minidsp-open`.
+Two ways to get a MiniDSP back to a known state:
 
-It covers two related but distinct capabilities:
+- **Snapshots:** export every preset and the master settings to a file, and
+  restore it later.
+- **Reset to defaults:** rebuild presets from MiniDSP's own default images.
 
-- snapshot import/export for controller-side backup and restore
-- reset-to-defaults for rebuilding presets from the bundled official defaults
+## Snapshots
 
-## Snapshot Import / Export
+A snapshot is made by the controller. The hardware can't export a complete
+preset itself, so minidsp-open combines what it can read with what it knows.
 
-The snapshot feature is a controller-side backup/restore mechanism. It is not a
-claim that MiniDSP hardware can natively export complete authoritative preset
-files.
+The format is `DeviceSnapshot` in
+[protocol/src/snapshot.rs](../protocol/src/snapshot.rs), `formatVersion` 1. Both
+builds use the same capture, validation and restore plan.
 
-### Scope
+Each preset has a `slot`, `token`, `complete`, `provenance`, `completeness`,
+`shadow` and `firBlocks`. The file also holds the device identity, the master
+settings and notes.
 
-Current first-pass scope:
+### Where a preset's contents come from
 
-- desktop CLI `snapshot export` / `snapshot import`
-- desktop daemon HTTP snapshot export / import / learn
-- ESP32 HTTP snapshot export / import / learn
-- strict per-preset completeness / provenance reporting
-- exact-token restore where supported
-- FIR coefficient capture / replay for the verified 2x4 HD path
+In order of trust:
 
-Current proven paths:
+1. What this controller wrote, or read where reads are reliable.
+2. Device Console's own `setting*.xml` file on the same computer, if its token
+   matches the device's (desktop only). Crossovers, polarity and FIR filters are
+   included.
+3. The bundled default image, for a preset whose token is the recovery token.
 
-- raw desktop USB CLI round-trip
-- desktop daemon-backed destructive round-trip
-- ESP32 API-only round-trip backed by host-side verification through the TCP bridge
+Export refuses with 409 if any preset is incomplete. A stored preset stays
+trusted through preset switches, reloads, resets, reboots and reconnects. A
+failed or unacknowledged write, a preset copy, a raw flash write outside the
+modification tokens, or a restore that fails part way ends that trust.
+`snapshot learn` reads the device; a result it can't trust, such as mutes and
+routing on the 2x4 HD and Flex, is kept as an untrusted copy and never replaces a
+trusted preset.
 
-### Artifact Contract
+### What a restore does
 
-The shared artifact is `DeviceSnapshot` in:
+1. Check the file against the device: same serial number, model and DSP, a known
+   format, every value in range. A bad file gets 400 and an incomplete one 409,
+   with nothing written.
+2. Mute the device. It stays muted until the end.
+3. Write every preset in full, saved to flash, channel mutes last, then its token.
+4. Select the preset that was active and restore source, volume and Dirac.
+5. Read back and compare the active preset, source, volume, mute, Dirac and every
+   token. On models that report parameters reliably, also compare the active
+   preset's values. The 2x4 HD and Flex don't, so there the acknowledged writes
+   are the only evidence.
+6. Unmute, unless the snapshot was taken muted.
 
-- [minidsp/src/snapshot.rs](../minidsp/src/snapshot.rs#L13)
-- [app-esp32/src/snapshot.rs](../app-esp32/src/snapshot.rs#L14)
-
-The current schema version is `formatVersion = 1`.
-
-Top-level fields:
-
-- `formatVersion`
-- `capturedAt`
-- `tool`
-- `device`
-- `transport`
-- `master`
-- `presets`
-- `completeness`
-- `notes`
-
-Each preset snapshot records:
-
-- `slot`
-- `token`
-- `complete`
-- `provenance`
-- `completeness`
-- `shadow`
-- `firBlocks`
-
-Strict export must only succeed when the captured snapshot is complete for the
-supported surface of that device/profile.
-
-### Truth Rules
-
-The snapshot system uses the strongest truthful source available for each
-preset:
-
-- trusted controller shadow state
-- token-matched official Device Console `setting*.xml` cache, when available
-- bundled default preset image for recovery-token presets
-- live readback only where the repo can currently treat it as authoritative
-
-Important behavior:
-
-- strict export refuses incomplete presets
-- restore replays the saved preset/master state through our own control paths
-- restore preserves the exact preset token when the snapshot carries one
-- recovery-token presets may be exported from the bundled default preset image
-- trust in a stored preset survives preset switches, reloads, resets, reboots
-  and reconnects, which leave stored presets unchanged; a failed or
-  unacknowledged write, a preset copy, a raw flash write outside the
-  modification tokens, or a restore that fails part way revokes it
-- learn keeps a capture it can't trust (mute and routing reads on the 2x4 HD
-  and Flex) as an untrusted copy, so it no longer replaces a trusted one and the
-  default-image path still applies
-- on the ESP32, a restore that loses the MiniDSP to a stalled HID write resumes
-  once from the preset that failed, after the USB bus reset brings it back (see
-  [the stall bug](bug-usb-hid-write-stall.md))
+If a step fails, the device stays muted and the error says so. On the ESP32, a
+restore that loses the MiniDSP to a stalled HID write resumes once from the
+preset that failed (see [the stall bug](bug-usb-hid-write-stall.md)).
 
 ### Surfaces
 
@@ -111,101 +74,39 @@ ESP32 HTTP:
 - `POST /devices/0/snapshot`
 - `POST /devices/0/snapshot/learn`
 
-### Validation
+### Verified, and not
 
-The destructive validation workflow is documented in
-[docs/ref-live-validation.md](ref-live-validation.md#L1).
+Export, restore and `snapshot learn` round trips passed on a 2x4 HD in 2026-04
+over desktop USB, the desktop daemon and the ESP32. The restore described above
+is newer and has only run against a simulated device. No other model has been
+tried. The destructive test suite is described in
+[ref-live-validation.md](ref-live-validation.md).
 
-Current live sign-off:
+## Reset to defaults
 
-- attached MiniDSP 2x4 HD `912345`
-- raw desktop USB CLI round-trip
-- desktop daemon destructive restore
-- ESP32 API-only round-trip
-- final direct-daemon confirmation after the reset-defaults work, including
-  strict export, `snapshot learn`, destructive restore, and exact baseline
-  restoration
+Resets and recovers presets without Device Console.
 
-### Current Limits
+### Where the defaults come from
 
-These are real future follow-up items, not first-pass blockers:
+`protocol/build.rs` turns
+`protocol/assets/audio_firmware/{dsp}/DSP_default_parameters.xml`
+([README](../protocol/assets/audio_firmware/README.md)) into compact default
+images that both builds embed. Nothing is read from disk at run time. DSP 100,
+101, 105, 110, 111, 113 and 115 are covered, including the Dirac block where
+there is one. The older units under `third_party/legacy-configs/` aren't.
 
-- broader device-family rollout beyond the verified 2x4 HD path
-- Dirac-family truthfulness review and wider live verification
-- richer failure-path coverage and any future forced-import policy
-- optional UX additions like `snapshot inspect` or official-file export compatibility
-- any future controller-visible settings we decide belong in the snapshot schema
+### Routes
 
-## Reset To Defaults
-
-The goal of reset-to-defaults is to provide first-class preset reset/recovery
-flows through our own stack instead of depending on the official MiniDSP Device
-Console for normal recovery work.
-
-### Source Of Truth
-
-The checked-in modern SHARC reset corpus lives under:
-
-- [protocol/assets/audio_firmware](../protocol/assets/audio_firmware/README.md#L1)
-
-Build-time behavior:
-
-- `protocol/build.rs` reads
-  `protocol/assets/audio_firmware/{dsp}/DSP_default_parameters.xml`
-- it generates compact preset-value and bypass blobs into `OUT_DIR`
-- desktop and ESP32 binaries embed those generated blobs
-
-Runtime behavior:
-
-- the desktop binary does not load XML from disk
-- the ESP32 firmware does not load XML from disk
-- both targets consume the same embedded `DefaultPresetImage` assets from
-  `minidsp-protocol`
-
-### Supported Modern Families
-
-The shared reset-image generator currently covers every checked-in modern SHARC
-family in the protocol-owned XML corpus:
-
-- DSP `100`
-- DSP `101`
-- DSP `105`
-- DSP `110`
-- DSP `111`
-- DSP `113`
-- DSP `115`
-
-The implementation includes the XML-defined Dirac default block for the
-Dirac-capable families.
-
-### Implemented Operations
-
-Current user-visible operations:
-
-- reset the active preset to defaults
-- reset a specific preset slot to defaults
-- initialize all presets to defaults
-- manual reboot
-
-Read-only diagnostics used by the recovery flow:
-
-- modification tokens at `0xFFC8`
-- verify-program status at `0xFFA3`
-
-Current HTTP surfaces:
-
-- `POST /devices/{id}/preset/reset`
-- `POST /devices/{id}/preset/{preset}/reset`
-- `POST /devices/{id}/preset/reset-all`
+- `POST /devices/{id}/preset/reset`: the active preset
+- `POST /devices/{id}/preset/{preset}/reset`: one preset
+- `POST /devices/{id}/preset/reset-all`: every preset
 - `POST /devices/{id}/reboot`
-- `GET /devices/{id}/tokens`
-- `GET /devices/{id}/verify-program`
+- `GET /devices/{id}/tokens`: modification tokens at `0xFFC8`
+- `GET /devices/{id}/verify-program`: check status at `0xFFA3`
 
-ESP32 uses the equivalent `/devices/0/...` routes.
+### What the device is told
 
-### Device-Side Flow
-
-The shared recovery flow matches the verified device-side sequence:
+To reset one preset:
 
 1. switch to the target preset without reset when needed
 2. write preset-values flash block
@@ -214,7 +115,7 @@ The shared recovery flow matches the verified device-side sequence:
 5. write/update the preset modification token
 6. reload the same preset slot
 
-The initialize-all recovery flow:
+To reset all presets:
 
 1. switches to preset `1`
 2. rebuilds preset `1` from defaults
@@ -224,30 +125,8 @@ The initialize-all recovery flow:
 6. overwrites all preset tokens with `0xFEEF8FCF`
 7. reboots the device
 
-### Validation
+### Verified, and not
 
-Current live sign-off is on the attached MiniDSP 2x4 HD `912345`.
-
-Verified paths:
-
-- ESP32 bridge path on the flashed board
-- direct desktop daemon path on the same physical 2x4 HD
-- stock macOS Device Console reset/save flow through the ESP32 TCP bridge
-
-The desktop direct-daemon path has been re-proven for:
-
-- `POST /devices/0/reboot`
-- `POST /devices/0/preset/reset-all`
-- `POST /devices/0/preset/reset`
-- `POST /devices/0/preset/1/reset`
-
-with a final destructive pass restoring the exact pre-test baseline snapshot.
-
-### Current Limits
-
-These are real future follow-up items, not blockers for the completed
-first-pass scope:
-
-- live bench verification still exists only for the attached DSP `100` / 2x4 HD path
-- host-side official Device Console preset-file maintenance parity is still not implemented
-- legacy families from `third_party/legacy-configs/` use a separate source corpus and are out of scope for this modern XML-based reset path
+All four operations passed on a 2x4 HD in 2026-04, from the desktop daemon and
+the ESP32, and Device Console's own reset passed through the ESP32's TCP bridge.
+Only DSP 100 has been tested on hardware.

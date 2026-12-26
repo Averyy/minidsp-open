@@ -10,8 +10,84 @@ live in [PROGRESS.md](PROGRESS.md).
 
 ## Unreleased
 
+### Added
+
+- `POST /devices/{id}/config` accepts `"persist": true`, which saves the gains, delays and routes it writes with the preset, as filters and mutes already are. `GET /config` lists the supported options in `write_options`, so a client can tell whether a server knows it. Without it nothing changes.
+- `POST /devices/{id}/play` accepts `levelDbfs` (0 or below, default 0; `level_dbfs` also works) for the sweep and its markers. `POST /devices/{id}/play/stop` fades a running sweep out over about 30 ms and restores the source; `GET /play` then reports `stopped`.
+- `GET /devices/{id}` reports the DSP's sample rate and longest output delay in `dsp.sample_rate` and `dsp.max_output_delay_ms`. The object is left out for a model whose rate isn't known.
+- Pages served from a Tailscale address (`100.64.0.0/10`) may change settings.
+- Older SigmaStudio units: output delay on the 4x10 HD, 10x10 HD and NanoDigi, and crossovers and level meters on the miniSHARC. The addresses come from MiniDSP's own files; none of this has been tried on hardware.
+- The daemon notices a MiniDSP that is plugged in while it runs, and one that comes back keeps its number. It also starts without waiting for a configured network device that is switched off.
+- The daemon advertises `_minidsp._tcp` over mDNS besides `_http._tcp`.
+- ezBEQ's page on the board links to the board's status page.
+- `GET /firmware` on the board adds `uptimeSec` and `lastInvalidSlot`, so the update page can say that a new version was rolled back.
+- Linux release archives include a udev rule, so the daemon and CLI work without root.
+- `tools/flash-esp32.sh` and `tools/flash-esp32-with-site.sh` take the board password from `--password-file` or `MINIDSP_PASSWORD`, like `tools/ota-push.sh`.
+
+### Changed
+
+- The board's status, firmware, login and WiFi setup pages are redesigned, for phones first and in light and dark. The setup page lists the networks it can see.
+- Hosted ezBEQ is 2.13.5: better search ranking, no stale connection error after unlocking a phone, and entries compared by their TMDb id.
+- `POST /devices/{id}` and `master_status` in `/config` check everything first and never play louder on the way than before or after: mute comes first, unmute last, and a quieter volume is set before the preset or source changes, not after.
+- Every change made over HTTP runs to the end even if the client disconnects. A closed browser tab could stop a preset change, a mute restore or a volume change halfway.
+- `GET /openapi.json` is one shared description on both builds, with request bodies and error codes. The board's was missing several routes.
+- The TCP and WebSocket bridges answer every request: a command that can't be carried out gets the error byte Device Console expects (`00`), where it used to get silence or a closed connection.
+- Snapshot routes tell a wrong request from a failure: 400 for a snapshot of another model or with invalid content, 409 for an incomplete one or a device that is busy. They were all 500.
+- The daemon stops within 5 s of Ctrl-C or SIGTERM, fades out a running signal first and saves its state. A damaged state file is kept as `shadow-cache.corrupt.json` instead of being overwritten.
+- `minidsp` reports a daemon's error instead of trying the same device over USB. A `MINIDSP_INDEX` that isn't a number and a URL with an unknown scheme are errors, `probe -o json` prints `[]` when it finds nothing, `server --bind` beats the config file, and an empty `MINIDSP_PASSWORD` counts as unset.
+- `POST /devices/{id}/config` checks the whole request before it writes anything, finishes even if the client disconnects, and answers 409 while another write runs on the same device. Errors name the field, such as `outputs.2.peq.4.coeff: device busy`. A gain that isn't a number or is beyond 120 dB, and a FIR filter with too many taps, are refused with 400. A channel, band or preset the device doesn't have gets 400 on desktop too, where it was 500. A delay longer than the model can hold gets 400 instead of being shortened, and a setting the model doesn't have gets 501 instead of being skipped with a 200.
+- After a preset change, reload or reconnect, `GET /config` reports every value the device can't be asked for as `default`, including saved ones. A value written to working memory only is forgotten at that point, because the device has forgotten it too.
+- A snapshot restore mutes the device for its whole duration, rewrites every preset instead of skipping ones that look unchanged, and restores channel mutes last. If it fails, the device stays muted and the error says so. The check afterwards compares what the device itself reports; earlier versions compared the controller's own copy with itself.
+- Measurement mode only switches filters to bypass and back; it no longer rewrites coefficients. It refuses with 409 when it doesn't know the current bypass switches, when it is already on, or when another preset is active. Filters that are loaded or reset while it is on stay as they were written when it ends.
+- A FIR load that fails halfway leaves the device muted and says why, instead of unmuting a half-loaded filter.
+- An unplugged or silent device is retried for 10 s and then answers with an error, instead of holding requests indefinitely. Writes whose caller has given up aren't sent after a reconnect.
+- The board keeps answering while a long job runs. Snapshots, preset copies and resets, `/config`, playback start, ezBEQ loads and update checks moved to a worker; pages, `/status`, stop and firmware upload don't wait for it. While a long job holds the MiniDSP, changes, including volume and mute, get 409 at once.
+- `POST /devices/0/play/stop` works while `/play` is still preparing. That `/play` then answers 409 and no sound is played.
+- The board never forgets its WiFi because a connection failed. After ten minutes without the router it restarts and, if that doesn't help, opens its setup network with the old details kept, trying them again every five minutes while no phone is joined.
+- A catalogue update is downloaded completely before it replaces the installed one, so an interrupted update leaves the page and its data matching. An update that no longer matches the board's data answers 404 with `refreshStarted` instead of loading the wrong filters.
+- A catalogue check that fails while a bundle is installed is retried after 5 minutes instead of a day later.
+- If WiFi can't start at boot, the board restarts after 5 minutes to try again instead of staying offline until someone resets it.
+- `POST /devices/0/display` and `/dre` on the board check the whole request before writing, and refuse a wrong type with 400 instead of ignoring it.
+- An ezBEQ load that fails partway marks the slot `ERROR` and answers 500, instead of showing the title of filters that aren't there. Input gains set in ezBEQ are saved with the preset.
+- `/play` and `/rattle` are refused with 409 during a firmware update, and a restart waits up to 3 minutes for running work, such as a snapshot restore, to finish. New changes get 409 meanwhile.
+- WiFi names over 32 bytes and passwords outside 8 to 64 characters are refused on the setup page, with the reason.
+- Requests to the board with `Transfer-Encoding: chunked` get 411, and a body that ends early gets 400 instead of being used as it is.
+- The hosted page's files are cached by the browser for good and the catalogue is sent only when it has changed, which makes repeat visits much faster.
+- `tools/build-catalogue.py` builds everything from one upstream commit, replaces the output folder only when all checks pass, and fails when the optimised profile is unavailable (`--allow-authored-fallback` builds without it). Entries that can't be represented are skipped with a warning.
+- CI also tests on macOS and Windows and lints the firmware, and a release needs the full test suite to pass.
+
 ### Fixed
 
+- Switching a route on through `POST /config` or `minidsp input N routing M enable on` over USB answered with an error on a 2x4 HD although the route was on, and dropped the rest of the request. The device reads route switches back as the same value either way, so that check is gone.
+- Filter, gain, delay, polarity and bypass writes to the older SigmaStudio units (2x4, miniSHARC, 4x10 HD, 10x10 HD, NanoDigi, C-DSP) used the newer models' frame layout. They now match minidsp-rs. Not verified on hardware.
+- Delays on the 4x10 HD, NanoDigi and C-DSP 8x12 were half of what was asked because their sample rate was wrong, and several delay limits were wrong.
+- Input level meters on the DDRC-24, SHD and Flex Eight Dirac models.
+- A preset switch and a write sent at the same time could store the write in the old preset. Writes now wait until the switch has finished.
+- A preset changed on the device or its remote and changed back before anyone read the status went unnoticed, and `GET /config` kept reporting settings the device had lost.
+- With two 2x4 HDs on one computer, a unit that timed out once couldn't be reopened until the program was restarted.
+- Muting or changing the volume during a preset change waited up to 5 s for it to finish, and a mute could be refused as busy while many writes were queued.
+- A preset change on the remote during a snapshot restore sent the rest of one preset into another and still reported success. The restore now stops, and the device stays muted.
+- `GET /config` on the board gave a FIR filter's capacity as `active_taps` and marked it as read from the device. Asking for it also sent the command that starts a FIR upload.
+- A reset sent through the board's bridge without a reply made the board switch the MiniDSP's USB port off and on.
+- FIR coefficients uploaded through a bridge didn't mark the preset's snapshot as outdated.
+- After a USB reconnect the client could attach to a different MiniDSP when the units don't report a USB serial number, as the 2x4 HD doesn't seem to. It now checks the device's own serial.
+- An error reply while connecting could be taken for a device identity, and an error reply to a preset copy for success.
+- One device that had stopped answering could hold up requests for the others, and `POST /settings` until it came back.
+- Two volume steps sent at the same moment could count as one.
+- Desktop playback that lost its audio output never ended. It now fails after 3 s and restores the source.
+- Importing a preset from Device Console's files read only the first of a crossover's four filters, and dropped polarity and FIR filters.
+- Snapshots recorded every channel's polarity as normal, and `snapshot learn` could replace a trusted preset with an untrusted read.
+- Gains, volumes and filter coefficients that aren't numbers are refused before anything is sent.
+- The ESP32's TCP bridge stopped answering a client after one corrupt frame.
+- The desktop bridge acknowledged writes from clients that pad every request to 64 bytes with the echoed command, which MiniDSP's own software doesn't accept. They now get the same short acknowledgement as everyone else.
+- `GET /devices/0/tokens` on the board returned 16 separate bytes. It now returns the four preset tokens as numbers, as the desktop does.
+- `POST /devices/0/preset/4` and higher on the board answer 400 for an unknown preset instead of 405.
+- Leaving measurement mode on the ESP32 could write flat filters over ones the board had never read. It now only restores the bypass switches.
+- The ESP32 sent output polarity in the wrong byte order and didn't save it. Both builds now send the same command and check for the exact value.
+- The ESP32 could show one preset's saved filters for another after a restart.
+- A gap in the ESP32's audio stream went unnoticed. It now fails the run.
+- USB transfer errors on the ESP32 could leave a transfer pending on a closed connection, or mark a connected MiniDSP as gone. The connection now ends cleanly and is set up again, with the port switched off and on when needed.
+- A phone that went to sleep with ezBEQ open could block the board's live updates for everyone else.
 - The catalogue sync could fail with `HTTP Error 403: rate limit exceeded`, which left the GitHub Pages catalogue stale until a later run succeeded. The builder looks up the upstream catalogue commit's date through the GitHub REST API without a token, and every job on a GitHub-hosted runner's IP shares the anonymous limit of 60 requests an hour. The workflow now passes its `GITHUB_TOKEN`, and the builder sends it to `api.github.com` only. Local builds use `GITHUB_TOKEN` or `GH_TOKEN` when set.
 - If the builder couldn't fetch the upstream `version.txt`, it was meant to fall back to a content hash as the catalogue version. It then asked the API for a commit with that hash and crashed. It now stamps that case with the build time.
 - CI now runs the host tests for the catalogue builder, the live-validation harness and the ESP32 status page; they weren't run anywhere automatically. The status page test for fractional volumes had been failing since the maximum-volume ceiling made the start button reload `/settings` first. The test now answers that request and checks that nothing else is fetched and no loudness confirmation appears.
