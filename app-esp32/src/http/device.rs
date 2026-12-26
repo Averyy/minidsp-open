@@ -1,4 +1,5 @@
 use super::*;
+use crate::resume::Stopped;
 
 pub(super) fn register_master_routes(
     server: &mut EspHttpServer<'static>,
@@ -275,7 +276,8 @@ pub(super) fn register_config_routes(
                 Err(error) => return send_error(req, 400, &format!("invalid config: {error}")),
             };
             drop(body);
-            let steps = match config_api::plan(&request, dev.profile()) {
+            let profile = dev.profile().clone();
+            let steps = match config_api::plan(&request, &profile) {
                 Ok(steps) => steps,
                 Err(error) => {
                     let status = plan_status(error.kind);
@@ -283,8 +285,8 @@ pub(super) fn register_config_routes(
                 }
             };
 
-            match run_steps(&st, &audio, &dev, &steps, "config master_status update") {
-                Ok(_) => {
+            match write_config(&st, &audio, dev, &steps) {
+                Ok(()) => {
                     info!("POST /devices/0/config completed");
                     send_empty_200(req)
                 }
@@ -866,6 +868,92 @@ fn plan_status(kind: PlanErrorKind) -> u16 {
     }
 }
 
+/// A source change recovers by itself, and a FIR load that fails leaves the
+/// device muted on purpose. Requests with either aren't started over.
+fn write_config(
+    state: &SharedDeviceState,
+    audio: &usb_audio::SharedAudioState,
+    dev: Arc<DeviceState>,
+    steps: &[config_api::ConfigStep<'_>],
+) -> Result<(), Failure> {
+    let has = |wanted: fn(&ConfigOp<'_>) -> bool| steps.iter().any(|step| wanted(&step.op));
+    if has(|op| matches!(op, ConfigOp::Source(_) | ConfigOp::Fir { .. })) {
+        return run_steps(state, audio, &dev, steps, "config master_status update").map(|_| ());
+    }
+    let names_preset = has(|op| matches!(op, ConfigOp::Preset(_)));
+    let sets_level = |step: &config_api::ConfigStep<'_>| {
+        matches!(
+            step.op,
+            ConfigOp::Volume(_) | ConfigOp::LowerVolume(_) | ConfigOp::Mute(_)
+        )
+    };
+    let mut active = ActivePreset::of(&dev);
+    let mut levels_done = false;
+    let result = write_surviving_stall_if(
+        state,
+        dev,
+        "config write",
+        |stopped: &StoppedStep| !steps[stopped.at..].iter().any(sets_level),
+        |dev| {
+            if !names_preset {
+                active.confirm(dev).map_err(|error| StoppedStep {
+                    at: 0,
+                    failure: (usb_status(&error), error.to_string()),
+                })?;
+            }
+            let skip_levels = std::mem::replace(&mut levels_done, true);
+            let wanted = |step: &config_api::ConfigStep<'_>| !(skip_levels && sets_level(step));
+            execute_steps(dev, steps, wanted)
+        },
+    );
+    match result {
+        Ok(_) => Ok(()),
+        Err(Stopped::Busy) => Err((409, DEVICE_BUSY.into())),
+        Err(Stopped::Failed(_, stopped)) => Err(stopped.failure),
+    }
+}
+
+struct StoppedStep {
+    at: usize,
+    failure: Failure,
+}
+
+impl std::fmt::Display for StoppedStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.failure.1)
+    }
+}
+
+/// The caller holds the device operation guard and handles source changes.
+fn execute_steps(
+    dev: &DeviceState,
+    steps: &[config_api::ConfigStep<'_>],
+    wanted: impl Fn(&config_api::ConfigStep<'_>) -> bool,
+) -> Result<(), StoppedStep> {
+    let mut result = Ok(());
+    for (at, step) in steps.iter().enumerate().filter(|(_, step)| wanted(step)) {
+        match execute_config_step(dev, step.op) {
+            Ok(()) => {}
+            Err(error) if matches!(step.op, ConfigOp::Dirac(_)) && usb_status(&error) == 501 => {}
+            Err(error) => {
+                let failure = (usb_status(&error), format!("{}: {error}", step.path));
+                result = Err(StoppedStep { at, failure });
+                break;
+            }
+        }
+    }
+    let saves_filters = |step: &config_api::ConfigStep<'_>| {
+        matches!(
+            step.op,
+            ConfigOp::Biquad { .. } | ConfigOp::FilterBypass { .. }
+        )
+    };
+    if steps.iter().any(saves_filters) {
+        dev.persist_peq_shadow();
+    }
+    result
+}
+
 fn run_steps(
     state: &SharedDeviceState,
     audio: &usb_audio::SharedAudioState,
@@ -873,17 +961,11 @@ fn run_steps(
     steps: &[config_api::ConfigStep<'_>],
     context: &str,
 ) -> Result<Arc<DeviceState>, Failure> {
-    let saves_filters = steps.iter().any(|step| {
-        matches!(
-            step.op,
-            ConfigOp::Biquad { .. } | ConfigOp::FilterBypass { .. }
-        )
-    });
     let mut dev = dev.clone();
-    let mut steps = steps.iter().peekable();
-    while let Some(step) = steps.peek().copied() {
+    let mut rest = steps;
+    while let Some(step) = rest.first() {
         if let ConfigOp::Source(source) = step.op {
-            steps.next();
+            rest = &rest[1..];
             dev = set_source_with_audio_coordination(
                 state,
                 audio,
@@ -896,25 +978,16 @@ fn run_steps(
             .0;
             continue;
         }
+        let until_source = rest
+            .iter()
+            .position(|step| matches!(step.op, ConfigOp::Source(_)))
+            .unwrap_or(rest.len());
+        let (now, later) = rest.split_at(until_source);
         let _op = dev
             .begin_operation_with_wait(OPERATION_WAIT)
             .ok_or_else(|| (409, format!("{}: {DEVICE_BUSY}", step.path)))?;
-        let mut result = Ok(());
-        while let Some(step) = steps.next_if(|step| !matches!(step.op, ConfigOp::Source(_))) {
-            match execute_config_step(&dev, step.op) {
-                Err(error)
-                    if matches!(step.op, ConfigOp::Dirac(_)) && usb_status(&error) == 501 => {}
-                Err(error) => {
-                    result = Err((usb_status(&error), format!("{}: {error}", step.path)));
-                    break;
-                }
-                Ok(()) => {}
-            }
-        }
-        if saves_filters {
-            dev.persist_peq_shadow();
-        }
-        result?;
+        execute_steps(&dev, now, |_| true).map_err(|stopped| stopped.failure)?;
+        rest = later;
     }
     Ok(dev)
 }

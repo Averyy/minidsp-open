@@ -120,6 +120,7 @@ mod led;
 mod ota;
 mod playback_cleanup;
 mod psram;
+mod resume;
 mod service_input;
 mod settings;
 mod snapshot;

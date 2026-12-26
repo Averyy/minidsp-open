@@ -6,7 +6,8 @@ pub(super) fn register_snapshot_routes(
     state: &SharedDeviceState,
     audio_state: &usb_audio::SharedAudioState,
 ) -> Result<(), esp_idf_svc::sys::EspError> {
-    let reads: [(&str, Method, fn(&DeviceState) -> Reply); 2] = [
+    type Read = fn(&DeviceState) -> Reply;
+    let reads: [(&str, Method, Read); 2] = [
         ("/devices/0/snapshot", Method::Get, snapshot::export),
         ("/devices/0/snapshot/learn", Method::Post, snapshot::learn),
     ];

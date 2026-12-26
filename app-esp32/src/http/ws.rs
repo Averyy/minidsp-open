@@ -611,36 +611,31 @@ pub(super) fn register_ezbeq_ws(
             return Ok::<(), esp_idf_svc::sys::EspError>(());
         }
 
-        if let Some((ft, frame)) = ws_recv_frame(ws, "ezBEQ WS", 512)? {
-            match ft {
-                FrameType::Text(_) => {
-                    let msg = std::str::from_utf8(&frame)
-                        .unwrap_or("")
-                        .trim_end_matches('\0')
-                        .trim();
-                    if msg == "ping" {
-                        ws_send_logged(
-                            ws,
-                            "ezBEQ WS",
-                            FrameType::Text(false),
-                            br#"{"message":"Pong"}"#,
-                        )?;
-                    } else if msg == "load catalogue" {
-                        // The shim supplies the listing; metadata remains a server broadcast.
-                        let meta = refresh_catalogue_meta();
-                        ws_send_logged(ws, "ezBEQ WS", FrameType::Text(false), meta.as_bytes())?;
-                    } else if msg == "subscribe levels master" {
-                        let mut clients = active_ws.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(client) = clients
-                            .iter_mut()
-                            .find(|client| client.sender.session() == fd)
-                        {
-                            client.levels = true;
-                            client.needs_state = false;
-                        }
-                    }
+        if let Some((FrameType::Text(_), frame)) = ws_recv_frame(ws, "ezBEQ WS", 512)? {
+            let msg = std::str::from_utf8(&frame)
+                .unwrap_or("")
+                .trim_end_matches('\0')
+                .trim();
+            if msg == "ping" {
+                ws_send_logged(
+                    ws,
+                    "ezBEQ WS",
+                    FrameType::Text(false),
+                    br#"{"message":"Pong"}"#,
+                )?;
+            } else if msg == "load catalogue" {
+                // The shim supplies the listing; metadata remains a server broadcast.
+                let meta = refresh_catalogue_meta();
+                ws_send_logged(ws, "ezBEQ WS", FrameType::Text(false), meta.as_bytes())?;
+            } else if msg == "subscribe levels master" {
+                let mut clients = active_ws.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(client) = clients
+                    .iter_mut()
+                    .find(|client| client.sender.session() == fd)
+                {
+                    client.levels = true;
+                    client.needs_state = false;
                 }
-                _ => {}
             }
         }
         Ok(())

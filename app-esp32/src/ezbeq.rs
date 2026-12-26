@@ -9,7 +9,11 @@
 //! and a binary coefficient index, plus a sorted feed used for slot metadata.
 
 use crate::device::DeviceState;
-use crate::http::{read_request_body, usb_status, SharedDeviceState, OPERATION_WAIT};
+use crate::http::{
+    read_request_body, usb_status, write_surviving_stall, write_surviving_stall_if,
+    SharedDeviceState, StoppedWrite, OPERATION_WAIT,
+};
+use crate::resume::Stopped;
 use crate::service_input::{parse_digest_prefix, truncate_utf8};
 use crate::storage;
 use log::info;
@@ -685,8 +689,8 @@ pub fn device_state_json(device: &DeviceState, beq_state: &SharedEzBeqState) -> 
 }
 
 /// Sending stays with the WebSocket worker: detached sends wait for the httpd task.
-pub fn publish(device: &DeviceState, beq_state: &SharedEzBeqState) -> String {
-    let status = device.get_master_status().ok();
+pub fn publish(device: Option<&DeviceState>, beq_state: &SharedEzBeqState) -> String {
+    let status = device.and_then(|device| device.get_master_status().ok());
     let mut beq_state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
     let body = serde_json::to_string(&device_state_body(status, &beq_state)).unwrap_or_default();
     if beq_state.has_clients {
@@ -695,14 +699,38 @@ pub fn publish(device: &DeviceState, beq_state: &SharedEzBeqState) -> String {
     body
 }
 
-fn fail_slot(device: &DeviceState, beq_state: &SharedEzBeqState, slot_idx: usize) {
-    device.persist_peq_shadow();
+/// Answers for a slot write that didn't finish. Its filters are unknown then,
+/// unless the device was busy and nothing was written.
+fn send_stopped_slot<C: esp_idf_svc::http::server::Connection>(
+    beq: &SharedEzBeqState,
+    req: esp_idf_svc::http::server::Request<C>,
+    slot_idx: usize,
+    stopped: StoppedWrite<String>,
+) -> Result<(), C::Error> {
+    match stopped {
+        Stopped::Busy => send_beq_error(beq, req, 409, crate::http::DEVICE_BUSY),
+        Stopped::Failed(device, error) => {
+            fail_slots(device.as_deref(), beq, &[slot_idx]);
+            send_beq_error(beq, req, 500, &error)
+        }
+    }
+}
+
+fn fail_slots(device: Option<&DeviceState>, beq_state: &SharedEzBeqState, failed: &[usize]) {
+    let device = device.filter(|device| device.assert_connection_current().is_ok());
+    if let Some(device) = device {
+        if let Some(_op) = device.begin_operation_with_wait(OPERATION_WAIT) {
+            device.persist_peq_shadow();
+        }
+    }
     let mut state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = &mut state.slots[slot_idx];
-    slot.last = "ERROR".into();
-    slot.author = None;
-    slot.coefficients = None;
-    slot.profile = None;
+    for &slot_idx in failed {
+        let slot = &mut state.slots[slot_idx];
+        slot.last = "ERROR".into();
+        slot.author = None;
+        slot.coefficients = None;
+        slot.profile = None;
+    }
     drop(state);
     publish(device, beq_state);
 }
@@ -940,6 +968,28 @@ fn send_beq_error<C: esp_idf_svc::http::server::Connection>(
     crate::http::send_error(req, status, message)
 }
 
+struct PatchError {
+    in_slot: bool,
+    status: u16,
+    message: String,
+}
+
+impl PatchError {
+    fn new(status: u16, message: String) -> Self {
+        Self {
+            in_slot: false,
+            status,
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for PatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 fn send_refreshing<C: esp_idf_svc::http::server::Connection>(
     req: esp_idf_svc::http::server::Request<C>,
     nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition,
@@ -1087,27 +1137,24 @@ pub fn register_routes(
                 Err(e) if needs_refresh(&e) => return send_refreshing(req, &nvs, &e),
                 Err(e) => return send_beq_error(&beq, req, 400, &e),
             };
-            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
-                Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
-            };
-            let loaded = dev
-                .set_preset(slot_idx as u8)
-                .map_err(|e| format!("set_preset: {e}"))
-                .and_then(|()| write_filter(&dev, &filter));
-            if let Err(e) = loaded {
-                fail_slot(&dev, &beq, slot_idx);
-                return send_beq_error(&beq, req, 500, &e);
+            let loaded = write_surviving_stall(&st, dev, "BEQ load", |dev| {
+                dev.set_preset(slot_idx as u8)
+                    .map_err(|e| format!("set_preset: {e}"))?;
+                write_filter(dev, &filter)?;
+                dev.persist_peq_shadow();
+                let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
+                let slot = &mut beq_guard.slots[slot_idx];
+                set_provenance(slot, filter.optimised);
+                slot.last = filter.title.clone();
+                slot.author = Some(filter.author.clone());
+                beq_guard.activate(slot_idx);
+                drop(beq_guard);
+                Ok(publish(Some(dev), &beq))
+            });
+            match loaded {
+                Ok((_, body)) => send_json(req, 200, &body),
+                Err(stopped) => send_stopped_slot(&beq, req, slot_idx, stopped),
             }
-            dev.persist_peq_shadow();
-            let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-            set_provenance(&mut beq_guard.slots[slot_idx], filter.optimised);
-            beq_guard.slots[slot_idx].last = filter.title;
-            beq_guard.slots[slot_idx].author = Some(filter.author);
-            beq_guard.activate(slot_idx);
-            drop(beq_guard);
-            let body = publish(&dev, &beq);
-            send_json(req, 200, &body)
         })?;
     }
 
@@ -1126,25 +1173,21 @@ pub fn register_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
-            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
-                Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
-            };
-            let cleared = dev
-                .set_preset(slot_idx as u8)
-                .map_err(|e| format!("set_preset: {e}"))
-                .and_then(|()| clear_filter(&dev));
-            if let Err(e) = cleared {
-                fail_slot(&dev, &beq, slot_idx);
-                return send_beq_error(&beq, req, 500, &e);
+            let cleared = write_surviving_stall(&st, dev, "BEQ clear", |dev| {
+                dev.set_preset(slot_idx as u8)
+                    .map_err(|e| format!("set_preset: {e}"))?;
+                clear_filter(dev)?;
+                dev.persist_peq_shadow();
+                let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
+                clear_slot(&mut beq_guard.slots[slot_idx]);
+                beq_guard.activate(slot_idx);
+                drop(beq_guard);
+                Ok(publish(Some(dev), &beq))
+            });
+            match cleared {
+                Ok((_, body)) => send_json(req, 200, &body),
+                Err(stopped) => send_stopped_slot(&beq, req, slot_idx, stopped),
             }
-            dev.persist_peq_shadow();
-            let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-            clear_slot(&mut beq_guard.slots[slot_idx]);
-            beq_guard.activate(slot_idx);
-            drop(beq_guard);
-            let body = publish(&dev, &beq);
-            send_json(req, 200, &body)
         })?;
     }
 
@@ -1171,10 +1214,6 @@ pub fn register_routes(
                 Ok(v) => v,
                 Err(_) => return send_beq_error(&beq, req, 400, "invalid JSON"),
             };
-            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
-                Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
-            };
             if let Err(e) = validate_patch(&dev, &json) {
                 if needs_refresh(&e) {
                     crate::updater::trigger_background_refresh(
@@ -1185,48 +1224,72 @@ pub fn register_routes(
                 return send_beq_error(&beq, req, 400, &e);
             }
 
-            if let Some(vol) = json.get("masterVolume").and_then(|v| v.as_f64()) {
-                if let Err(e) = dev.set_volume_db(vol as f32) {
-                    return send_beq_error(&beq, req, usb_status(&e), &format!("set_volume: {e}"));
+            // Only the slots start over after a reconnect: someone may have
+            // turned the volume down or muted since.
+            let mut levels_done = false;
+            let mut unfinished = Vec::new();
+            let patched = write_surviving_stall_if(
+                &st,
+                dev,
+                "ezBEQ change",
+                |error: &PatchError| error.in_slot,
+                |dev| {
+                    if !levels_done {
+                        if let Some(db) = json.get("masterVolume").and_then(|v| v.as_f64()) {
+                            dev.set_volume_db(db as f32).map_err(|e| {
+                                PatchError::new(usb_status(&e), format!("set_volume: {e}"))
+                            })?;
+                        }
+                        if let Some(muted) = json.get("mute").and_then(|v| v.as_bool()) {
+                            dev.set_mute(muted).map_err(|e| {
+                                PatchError::new(usb_status(&e), format!("set_mute: {e}"))
+                            })?;
+                        }
+                        levels_done = true;
+                    }
+                    let slots = json.get("slots").and_then(|v| v.as_array());
+                    for slot in slots.into_iter().flatten() {
+                        let slot_idx = slot
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| "slot patch missing id".to_string())
+                            .and_then(parse_slot_index)
+                            .map_err(|e| PatchError::new(400, e))?;
+                        let steps = command_text::slot_steps(slot).unwrap(); // validated above
+                        if steps.is_empty() {
+                            continue;
+                        }
+                        // The WebSocket handlers on the web server's own task need this
+                        // lock, so it isn't held while the MiniDSP is being written.
+                        let mut updated =
+                            beq.lock().unwrap_or_else(|e| e.into_inner()).slots[slot_idx].clone();
+                        unfinished.push(slot_idx);
+                        let applied = apply_slot(dev, slot, &steps, slot_idx, &mut updated);
+                        let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
+                        beq_guard.slots[slot_idx] = updated;
+                        beq_guard.activate(slot_idx);
+                        drop(beq_guard);
+                        applied.map_err(|message| PatchError {
+                            in_slot: true,
+                            status: 500,
+                            message,
+                        })?;
+                        unfinished.retain(|&failed| failed != slot_idx);
+                    }
+                    dev.persist_peq_shadow();
+                    Ok(publish(Some(dev), &beq))
+                },
+            );
+            match patched {
+                Ok((_, body)) => send_json(req, 200, &body),
+                Err(Stopped::Busy) => send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
+                Err(Stopped::Failed(dev, error)) => {
+                    if !unfinished.is_empty() {
+                        fail_slots(dev.as_deref(), &beq, &unfinished);
+                    }
+                    send_beq_error(&beq, req, error.status, &error.message)
                 }
             }
-            if let Some(mute) = json.get("mute").and_then(|v| v.as_bool()) {
-                if let Err(e) = dev.set_mute(mute) {
-                    return send_beq_error(&beq, req, usb_status(&e), &format!("set_mute: {e}"));
-                }
-            }
-
-            let slots = json.get("slots").and_then(|v| v.as_array());
-            for slot in slots.into_iter().flatten() {
-                let Some(slot_id) = slot.get("id").and_then(|v| v.as_str()) else {
-                    return send_beq_error(&beq, req, 400, "slot patch missing id");
-                };
-                let slot_idx = match parse_slot_index(slot_id) {
-                    Ok(idx) => idx,
-                    Err(e) => return send_beq_error(&beq, req, 400, &e),
-                };
-                let steps = command_text::slot_steps(slot).unwrap(); // validated above
-                if steps.is_empty() {
-                    continue;
-                }
-                // The WebSocket handlers on the web server's own task need this
-                // lock, so it isn't held while the MiniDSP is being written.
-                let mut updated =
-                    beq.lock().unwrap_or_else(|e| e.into_inner()).slots[slot_idx].clone();
-                let applied = apply_slot(&dev, slot, &steps, slot_idx, &mut updated);
-                let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-                beq_guard.slots[slot_idx] = updated;
-                beq_guard.activate(slot_idx);
-                drop(beq_guard);
-                if let Err(e) = applied {
-                    fail_slot(&dev, &beq, slot_idx);
-                    return send_beq_error(&beq, req, 500, &e);
-                }
-            }
-
-            dev.persist_peq_shadow();
-            let body = publish(&dev, &beq);
-            send_json(req, 200, &body)
         })?;
     }
 
@@ -1298,46 +1361,39 @@ pub fn register_routes(
             if targets.is_empty() {
                 return send_beq_error(&beq, req, 400, "select at least one input or output channel");
             }
-            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
-                Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
-            };
-            let written = dev
-                .set_preset(slot_idx as u8)
-                .map_err(|e| format!("set_preset: {e}"))
-                .and_then(|()| {
-                    for bands in targets {
-                        for action in command_text::band_actions(&biquads, overwrite, bands.len()) {
-                            match action {
-                                command_text::BandAction::Write { index, coefficients } => dev
-                                    .write_biquad(bands[index].addr, &coefficients)
-                                    .and_then(|_| dev.bypass_filter(bands[index].addr, false)),
-                                command_text::BandAction::Bypass { index } => {
-                                    dev.bypass_filter(bands[index].addr, true)
-                                }
+            let written = write_surviving_stall(&st, dev, "coefficient upload", |dev| {
+                dev.set_preset(slot_idx as u8)
+                    .map_err(|e| format!("set_preset: {e}"))?;
+                for bands in &targets {
+                    for action in command_text::band_actions(&biquads, overwrite, bands.len()) {
+                        match action {
+                            command_text::BandAction::Write { index, coefficients } => dev
+                                .write_biquad(bands[index].addr, &coefficients)
+                                .and_then(|_| dev.bypass_filter(bands[index].addr, false)),
+                            command_text::BandAction::Bypass { index } => {
+                                dev.bypass_filter(bands[index].addr, true)
                             }
-                            .map_err(|e| format!("write biquad: {e}"))?;
                         }
+                        .map_err(|e| format!("write biquad: {e}"))?;
                     }
-                    Ok(())
-                });
-            if let Err(e) = written {
-                fail_slot(&dev, &beq, slot_idx);
-                return send_beq_error(&beq, req, 500, &e);
+                }
+                dev.persist_peq_shadow();
+                let mut guard = beq.lock().unwrap_or_else(|e| e.into_inner());
+                guard.activate(slot_idx);
+                if has_inputs {
+                    let slot = &mut guard.slots[slot_idx];
+                    slot.last = "CUSTOM".into();
+                    slot.author = None;
+                    slot.coefficients = Some("standard".into());
+                    slot.profile = None;
+                }
+                drop(guard);
+                Ok(publish(Some(dev), &beq))
+            });
+            match written {
+                Ok((_, body)) => send_json(req, 200, &body),
+                Err(stopped) => send_stopped_slot(&beq, req, slot_idx, stopped),
             }
-            dev.persist_peq_shadow();
-            let mut guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-            guard.activate(slot_idx);
-            if has_inputs {
-                let slot = &mut guard.slots[slot_idx];
-                slot.last = "CUSTOM".into();
-                slot.author = None;
-                slot.coefficients = Some("standard".into());
-                slot.profile = None;
-            }
-            drop(guard);
-            let body = publish(&dev, &beq);
-            send_json(req, 200, &body)
         })?;
     }
 
@@ -1366,7 +1422,7 @@ pub fn register_routes(
             let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
             beq_guard.activate(slot_idx);
             drop(beq_guard);
-            let body = publish(&dev, &beq);
+            let body = publish(Some(&dev), &beq);
             send_json(req, 200, &body)
         })?;
     }

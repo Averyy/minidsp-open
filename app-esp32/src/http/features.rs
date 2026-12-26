@@ -1,4 +1,5 @@
 use super::*;
+use crate::resume::Stopped;
 
 pub(super) const REBOOT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -243,7 +244,7 @@ pub(super) fn register_device_feature_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
-            reset_preset_to_defaults_response(req, &dev, &beq, None)
+            reset_preset_to_defaults_response(req, &st, dev, &beq, None)
         })?;
     }
 
@@ -263,7 +264,7 @@ pub(super) fn register_device_feature_routes(
                     Some(d) => d,
                     None => return send_json(req, 503, r#"{"error":"no device"}"#),
                 };
-                reset_preset_to_defaults_response(req, &dev, &beq, Some(preset))
+                reset_preset_to_defaults_response(req, &st, dev, &beq, Some(preset))
             })?;
         }
     }
@@ -285,8 +286,11 @@ pub(super) fn register_device_feature_routes(
             if !dev.supports_default_preset_reset() {
                 return send_error(req, 501, "default preset reset not supported");
             }
-            match dev.initialize_all_presets_to_defaults(true) {
-                Ok(()) => {
+            let reset = write_surviving_stall(&st, dev, "reset of all presets", |dev| {
+                dev.initialize_all_presets_to_defaults(true)
+            });
+            match reset {
+                Ok((dev, ())) => {
                     note_presets_changed(&beq, PresetChange::ResetAll);
                     match wait_for_rebooted_device(
                         &st,
@@ -301,7 +305,7 @@ pub(super) fn register_device_feature_routes(
                         Err(e) => send_error(req, 500, &e),
                     }
                 }
-                Err(e) => send_usb_error(req, &e),
+                Err(stopped) => send_stopped(req, &stopped),
             }
         })?;
     }
@@ -351,13 +355,19 @@ pub(super) fn register_device_feature_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
-            let _op = try_device_operation_or_409!(req, dev);
-            match dev.enter_measurement_mode() {
-                Ok(()) => {
-                    dev.persist_peq_shadow();
-                    send_json(req, 200, r#"{"status":"measurement_mode_active"}"#)
+            let mut begun = false;
+            let entered = write_surviving_stall(&st, dev, "measurement mode", |dev| {
+                if !begun {
+                    dev.begin_measurement()?;
+                    begun = true;
                 }
-                Err(e) => send_usb_error(req, &e),
+                dev.bypass_measured_filters()?;
+                dev.persist_peq_shadow();
+                Ok(())
+            });
+            match entered {
+                Ok(_) => send_json(req, 200, r#"{"status":"measurement_mode_active"}"#),
+                Err(stopped) => send_stopped(req, &stopped),
             }
         })?;
     }
@@ -379,16 +389,17 @@ pub(super) fn register_device_feature_routes(
                     Some(d) => d,
                     None => return send_json(req, 503, r#"{"error":"no device"}"#),
                 };
-                let _op = try_device_operation_or_409!(req, dev);
                 if !dev.is_measuring() {
                     return send_error(req, 404, "measurement mode is not active");
                 }
-                match dev.restore_measurement_mode() {
-                    Ok(()) => {
-                        dev.persist_peq_shadow();
-                        send_json(req, 200, r#"{"status":"measurement_mode_restored"}"#)
-                    }
-                    Err(e) => send_usb_error(req, &e),
+                let restored = write_surviving_stall(&st, dev, "end of measurement mode", |dev| {
+                    dev.restore_measurement_mode()?;
+                    dev.persist_peq_shadow();
+                    Ok(())
+                });
+                match restored {
+                    Ok(_) => send_json(req, 200, r#"{"status":"measurement_mode_restored"}"#),
+                    Err(stopped) => send_stopped(req, &stopped),
                 }
             },
         )?;
@@ -408,13 +419,16 @@ pub(super) fn register_device_feature_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
-            let _op = try_device_operation_or_409!(req, dev);
-            match dev.reset_all_peq_to_defaults() {
-                Ok(touched) => {
-                    dev.persist_peq_shadow();
-                    if let Ok(master) = dev.get_master_status() {
-                        note_presets_changed(&beq, PresetChange::Reset(master.preset.into()));
-                    }
+            let mut active = ActivePreset::of(&dev);
+            let reset = write_surviving_stall(&st, dev, "filter reset", |dev| {
+                let preset = active.confirm(dev)?;
+                let touched = dev.reset_all_peq_to_defaults()?;
+                dev.persist_peq_shadow();
+                Ok((preset, touched))
+            });
+            match reset {
+                Ok((dev, (preset, touched))) => {
+                    note_presets_changed(&beq, PresetChange::Reset(preset.into()));
                     let body = serde_json::to_string(&json!({
                         "status": "peq_reset",
                         "bands_reset": touched,
@@ -423,10 +437,7 @@ pub(super) fn register_device_feature_routes(
                     .unwrap_or_default();
                     send_json(req, 200, &body)
                 }
-                Err(e) if e.to_string().contains("unsupported") => {
-                    send_error(req, 501, "config read unsupported")
-                }
-                Err(e) => send_usb_error(req, &e),
+                Err(stopped) => send_stopped(req, &stopped),
             }
         })?;
     }
@@ -649,6 +660,93 @@ pub(super) fn wait_for_rebooted_device(
     }
 }
 
+pub(super) const PRESET_CHANGED: &str =
+    "the MiniDSP stopped answering and came back on another preset, so the rest wasn't written";
+
+pub(crate) type StoppedWrite<E> = Stopped<Arc<DeviceState>, E>;
+
+/// The preset a request means when it doesn't name one. It must still be the
+/// active one when the request starts over.
+pub(super) struct ActivePreset {
+    known: Option<u8>,
+    started: bool,
+}
+
+impl ActivePreset {
+    pub(super) fn of(dev: &DeviceState) -> Self {
+        Self {
+            known: dev.last_known_preset(),
+            started: false,
+        }
+    }
+
+    pub(super) fn confirm(&mut self, dev: &DeviceState) -> Result<u8, UsbHidError> {
+        let restarted = std::mem::replace(&mut self.started, true);
+        let preset = dev.get_master_status()?.preset;
+        if restarted && self.known != Some(preset) {
+            return Err(UsbHidError::Conflict(PRESET_CHANGED.into()));
+        }
+        self.known = Some(preset);
+        Ok(preset)
+    }
+}
+
+pub(crate) fn write_surviving_stall<T, E: std::fmt::Display>(
+    state: &SharedDeviceState,
+    dev: Arc<DeviceState>,
+    what: &str,
+    work: impl FnMut(&Arc<DeviceState>) -> Result<T, E>,
+) -> Result<(Arc<DeviceState>, T), StoppedWrite<E>> {
+    write_surviving_stall_if(state, dev, what, |_| true, work)
+}
+
+/// Holds the device operation guard while `work` runs, but not while the board
+/// waits for the MiniDSP to come back. `work` starts over then, so it must
+/// name its preset or check that it is still the same, and `repeatable` must
+/// refuse when that would write a volume or mute: someone may have turned the
+/// device down since.
+pub(crate) fn write_surviving_stall_if<T, E: std::fmt::Display>(
+    state: &SharedDeviceState,
+    dev: Arc<DeviceState>,
+    what: &str,
+    repeatable: impl FnOnce(&E) -> bool,
+    mut work: impl FnMut(&Arc<DeviceState>) -> Result<T, E>,
+) -> Result<(Arc<DeviceState>, T), StoppedWrite<E>> {
+    // Everything else that waited for the MiniDSP wants the guard too.
+    const GUARD_WAIT_AFTER_RECONNECT: Duration = Duration::from_secs(8);
+    let mut guard_wait = OPERATION_WAIT;
+    crate::resume::run(
+        dev,
+        |dev| {
+            let wait = std::mem::replace(&mut guard_wait, GUARD_WAIT_AFTER_RECONNECT);
+            let _op = dev.begin_operation_with_wait(wait)?;
+            Some(work(dev))
+        },
+        |dev, error| dev.assert_connection_current().is_err() && repeatable(error),
+        |dev, error| {
+            warn!("{what} stopped ({error}); starting over when the MiniDSP answers");
+            worker::refusing_requests(|| {
+                wait_for_rebooted_device(
+                    state,
+                    RebootedDevice::of(dev),
+                    crate::snapshot::RECOVERY_TIMEOUT,
+                )
+            })
+            .ok()
+        },
+    )
+}
+
+fn send_stopped<C: esp_idf_svc::http::server::Connection>(
+    req: esp_idf_svc::http::server::Request<C>,
+    stopped: &StoppedWrite<UsbHidError>,
+) -> Result<(), C::Error> {
+    match stopped {
+        Stopped::Busy => send_error(req, 409, DEVICE_BUSY),
+        Stopped::Failed(_, error) => send_usb_error(req, error),
+    }
+}
+
 pub(super) fn parse_bm_channel_path(uri: &str) -> Option<u8> {
     let parts = path_segments(uri);
     match parts.as_slice() {
@@ -667,7 +765,8 @@ pub(super) fn parse_bm_mixer_path(uri: &str) -> Option<(u8, u8)> {
 
 pub(super) fn reset_preset_to_defaults_response<C: esp_idf_svc::http::server::Connection>(
     req: esp_idf_svc::http::server::Request<C>,
-    dev: &Arc<DeviceState>,
+    state: &SharedDeviceState,
+    dev: Arc<DeviceState>,
     beq_state: &Option<crate::ezbeq::SharedEzBeqState>,
     preset: Option<u8>,
 ) -> Result<(), C::Error> {
@@ -675,13 +774,18 @@ pub(super) fn reset_preset_to_defaults_response<C: esp_idf_svc::http::server::Co
         return send_error(req, 501, "default preset reset not supported");
     }
 
-    let reset_result = match preset {
-        Some(preset) => dev.reset_preset_to_defaults(preset).map(|()| preset),
-        None => dev.reset_active_preset_to_defaults(),
-    };
+    let mut active = ActivePreset::of(&dev);
+    let reset = write_surviving_stall(state, dev, "preset reset", |dev| {
+        let slot = match preset {
+            Some(slot) => slot,
+            None => active.confirm(dev)?,
+        };
+        dev.reset_preset_to_defaults(slot)?;
+        Ok(slot)
+    });
 
-    match reset_result {
-        Ok(preset) => {
+    match reset {
+        Ok((_, preset)) => {
             note_presets_changed(beq_state, PresetChange::Reset(preset.into()));
             let body = serde_json::to_string(&json!({
                 "status": "preset_reset",
@@ -690,6 +794,6 @@ pub(super) fn reset_preset_to_defaults_response<C: esp_idf_svc::http::server::Co
             .unwrap_or_default();
             send_json(req, 200, &body)
         }
-        Err(e) => send_usb_error(req, &e),
+        Err(stopped) => send_stopped(req, &stopped),
     }
 }

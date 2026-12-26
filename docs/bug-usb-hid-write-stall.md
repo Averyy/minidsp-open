@@ -92,9 +92,20 @@ recovery relies on.
 6. The stall supervisor restarts the board if any endpoint halt still waits past
    30 s, from any task, as a last resort.
 
-Other long write paths don't resume yet: measurement mode, `preset/reset-all`,
-ezBEQ loads, and writes through the TCP bridge or `/config`. A stall there still
-fails that request, but the board recovers.
+7. ezBEQ loads, clears, slot edits and coefficient uploads, preset resets,
+   `peq/reset`, measurement mode and `POST /config` wait the same way, then start
+   over once from the beginning. Their filter, gain and route values are absolute,
+   so writing them twice is safe. Volume and mute are never written a second time,
+   because someone may have turned the device down since: a request whose volume or
+   mute wasn't set yet fails instead of starting over. A request that means the
+   active preset stops with 409 if the MiniDSP comes back on another one. During
+   the wait other changes get 409, or 503 on the short routes (`volume`, `display`,
+   `dre`, `bm`).
+
+These still fail on a stall, though the board recovers: `/config` with a source
+change or a FIR filter (a failed FIR load leaves the device muted on purpose),
+switching a slot without loading anything, preset copies, and writes through the
+TCP bridge.
 
 ## Testing the recovery
 
@@ -115,4 +126,5 @@ fails that request, but the board recovers.
   could hide it), it's the MiniDSP firmware and recovery is the best we can do.
 - Watch for `USB OUT accepted … after the 5s timeout`. If the MiniDSP comes back
   by itself within the grace period, a longer timeout alone avoids the bus reset.
-- Make the other long write paths resumable the same way if stalls show up there.
+- Try the restarts in step 7 on hardware with `/debug/usb/stall`. They are tested
+  only as far as the host tests reach.

@@ -98,7 +98,6 @@ const GAIN_VERIFY_TOLERANCE_DB: f32 = 0.2;
 const MASTER_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const RAW_COMMAND_QUIET: Duration = Duration::from_secs(2);
-const RESET_OPERATION_WAIT: Duration = Duration::from_secs(1);
 const IDENTITY_ATTEMPTS: u32 = 5;
 const IDENTITY_RETRY_DELAY: Duration = Duration::from_millis(200);
 const FLASH_BLOCK_PRESET_VALUES: u8 = 0x01;
@@ -2076,26 +2075,8 @@ impl DeviceState {
         self.default_preset_image().is_ok()
     }
 
-    pub fn reset_active_preset_to_defaults(&self) -> Result<u8, UsbHidError> {
-        let _guard = self
-            .begin_operation_with_wait(RESET_OPERATION_WAIT)
-            .ok_or_else(|| UsbHidError::Protocol("device busy".into()))?;
-        let preset = self.get_master_status()?.preset;
-        self.write_preset_defaults_locked()?;
-        let token = random_token_bytes()?;
-        self.save_preset_token_locked(preset, token)?;
-        self.set_config_with_verify(preset, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)?;
-        let snapshot = default_preset_shadow(self.profile(), self.default_preset_image()?);
-        self.store_preset_shadow_snapshot(preset, snapshot);
-        self.mark_snapshot_trusted(preset);
-        self.persist_peq_shadow();
-        Ok(preset)
-    }
-
+    /// The caller holds the device operation guard.
     pub fn reset_preset_to_defaults(&self, preset: u8) -> Result<(), UsbHidError> {
-        let _guard = self
-            .begin_operation_with_wait(RESET_OPERATION_WAIT)
-            .ok_or_else(|| UsbHidError::Protocol("device busy".into()))?;
         self.set_config_with_verify(preset, commands::PRESET_CHANGE_WITHOUT_RESET)?;
         self.write_preset_defaults_locked()?;
         let token = random_token_bytes()?;
@@ -2108,10 +2089,8 @@ impl DeviceState {
         Ok(())
     }
 
+    /// The caller holds the device operation guard.
     pub fn initialize_all_presets_to_defaults(&self, reboot: bool) -> Result<(), UsbHidError> {
-        let _guard = self
-            .begin_operation_with_wait(RESET_OPERATION_WAIT)
-            .ok_or_else(|| UsbHidError::Protocol("device busy".into()))?;
         self.set_config_with_verify(0, commands::PRESET_CHANGE_WITHOUT_RESET)?;
         self.write_preset_defaults_locked()?;
         self.save_preset_token_locked(0, RECOVERY_MODIFICATION_TOKEN)?;
@@ -2355,7 +2334,7 @@ impl DeviceState {
     /// Refused while a measurement is active, and when the current switches
     /// aren't known: the 2x4 HD can't be asked for them, and guessing would
     /// activate filters the user had switched off.
-    pub fn enter_measurement_mode(&self) -> Result<(), UsbHidError> {
+    pub fn begin_measurement(&self) -> Result<(), UsbHidError> {
         let table = self
             .profile
             .dsp_table
@@ -2399,27 +2378,25 @@ impl DeviceState {
         MEASUREMENTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                self.serial,
-                SavedPeqState {
-                    preset,
-                    bands: bands.clone(),
-                },
-            );
+            .insert(self.serial, SavedPeqState { preset, bands });
         if let Err(err) = self.persist_measurement() {
             self.end_measurement_if(|_| true);
             return Err(err);
         }
-        for &(addr, _) in &bands {
-            self.write_filter_bypass(addr, true)?;
-        }
-        info!("measurement mode: bypassed {} PEQ bands", bands.len());
         Ok(())
     }
 
-    /// Put back the bypass switches saved by `enter_measurement_mode`. They
-    /// stay saved until every write succeeded.
-    pub fn restore_measurement_mode(&self) -> Result<(), UsbHidError> {
+    /// The second half of entering measurement mode. It can be repeated.
+    pub fn bypass_measured_filters(&self) -> Result<(), UsbHidError> {
+        let saved = self.measurement_on_active_preset()?;
+        for &(addr, _) in &saved.bands {
+            self.write_filter_bypass(addr, true)?;
+        }
+        info!("measurement mode: bypassed {} PEQ bands", saved.bands.len());
+        Ok(())
+    }
+
+    fn measurement_on_active_preset(&self) -> Result<SavedPeqState, UsbHidError> {
         let saved = self
             .saved_measurement()
             .ok_or_else(|| UsbHidError::Conflict("measurement mode is not active".into()))?;
@@ -2430,6 +2407,13 @@ impl DeviceState {
                 saved.preset
             )));
         }
+        Ok(saved)
+    }
+
+    /// Put back the bypass switches saved by `begin_measurement`. They stay
+    /// saved until every write succeeded.
+    pub fn restore_measurement_mode(&self) -> Result<(), UsbHidError> {
+        let saved = self.measurement_on_active_preset()?;
         for &(addr, bypass) in &saved.bands {
             self.write_filter_bypass(addr, bypass)?;
         }
@@ -2578,6 +2562,11 @@ impl DeviceState {
     // to NVS closes that gap without adding any always-on flash wear — we
     // only write on explicit commit boundaries (full-config POST,
     // measurement-mode transitions).
+
+    /// The preset the last status answer or preset change named.
+    pub(crate) fn last_known_preset(&self) -> Option<u8> {
+        *self.active_preset.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Changes whenever the MiniDSP reloads a preset by itself.
     pub(crate) fn preset_reloads(&self) -> u32 {
@@ -2732,17 +2721,22 @@ impl DeviceState {
         loop {
             std::thread::sleep(VERIFY_POLL_DELAY);
             self.assert_connection_current()?;
-            if let Ok(status) = self.read_master_status_once(true) {
-                if status.preset == preset {
+            // The last read ends the session if it gets no answer, so callers
+            // see a lost connection and not a refused preset.
+            let last = Instant::now() >= deadline;
+            match self.read_master_status_once(!last) {
+                Ok(status) if status.preset == preset => {
                     self.update_active_preset(preset);
                     std::thread::sleep(POST_SET_CONFIG_SETTLE_DELAY);
                     return Ok(());
                 }
-            }
-            if Instant::now() >= deadline {
-                return Err(UsbHidError::Protocol(format!(
-                    "set_config did not persist (expected preset {preset})"
-                )));
+                Err(err) if last => return Err(err),
+                _ if last => {
+                    return Err(UsbHidError::Protocol(format!(
+                        "set_config did not persist (expected preset {preset})"
+                    )));
+                }
+                _ => {}
             }
         }
     }

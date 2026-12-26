@@ -96,6 +96,7 @@ use stream::*;
 use ws::*;
 
 pub(crate) use body::read_request_body;
+pub(crate) use features::{write_surviving_stall, write_surviving_stall_if, StoppedWrite};
 pub(crate) use respond::{reject_hid_during_playback, send_error, send_json, usb_status};
 pub(crate) use source_switch::tcp_bridge_command_with_audio_coordination;
 pub(crate) use worker::finish_requests;

@@ -29,6 +29,7 @@ static JOBS: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 static BLOCKING: AtomicU8 = AtomicU8::new(Kind::Short as u8);
 static CLOSED: AtomicBool = AtomicBool::new(false);
+static WAITING_FOR_DEVICE: AtomicBool = AtomicBool::new(false);
 
 /// Flash writes need an internal stack.
 pub(super) fn start_worker() {
@@ -65,6 +66,15 @@ pub(crate) fn finish_requests(deadline: Instant) {
     while PENDING.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Refuses new changes at once while `work` runs, however short its request
+/// was meant to be.
+pub(super) fn refusing_requests<T>(work: impl FnOnce() -> T) -> T {
+    WAITING_FOR_DEVICE.store(true, Ordering::Release);
+    let done = work();
+    WAITING_FOR_DEVICE.store(false, Ordering::Release);
+    done
 }
 
 pub(super) fn route_kind(method: u32, path: &str) -> Option<Kind> {
@@ -152,7 +162,10 @@ unsafe fn accept(
     if blocking == Kind::Playback as u8 {
         return Err((conflict, cr#"{"error":"device busy during playback"}"#));
     }
-    if blocking == Kind::Long as u8 || queued > MAX_QUEUED {
+    if blocking == Kind::Long as u8
+        || WAITING_FOR_DEVICE.load(Ordering::Acquire)
+        || queued > MAX_QUEUED
+    {
         return Err((conflict, cr#"{"error":"device busy"}"#));
     }
     let mut request = core::ptr::null_mut();

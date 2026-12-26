@@ -35,7 +35,7 @@ device is named.
 ### Device control and compatibility
 
 - [ ] Find out why the 2x4 HD sometimes stops answering during long write bursts from the ESP32 ([bug-usb-hid-write-stall.md](docs/bug-usb-hid-write-stall.md)). Next: long restores over direct USB from a computer, to tell which side causes it.
-- [ ] Resume other long ESP32 writes after such a stall, as a snapshot restore does: ezBEQ loads, `preset/reset-all`, measurement mode, `/config`, and writes through the TCP bridge. Today the request fails and the board recovers.
+- [ ] Try the restart of ezBEQ loads, resets, measurement mode and `/config` after such a stall on hardware. Preset copies, `/config` with a source change or FIR filter, and writes through the TCP bridge still fail, and the board recovers.
 - [ ] The remaining [manual hardware checks](docs/ref-live-validation.md#manual-hardware-checks), above all Device Console through both bridges, two devices at once, and models other than the 2x4 HD.
 - [ ] Older SigmaStudio units: the miniSHARC's sample rate (48 or 96 kHz) and the 10x10 HD's (48 kHz here, 96 in minidsp-rs) need a real unit. The DDRC-88BM's ninth mixer row and output mixer aren't exposed.
 - [ ] Identify HA-DSP, DDRC-22, DDRC-88 and C-DSP 8x12 DL on real units with `minidsp probe` ([identity notes](docs/NOTES-device-identity-and-dirac.md)).

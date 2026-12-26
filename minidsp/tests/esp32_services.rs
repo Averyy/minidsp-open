@@ -5,6 +5,8 @@ mod ezbeq_contract;
 #[path = "../../app-esp32/src/service_input.rs"]
 #[allow(dead_code)]
 mod input;
+#[path = "../../app-esp32/src/resume.rs"]
+mod resume;
 
 #[test]
 fn ezbeq_patch_commands_apply_controls_before_entry_and_activate_last() {
@@ -232,4 +234,34 @@ fn setup_page_escapes_broadcast_network_names() {
     assert!(page.contains("value=\"&quot;&gt;&lt;script&gt;x()&lt;/script&gt;\""));
     assert_eq!(page.matches("value=\"Home\"").count(), 1);
     assert!(page.find("value=\"Home\"") < page.find("value=\"&quot;"));
+}
+
+#[test]
+fn a_long_write_starts_over_once_when_the_device_comes_back() {
+    use resume::Stopped;
+    // Each device is the number of writes it takes before it stops answering.
+    let write = |first: usize, second: Option<usize>| {
+        let mut written = Vec::new();
+        let result = resume::run(
+            first,
+            |&device| {
+                written.push(device.min(4));
+                Some(if device >= 4 { Ok("done") } else { Err(device) })
+            },
+            |&device, _| device != 3,
+            |_, _| second,
+        );
+        (result, written)
+    };
+    assert_eq!(write(2, Some(9)), (Ok((9, "done")), vec![2, 4]));
+    assert_eq!(
+        write(2, Some(1)),
+        (Err(Stopped::Failed(Some(1), 1)), vec![2, 1])
+    );
+    assert_eq!(write(2, None), (Err(Stopped::Failed(None, 2)), vec![2]));
+    let refused_by_a_device_that_still_answers = write(3, Some(9));
+    assert_eq!(
+        refused_by_a_device_that_still_answers,
+        (Err(Stopped::Failed(Some(3), 3)), vec![3])
+    );
 }
