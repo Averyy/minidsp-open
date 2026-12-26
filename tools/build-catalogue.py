@@ -19,10 +19,20 @@ Downloads the beqcatalogue database.json and generates:
 The browser loads the slim catalogue through the board's same-origin
 `/database.json` endpoint. Summaries are fetched separately when online.
 
+Every upstream file is fetched from one commit: the head of beqcatalogue's
+master branch at the start of the build. docs/version.txt names the commit the
+database was generated from, which is the parent of the commit that holds that
+database, so it is a label only and is never used to fetch data.
+
+The bundle is built in a temporary sibling of DIR and swapped in after every
+check passes, so a failed build leaves DIR as it was. DIR must be new, empty or
+an earlier bundle; anything else in it is dropped by the swap.
+
 Usage:
-    uv run tools/build-catalogue.py [--output-dir DIR]
+    uv run tools/build-catalogue.py --output-dir DIR [--allow-authored-fallback]
 """
 
+import argparse
 import hashlib
 import gzip
 import json
@@ -32,24 +42,28 @@ import re
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import urllib.request
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-CATALOGUE_URL = "https://raw.githubusercontent.com/3ll3d00d/beqcatalogue/master/docs/database.json"
-VERSION_URL = "https://raw.githubusercontent.com/3ll3d00d/beqcatalogue/master/docs/version.txt"
+UPSTREAM_RAW_URL = "https://raw.githubusercontent.com/3ll3d00d/beqcatalogue/{sha}/"
+CATALOGUE_URL = UPSTREAM_RAW_URL + "docs/database.json"
+VERSION_URL = UPSTREAM_RAW_URL + "docs/version.txt"
 GITHUB_API_PREFIX = "https://api.github.com/"
 CATALOGUE_COMMIT_API_URL = GITHUB_API_PREFIX + "repos/3ll3d00d/beqcatalogue/commits/{sha}"
-UI_VERSION = "2.12.4"
-UI_WHEEL_SHA256 = "72873c702dbdcf0b55d00b63595d3580fc750cafc8e27c9f7d89efc5e5c66873"
+UI_VERSION = "2.13.5"
+UI_WHEEL_SHA256 = "59a5dcae7a33c760b136816bf968bc9b19c52ca43cf0480fff1e2881e523dd08"
 PYPI_JSON_URL = f"https://pypi.org/pypi/ezbeq/{UI_VERSION}/json"
-DEVICE_BASE_URL = "https://raw.githubusercontent.com/3ll3d00d/beqcatalogue/master/docs/devices/"
-CATALOGUE_LICENSE_URL = "https://raw.githubusercontent.com/3ll3d00d/beqcatalogue/master/LICENSE"
+DEVICE_BASE_URL = UPSTREAM_RAW_URL + "docs/devices/"
+CATALOGUE_LICENSE_URL = UPSTREAM_RAW_URL + "LICENSE"
 SHIM_PATH = Path(__file__).resolve().parent.parent / "app-esp32/static/ezbeq-shim.js"
 BUNDLE_BUDGET = 8_000_000
+MANIFEST_LIMIT = 8192
+LIMIT_WARNING_SHARE = 0.9
+MAX_BAD_ENTRY_SHARE = 0.01
+BUNDLE_MARKERS = ("manifest.json", "version.txt", "catalogue.bin")
 TWO_WEEKS = 14 * 24 * 60 * 60
 
 # Binary v3: header + sorted (digest prefix, absolute record offset) index.
@@ -76,6 +90,25 @@ def fetch_bytes(url: str, timeout: int = 15) -> bytes:
 
 def fetch_json(url: str, timeout: int = 15) -> dict:
     return json.loads(fetch_bytes(url, timeout=timeout))
+
+
+def warn(message: str):
+    prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else "  WARNING: "
+    print(prefix + message)
+
+
+def check_limit(label: str, size: int, limit: int):
+    if size > limit:
+        raise RuntimeError(f"{label} is {size:,} bytes, over the {limit:,} byte limit")
+    if size > limit * LIMIT_WARNING_SHARE:
+        warn(f"{label} is {size:,} bytes, {size / limit:.0%} of the {limit:,} byte limit")
+
+
+def resolve_upstream_commit() -> str:
+    sha = fetch_json(CATALOGUE_COMMIT_API_URL.format(sha="master"), timeout=30)["sha"]
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RuntimeError("unexpected upstream commit id")
+    return sha
 
 
 def iso_to_build_stamp(value: str) -> str:
@@ -124,8 +157,7 @@ def repo_build_stamp(output_dir: Path | None = None) -> str:
 
 
 def catalogue_build_stamp(version: str) -> str:
-    # version.txt names an upstream commit. When it could not be fetched, the
-    # version is a content hash with no commit date to look up.
+    # version.txt names an upstream commit; anything else has no commit date.
     if not re.fullmatch(r"[0-9a-f]{40}", version):
         return current_build_stamp()
     commit = fetch_json(CATALOGUE_COMMIT_API_URL.format(sha=version), timeout=15)
@@ -243,7 +275,7 @@ def build_browser_catalogue(entries: list[dict], *, slim: bool = True) -> bytes:
         item["formattedTitle"] = formatted_title(item)
         item["freshness"] = freshness(item, now)
         if slim:
-            # ezBEQ 2.12.4's UI never reads catalogue_url or underlying, and
+            # ezBEQ 2.13.5's UI never reads catalogue_url or underlying, and
             # digest is already preserved as id. Keep timestamps (What's New),
             # images, and all other display metadata. Summaries load online.
             for field in ("overview", "catalogue_url", "underlying", "digest"):
@@ -326,16 +358,17 @@ def freshness(entry: dict, now: float | None = None) -> str:
     return "Updated" if entry["updated_at"] >= cutoff else "Stale"
 
 
-def load_optimised() -> dict:
+def load_optimised(commit: str, allow_fallback: bool = False) -> dict:
     """Use only the published, hash-verified additive-feedback float32 profile."""
     try:
-        index = fetch_json(DEVICE_BASE_URL + "index.json", timeout=30)
+        base_url = DEVICE_BASE_URL.format(sha=commit)
+        index = fetch_json(base_url + "index.json", timeout=30)
         if index.get("schema_version") != 1:
             raise ValueError("unsupported device index schema")
         profile = next(p for p in index["profiles"] if p["id"] == "float32-96k")
         if (profile["rate"], profile["storage"], profile["transport"]) != (SAMPLE_RATE, "float32", "float32"):
             raise ValueError("device index profile mismatch")
-        raw = fetch_bytes(DEVICE_BASE_URL + profile["file"], timeout=120)
+        raw = fetch_bytes(base_url + profile["file"], timeout=120)
         if hashlib.sha256(raw).hexdigest() != profile["sha256"]:
             raise ValueError("device profile sha256 mismatch")
         data = json.loads(raw)
@@ -345,7 +378,11 @@ def load_optimised() -> dict:
             raise ValueError("device profile header mismatch")
         return data["entries"]
     except Exception as exc:
-        print(f"  WARNING: optimised profile unavailable, using authored coefficients: {exc}")
+        if not allow_fallback:
+            raise RuntimeError(
+                f"optimised profile unavailable: {exc} (--allow-authored-fallback builds without it)"
+            ) from exc
+        warn(f"optimised profile unavailable, using authored coefficients: {exc}")
         return {}
 
 
@@ -515,19 +552,76 @@ def inject_shim(ui_dir: Path):
 
 
 
-def main():
-    output_dir = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] == "--output-dir" else Path(".")
+def usable_entries(entries: list[dict], optimised: dict) -> tuple[list[dict], dict[str, bytes]]:
+    good, records, bad = [], {}, []
+    for entry in entries:
+        try:
+            listed = json.loads(build_browser_catalogue([entry]))
+            build_recent_changes(listed, 0)
+            build_filter_metadata([entry])
+            digest = entry_digest(entry)
+            bytes.fromhex(digest)
+            records[digest] = build_binary_record(entry, SAMPLE_RATE, optimised)
+            good.append(entry)
+        except Exception as exc:
+            bad.append(f"skipping entry '{entry.get('title', '?')}': {exc}")
+    summary = f"{len(bad)} of {len(entries)} catalogue entries could not be represented"
+    for message in bad[:20]:
+        warn(message)
+    if bad:
+        warn(summary)
+    if not good or len(bad) > len(entries) * MAX_BAD_ENTRY_SHARE:
+        raise RuntimeError(summary)
+    return good, records
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+
+def check_replaceable(output_dir: Path):
+    if not output_dir.exists():
+        return
+    if not output_dir.is_dir():
+        raise RuntimeError(f"--output-dir is not a directory: {output_dir}")
+    for needed in (Path.cwd().resolve(), Path(__file__).resolve()):
+        if needed == output_dir or output_dir in needed.parents:
+            raise RuntimeError(f"--output-dir must not contain the current directory or this script: {output_dir}")
+    if any(output_dir.iterdir()) and not all((output_dir / name).is_file() for name in BUNDLE_MARKERS):
+        raise RuntimeError(f"--output-dir is not empty and not an earlier bundle: {output_dir}")
+
+
+def publish(staging: Path, output_dir: Path):
+    umask = os.umask(0)
+    os.umask(umask)
+    staging.chmod(0o777 & ~umask)
+    if not output_dir.exists():
+        staging.rename(output_dir)
+        return
+    previous = staging.with_name(staging.name + ".previous")
+    output_dir.rename(previous)
+    try:
+        staging.rename(output_dir)
+    except BaseException:
+        previous.rename(output_dir)
+        raise
+    shutil.rmtree(previous, ignore_errors=True)
+
+
+def build(output_dir: Path, repo_stamp: str, allow_authored_fallback: bool):
+    commit = resolve_upstream_commit()
+    version = fetch_bytes(VERSION_URL.format(sha=commit), timeout=30).decode().strip()
+    if not version:
+        raise RuntimeError("upstream version.txt is empty")
+    print(f"  version: {version} (data from upstream commit {commit})")
 
     # Download catalogue
-    print(f"Downloading catalogue from {CATALOGUE_URL}...")
-    raw = fetch_bytes(CATALOGUE_URL, timeout=60)
+    catalogue_url = CATALOGUE_URL.format(sha=commit)
+    print(f"Downloading catalogue from {catalogue_url}...")
+    raw = fetch_bytes(catalogue_url, timeout=60)
     raw_entries = json.loads(raw)
     # Upstream catalogue merging keeps the first full digest. Repeated full
     # digests are legitimate; distinct full digests sharing a prefix are not.
     db = deduplicate_entries(raw_entries)
     print(f"  {len(db)} entries ({len(raw_entries) - len(db)} repeated digests omitted)")
+    optimised = load_optimised(commit, allow_authored_fallback)
+    db, records_by_digest = usable_entries(db, optimised)
 
     # Mirror the full upstream catalogue JSON to Pages for browser-side use.
     database_path = output_dir / "database.json"
@@ -596,30 +690,15 @@ def main():
     }
     print(f"  metadata files: {len(metadata_files)}")
 
-    # Download version
-    try:
-        version = fetch_bytes(VERSION_URL, timeout=10).decode().strip()
-    except Exception:
-        version = hashlib.sha256(raw).hexdigest()[:12]
-    print(f"  version: {version}")
-
     # Build binary biquad index (sorted by digest prefix for binary search)
     print("Building binary index...")
-    optimised = load_optimised()
     records = []
     optimised_count = 0
-    skipped = 0
     for entry in db:
         digest = entry_digest(entry)
-        try:
-            record = build_binary_record(entry, SAMPLE_RATE, optimised)
-            record += struct.pack("<I", metadata_offsets[digest])
-            optimised_count += bool(record[0] & 0x80)
-            records.append((bytes.fromhex(digest[:DIGEST_PREFIX_SIZE * 2]), record))
-        except Exception as e:
-            skipped += 1
-            if skipped <= 3:
-                print(f"  WARNING: skipping entry '{entry.get('title', '?')}': {e}")
+        record = records_by_digest[digest] + struct.pack("<I", metadata_offsets[digest])
+        optimised_count += bool(record[0] & 0x80)
+        records.append((bytes.fromhex(digest[:DIGEST_PREFIX_SIZE * 2]), record))
 
     # Sort by digest prefix for binary search
     records.sort(key=lambda r: r[0])
@@ -640,20 +719,16 @@ def main():
     bin_size = bin_path.stat().st_size
     print(f"  catalogue.bin: {bin_size:,} bytes ({bin_size/1024/1024:.1f}MB), {len(records)} entries")
     print(f"  optimised: {optimised_count}, authored fallback: {len(records) - optimised_count}")
-    if skipped:
-        raise RuntimeError(f"{skipped} catalogue entries could not be represented")
-
     # Download ezBEQ React UI from PyPI
     catalogue_stamp = catalogue_build_stamp(version)
-    repo_stamp = repo_build_stamp(output_dir)
     ui_version, ui_stamp, ui_files = download_ui(output_dir)
 
     # Carry upstream notices with every stored/hosted copy, served by the
     # generic static handler. The wheel's LICENSE was extracted above.
     license_dir = output_dir / "licenses"
-    (license_dir / "beqcatalogue-LICENSE.txt").write_bytes(fetch_bytes(CATALOGUE_LICENSE_URL))
+    (license_dir / "beqcatalogue-LICENSE.txt").write_bytes(fetch_bytes(CATALOGUE_LICENSE_URL.format(sha=commit)))
     (license_dir / "ATTRIBUTION.txt").write_text(
-        "ezBEQ UI 2.12.4 by Matt Khan (3ll3d00d): https://github.com/3ll3d00d/ezbeq\n"
+        f"ezBEQ UI {UI_VERSION} by Matt Khan (3ll3d00d): https://github.com/3ll3d00d/ezbeq\n"
         "BEQ catalogue and device profiles by Matt Khan and the BEQ community: "
         "https://github.com/3ll3d00d/beqcatalogue\n"
         "Upstream content is consumed as published; derived storage indexes and the "
@@ -706,8 +781,7 @@ def main():
     }
     manifest_path = output_dir / "manifest.json"
     manifest_text = json.dumps(manifest, separators=(",", ":")) + "\n"
-    if len(manifest_text.encode()) > 8192:
-        raise RuntimeError("manifest exceeds firmware's 8192-byte fetch limit")
+    check_limit("manifest.json", len(manifest_text.encode()), MANIFEST_LIMIT)
     manifest_path.write_text(manifest_text)
     print(f"  manifest.json: {len(files)} files, version {site_version}")
 
@@ -715,8 +789,27 @@ def main():
     for name, metadata in sorted(files.items()):
         print(f"  {name}: {metadata['size']:,} bytes")
     print(f"\nTotal: {total:,} bytes / {BUNDLE_BUDGET:,} byte budget")
-    if total > BUNDLE_BUDGET:
-        raise RuntimeError("ESP32 bundle exceeds 8.0 MB budget")
+    check_limit("ESP32 bundle", total, BUNDLE_BUDGET)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
+    parser.add_argument("--output-dir", type=Path, required=True,
+                        help="bundle directory: new, empty or an earlier bundle")
+    parser.add_argument("--allow-authored-fallback", action="store_true",
+                        help="build with authored coefficients if the optimised profile cannot be used")
+    args = parser.parse_args()
+    output_dir = args.output_dir.resolve()
+    check_replaceable(output_dir)
+    repo_stamp = repo_build_stamp(output_dir)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.staging-", dir=output_dir.parent))
+    try:
+        build(staging, repo_stamp, args.allow_authored_fallback)
+        publish(staging, output_dir)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -17,16 +17,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$ROOT_DIR/app-esp32"
 BOARD_URL=""
 PASSWORD_FILE=""
-AUTH_CONFIG=""
-TEMP_BIN=""
-CURL_AUTH=()
-# bash 3.2 (macOS) treats an empty "${CURL_AUTH[@]}" as unbound under set -u.
-board_curl() {
-  if ((${#CURL_AUTH[@]})); then curl "${CURL_AUTH[@]}" "$@"; else curl "$@"; fi
-}
+RUN_DIR=""
+# shellcheck source=tools/lib-board-auth.sh
+source "$ROOT_DIR/tools/lib-board-auth.sh"
 cleanup() {
-  [[ -z "$AUTH_CONFIG" ]] || rm -f "$AUTH_CONFIG"
-  [[ -z "$TEMP_BIN" ]] || rm -f "$TEMP_BIN"
+  [[ -z "$RUN_DIR" ]] || rm -rf "$RUN_DIR"
 }
 trap cleanup EXIT
 PROFILE="release"
@@ -54,28 +49,8 @@ done
 [[ -n "$BOARD_URL" ]] || { echo "--board is required" >&2; usage 1; }
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
 
-if [[ -n "$PASSWORD_FILE" || -n "${MINIDSP_PASSWORD+x}" ]]; then
-  AUTH_CONFIG="$(mktemp /tmp/minidsp-ota-auth.XXXXXX)"
-  chmod 600 "$AUTH_CONFIG"
-  uv run python - "$PASSWORD_FILE" "$AUTH_CONFIG" <<'PYAUTH'
-import base64, os, pathlib, sys
-try:
-    if sys.argv[1]:
-        password = pathlib.Path(sys.argv[1]).read_bytes().decode('utf-8')
-        if password.endswith('\n'):
-            password = password[:-1]
-            if password.endswith('\r'): password = password[:-1]
-    else:
-        password = os.environ['MINIDSP_PASSWORD']
-    if not 1 <= len(password.encode('utf-8')) <= 128:
-        raise ValueError('invalid password length')
-    header = base64.b64encode(('admin:' + password).encode()).decode()
-    pathlib.Path(sys.argv[2]).write_text('header = "Authorization: Basic ' + header + '"\n')
-except (OSError, UnicodeError, ValueError, KeyError):
-    sys.exit('could not load password (expected 1–128 UTF-8 bytes)')
-PYAUTH
-  CURL_AUTH=(--config "$AUTH_CONFIG")
-fi
+RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/minidsp-ota.XXXXXX")"
+board_auth_setup "$PASSWORD_FILE" "$RUN_DIR"
 
 before="$(board_curl -fsS --max-time 5 "$BOARD_URL/firmware")" || {
   code="$(board_curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BOARD_URL/firmware" || true)"
@@ -99,8 +74,7 @@ if [[ -z "$BIN" ]]; then
       "$ROOT_DIR/tools/esp-cargo" build
     fi
   fi
-  BIN="$(mktemp /tmp/minidsp-ota.XXXXXX.bin)"
-  TEMP_BIN="$BIN"
+  BIN="$RUN_DIR/app.bin"
   "$ROOT_DIR/tools/esptool" --chip esp32s3 elf2image \
     "$APP_DIR/target/xtensa-esp32s3-espidf/$PROFILE/minidsp-esp32" -o "$BIN" >/dev/null
 fi

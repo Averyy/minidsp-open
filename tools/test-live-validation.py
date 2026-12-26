@@ -47,11 +47,9 @@ class FakeDevice:
         self.playing = False
         self.hold_snapshot = False
         self.broken_guard = False
-        self.serialized = False
-        self.admit_snapshot_probe = False
-        self.server_lock = threading.Lock()
-        self.queue_lock = threading.Lock()
-        self.queued_requests = 0
+        self.board = False
+        self.queued_board = False
+        self.playback_stopped = False
         self.busy = threading.Event()
         self.release = threading.Event()
         self.mutations = 0
@@ -68,8 +66,6 @@ class FakeDevice:
         self.firmware = {"version": "0.1.0", "build": "fake", "runningSlot": "ota_0", "slotState": "valid"}
         self.config_post_status = 200
         self.snapshot_client_delay = 0.0
-        # A concurrent board keeps capturing after it answers other requests.
-        self.capture_after_release = 0.0
 
     def response(self, status, data):
         return live.HttpResponse(status, {"Content-Type": "application/json"}, json.dumps(data).encode())
@@ -80,16 +76,9 @@ class FakeDevice:
         self.calls.append((method, path, payload))
         if self.password_protected:
             return self.response(401, {"error": "password required"})
-        if self.serialized and self.busy.is_set():
-            with self.queue_lock:
-                self.queued_requests += 1
-                if self.queued_requests == 3:
-                    self.release.set()
-        with self.server_lock if self.serialized else contextlib.nullcontext():
-            response = self.handle_request(method, path, payload)
-            # Headers leave before a serialized server takes the next request.
-            if timings is not None:
-                timings["headersAt"] = time.monotonic()
+        response = self.handle_request(method, path, payload)
+        if timings is not None:
+            timings["headersAt"] = time.monotonic()
         if path.endswith("/snapshot"):
             # A slow snapshot client: body read/decoding after the headers.
             time.sleep(self.snapshot_client_delay)
@@ -103,25 +92,38 @@ class FakeDevice:
         if path == "/devices":
             return self.response(200, [{"url": "/devices/0", "version": {"serial": self.identity_serial, "hw_id": 10, "dsp_version": 100}}])
         if path.endswith("/snapshot"):
-            if self.hold_snapshot:
+            if self.busy.is_set() and not self.broken_guard:
+                return self.response(409, {"error": "device busy"})
+            if self.hold_snapshot and not self.busy.is_set():
                 self.busy.set()
-                if not self.release.wait(2):
+                if not self.release.wait(4):
                     raise AssertionError("test did not release fake snapshot operation")
-                time.sleep(self.capture_after_release)
                 self.busy.clear()
             if method == "POST":
+                if payload["device"]["hwId"] != 10:
+                    return self.response(400, {"error": "snapshot hw_id does not match"})
+                if not payload["completeness"]["strict"]:
+                    return self.response(409, {"error": "snapshot is incomplete"})
                 if self.reject_restore:
                     return self.response(500, {"error": "fake restore failed"})
                 self.state = copy.deepcopy(payload)
                 self.state["master"]["volume"] = self.clamp_volume(self.state["master"]["volume"])
             return self.response(self.snapshot_status, self.state)
-        if self.busy.is_set():
+        if self.busy.is_set() and not (self.board and path == "/firmware"):
+            if self.queued_board:
+                # Answers only once the snapshot response has gone out.
+                self.release.set()
+                time.sleep(0.6)
+                return self.response(409, {"error": "device busy"})
             if method == "POST":
                 self.mutations += 1
-                if self.mutations == 2 or self.broken_guard:
+                if not self.board and (self.mutations == 2 or self.broken_guard):
                     self.release.set()
                 return self.response(200 if self.broken_guard else 409, {"error": "device busy"})
-            return self.response(200 if self.admit_snapshot_probe else 409, {"error": "device busy"})
+            if self.board:
+                # The status probe is the harness's last concurrent request.
+                self.release.set()
+            return self.response(409, {"error": "device busy"})
         if path == "/settings":
             if method == "POST":
                 self.settings = dict(payload)
@@ -145,13 +147,20 @@ class FakeDevice:
             self.playing = True
             self.rattle_last = {"state": "playing"}
             return self.response(200, self.rattle_last)
+        if path.endswith("/play/stop"):
+            if not self.playback_polls_remaining:
+                return self.response(409, {"error": "no /play signal is running"})
+            self.playback_polls_remaining = 0
+            self.playback_stopped = True
+            return self.response(200, {"playing": True})
         if path.endswith("/play"):
             if method == "GET":
                 playing = self.playing or self.playback_polls_remaining > 0
                 if self.playback_polls_remaining:
                     self.playback_polls_remaining -= 1
                 elif self.playback_last is not None:
-                    self.playback_last.update({"state": self.playback_terminal_state, **self.playback_errors})
+                    state = "stopped" if self.playback_stopped else self.playback_terminal_state
+                    self.playback_last.update({"state": state, **self.playback_errors})
                 return self.response(200, {"playing": playing, "last": self.playback_last})
             if payload and "tailToneBurst" in payload:
                 return self.response(400, {"error": "legacy field"})
@@ -160,6 +169,7 @@ class FakeDevice:
             result = {"startedAtUs": 10, "sweepOffsetSamples": 20, "toneBurstOffsetSamples": 0,
                       "totalSamples": 100, "sampleRate": 100}
             self.playback_last = {**result, "state": "playing"}
+            self.playback_stopped = False
             self.playback_polls_remaining = self.playback_polls
             return self.response(200, result)
         if path == "/sync":
@@ -182,7 +192,7 @@ class FakeDevice:
         if path == "/api/2/devices":
             return self.response(200, {"master": {"slots": [{"id": "1", "last": "Empty"}]}})
         if path == "/api/1/devices/master/commands" and method == "PUT":
-            # The ezBEQ 2.12.4 upload shape the board accepts.
+            # The ezBEQ upload shape the board accepts.
             valid = (payload.get("commandType") == "bq" and isinstance(payload.get("commands"), str)
                      and payload.get("slot") in ("1", "2", "3", "4") and isinstance(payload.get("overwrite"), bool)
                      and isinstance(payload.get("inputs"), list) and isinstance(payload.get("outputs"), list)
@@ -391,7 +401,8 @@ class LiveValidationTests(unittest.TestCase):
         self.assertEqual([r["checkpoint"] for r in harness.manual_checkpoints], ["audio-sweep", "audio-marker", "audio-combined"])
         self.assertEqual(self.device.state["master"]["volume"], -40)
         self.assertEqual(harness.failures, 0)
-        self.assertEqual(self.device.playback_last["state"], "completed")
+        # The last run is the /play/stop check.
+        self.assertEqual(self.device.playback_last["state"], "stopped")
         self.assertGreaterEqual(sum(m == "GET" and p.endswith("/play") for m, p, _ in self.device.calls), 6)
         self.assertEqual(sum(m == "GET" and p == "/settings" for m, p, _ in self.device.calls), 1)
 
@@ -422,7 +433,7 @@ class LiveValidationTests(unittest.TestCase):
                 with patch.object(live.time, "sleep"):
                     live.run_playback_suite(harness, target)
                 failures = [r for r in harness.results if r.status == "FAIL"]
-                self.assertEqual(len(failures), 3)
+                self.assertEqual(len(failures), 4)
                 self.assertTrue(all(next(iter(errors.values())) in r.detail for r in failures))
                 self.assertEqual(harness.manual_checkpoints, [])
                 self.assertEqual(self.device.state["master"]["volume"], -18)
@@ -688,37 +699,34 @@ class LiveValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(live.StepFailed, "busy window not observed"):
             live.assert_snapshot_busy(harness, target, artifacts, "GET")
 
-    def test_snapshot_serialization_assertions_export_and_import_record_completion_order(self):
+    def test_board_concurrency_export_and_import_require_409_while_the_snapshot_runs(self):
         harness, target = self.harness("--allow-destructive", kind="esp32")
         artifacts = live.start_destructive_snapshot_guard(harness, target, self.root)
-        self.device.serialized = True
+        self.device.board = True
         self.device.hold_snapshot = True
         for method in ("GET", "POST"):
             with self.subTest(method=method):
                 self.device.release.clear()
-                self.device.queued_requests = 0
-                self.assertIn("after snapshot response", live.assert_snapshot_busy(harness, target, artifacts, method))
+                self.assertIn("got 409", live.assert_snapshot_busy(harness, target, artifacts, method))
                 evidence = json.loads((artifacts.root / f"snapshot-busy-{method.lower()}.json").read_text())
-                self.assertEqual(evidence["concurrencyModel"], "serialized")
-                self.assertFalse(evidence["busyObserved"])
+                self.assertEqual(evidence["concurrencyModel"], "worker-409")
                 self.assertFalse(evidence["timedOut"])
                 self.assertEqual(evidence["snapshot"], snapshot())
-                self.assertEqual(self.device.queued_requests, 3)
                 self.assertEqual(len(evidence["mutations"]), 2)
-                for request in [evidence["probe"], *evidence["mutations"]]:
-                    self.assertEqual(request["status"], 200)
-                    self.assertLess(request["startedAt"], evidence["snapshotCompletedAt"])
-                    self.assertGreaterEqual(request["completedAt"], evidence["snapshotHeadersAt"])
+                for request in [evidence["secondSnapshot"], *evidence["mutations"]]:
+                    self.assertEqual(request["status"], 409)
+                    self.assertLess(request["completedAt"], evidence["snapshotHeadersAt"])
+                self.assertEqual(evidence["firmware"]["status"], 200)
 
     def test_a_cached_get_snapshot_skips_but_an_unproven_post_still_fails(self):
         harness, target = self.harness("--allow-destructive", kind="esp32")
         artifacts = live.start_destructive_snapshot_guard(harness, target, self.root)
-        self.device.serialized = True
+        self.device.board = True
         harness.run_step("esp32-snapshot", "GET snapshot concurrent mutations",
                          lambda: live.assert_snapshot_busy(harness, target, artifacts, "GET"), hard_stop=True)
         self.assertEqual(harness.results[-1].status, "SKIP")
-        self.assertIn("POST restore checks serialization", harness.results[-1].detail)
-        with self.assertRaisesRegex(live.StepFailed, "serialization coverage is unproven"):
+        self.assertIn("POST restore checks concurrency", harness.results[-1].detail)
+        with self.assertRaisesRegex(live.StepFailed, "concurrency coverage is unproven"):
             live.assert_snapshot_busy(harness, target, artifacts, "POST")
 
     def test_snapshot_comparison_ignores_provenance_but_not_values(self):
@@ -732,20 +740,6 @@ class LiveValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(live.StepFailed, "presets"):
             live.assert_snapshot_equal(expected, changed)
 
-    def test_snapshot_serialization_tolerates_a_slow_snapshot_client(self):
-        harness, target = self.harness("--allow-destructive", kind="esp32")
-        artifacts = live.start_destructive_snapshot_guard(harness, target, self.root)
-        self.device.serialized = True
-        self.device.hold_snapshot = True
-        self.device.snapshot_client_delay = 0.5
-        self.device.release.clear()
-        self.device.queued_requests = 0
-        self.assertIn("after snapshot response", live.assert_snapshot_busy(harness, target, artifacts, "GET"))
-        evidence = json.loads((artifacts.root / "snapshot-busy-get.json").read_text())
-        # The queued requests finished while the snapshot client was still decoding.
-        self.assertTrue(any(r["completedAt"] < evidence["snapshotCompletedAt"]
-                            for r in [evidence["probe"], *evidence["mutations"]]))
-
     def test_volume_above_the_ceiling_is_left_alone(self):
         self.device.settings = {"maxVolumeDb": -30.0}
         self.device.state["master"]["volume"] = -18.0
@@ -757,29 +751,109 @@ class LiveValidationTests(unittest.TestCase):
                 self.fail("audio must not start")
         self.assertFalse([c for c in self.device.calls if c[0] == "POST" and c[1] == "/devices/0"])
 
-    def test_snapshot_serialization_rejects_early_completion_errors_and_changed_snapshot(self):
-        for failure in ("early", "error", "changed", "incomplete"):
+    def test_board_concurrency_rejects_admitted_or_queued_requests_and_changed_snapshot(self):
+        for failure, expected in (("admitted", "expected 409, got 200"), ("queued", "waited for the snapshot"),
+                                  ("changed", "did not match baseline"), ("incomplete", "strict snapshot incomplete")):
             with self.subTest(failure=failure):
                 self.device.hold_snapshot = False
                 self.device.state = snapshot()
                 harness, target = self.harness("--allow-destructive", kind="esp32")
                 artifacts = live.start_destructive_snapshot_guard(harness, target, self.root)
                 self.device.release.clear()
-                self.device.queued_requests = self.device.mutations = 0
+                self.device.mutations = 0
                 self.device.hold_snapshot = True
-                self.device.serialized = failure != "early"
-                self.device.broken_guard = self.device.admit_snapshot_probe = failure == "early"
-                self.device.capture_after_release = 1.0 if failure == "early" else 0.0
-                self.device.config_post_status = 500 if failure == "error" else 200
+                self.device.board = True
+                self.device.broken_guard = failure == "admitted"
+                self.device.queued_board = failure == "queued"
                 if failure == "changed":
                     self.device.state["master"]["volume"] = -19
                 elif failure == "incomplete":
                     self.device.state["completeness"]["strict"] = False
-                expected = {"early": "completed before snapshot response", "error": "serialized request failed",
-                            "changed": "did not match baseline", "incomplete": "strict snapshot incomplete"}[failure]
                 with self.assertRaisesRegex(live.StepFailed, expected):
                     live.assert_snapshot_busy(harness, target, artifacts, "GET")
                 self.assertTrue((artifacts.root / "snapshot-busy-get.json").exists())
+
+    def config_device(self, *, persists=True, refuses=True):
+        """A config route with working and saved gains, as a preset change sees them."""
+        device = self.device
+        saved = {"gain": 0.0}
+        live_gain = {"gain": 0.0}
+        original = device.handle_request
+
+        def handle(method, path, payload):
+            if path == "/devices/0/config":
+                if method == "GET":
+                    return device.response(200, {"write_options": ["persist"], "inputs": [],
+                                                 "outputs": [{"index": 0, "gain": live_gain["gain"]}]})
+                outputs = payload.get("outputs", [])
+                if refuses and any(row["index"] == 200 or "peq" in row for row in outputs):
+                    field = "outputs.0.peq.200.coeff" if "peq" in outputs[0] else "outputs.200"
+                    return device.response(400, {"error": f"{field}: not available on this device"})
+                if "gain" in outputs[0]:
+                    live_gain["gain"] = outputs[0]["gain"]
+                    if persists and payload.get("persist"):
+                        saved["gain"] = outputs[0]["gain"]
+                return device.response(200, {})
+            if path == "/devices/0" and method == "POST" and payload.get("preset") == 200:
+                return device.response(400, {"error": "master_status.preset: 200 is not below 4"})
+            if path.startswith("/devices/0/preset/"):
+                device.state["master"]["activePreset"] = int(path.rsplit("/", 1)[1])
+                live_gain["gain"] = saved["gain"]
+                return device.response(200, {})
+            return original(method, path, payload)
+
+        device.handle_request = handle
+        return live_gain, saved
+
+    def test_a_server_that_writes_a_refused_request_fails_and_gets_its_gain_back(self):
+        for refuses in (True, False):
+            with self.subTest(refuses=refuses):
+                self.device = FakeDevice()
+                gains, _ = self.config_device(refuses=refuses)
+                harness, target = self.harness("--continue-on-fail")
+                with patch.object(live, "http_request", side_effect=self.device.request), \
+                        self.only_steps(harness, "refused writes name the field and write nothing"):
+                    live.run_common_http_suite(harness, target)
+                self.assertEqual(harness.failures, 0 if refuses else 1)
+                self.assertEqual(gains["gain"], 0.0)
+
+    def test_persisted_gain_check_restores_the_preset_and_the_saved_gain(self):
+        for persists in (True, False):
+            with self.subTest(persists=persists):
+                self.device = FakeDevice()
+                gains, saved = self.config_device(persists=persists)
+                harness, target = self.harness("--allow-destructive", "--continue-on-fail")
+                with patch.object(live, "http_request", side_effect=self.device.request), \
+                        self.only_steps(harness, "persisted gain survives a preset change"):
+                    live.run_common_http_suite(harness, target)
+                self.assertEqual(harness.failures, 0 if persists else 1)
+                self.assertEqual((gains["gain"], saved["gain"]), (0.0, 0.0))
+                self.assertEqual(self.device.state["master"]["activePreset"], 0)
+
+    def test_measurement_mode_is_left_when_a_check_fails_and_skipped_when_refused(self):
+        for enter, failures in ((200, 1), (409, 0)):
+            with self.subTest(enter=enter):
+                self.device = FakeDevice()
+                original = self.device.handle_request
+                restores = []
+
+                def handle(method, path, payload):
+                    if path.endswith("/measurement-mode/restore"):
+                        restores.append(path)
+                        return self.device.response(200, {"status": "measurement_mode_restored"})
+                    if path.endswith("/measurement-mode"):
+                        if enter == 409:
+                            return self.device.response(409, {"error": "it isn't known which filters of this preset are bypassed"})
+                        return self.device.response(200, {"status": "measurement_mode_active"})
+                    return original(method, path, payload)
+
+                self.device.handle_request = handle
+                harness, target = self.harness("--continue-on-fail")
+                with patch.object(live, "http_request", side_effect=self.device.request), \
+                        self.only_steps(harness, "measurement-mode enter/restore"):
+                    live.run_common_http_suite(harness, target)
+                self.assertEqual(harness.failures, failures)
+                self.assertEqual(len(restores), 1 if enter == 200 else 0)
 
     def test_reconnect_identity_and_timeout(self):
         harness, target = self.harness()

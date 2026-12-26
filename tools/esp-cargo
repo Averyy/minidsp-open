@@ -4,8 +4,13 @@
 set -euo pipefail
 
 ROOT_DIR="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+EXPORT_SCRIPT="${ESP_EXPORT_SCRIPT:-$HOME/export-esp.sh}"
+if [[ ! -f "$EXPORT_SCRIPT" ]]; then
+  echo "tools/esp-cargo: $EXPORT_SCRIPT is missing. Run the espup command in CONTRIBUTING.md, or point ESP_EXPORT_SCRIPT at the file." >&2
+  exit 1
+fi
 # shellcheck source=/dev/null # espup writes it outside the repo
-source "${ESP_EXPORT_SCRIPT:-$HOME/export-esp.sh}"
+source "$EXPORT_SCRIPT"
 export PATH="$HOME/.cargo/bin:$HOME/.rustup/toolchains/esp/bin:$PATH"
 unset IDF_PATH IDF_PYTHON_ENV_PATH IDF_TOOLS_PATH ESP_IDF_VERSION
 cd "$ROOT_DIR/app-esp32"
@@ -67,7 +72,8 @@ if [[ -n "${ESP_UAC2_HOST_PATH:-}" ]]; then
     # inputs; use the parent as BASE so CMakeLists.txt cannot replace the
     # generated project file. Keep these in step with the driver's inputs.
     component_dir="$(CDPATH='' cd "$ESP_UAC2_HOST_PATH" && pwd)"
-    export ESP_IDF_GLOB_UAC2_BASE="$(dirname "$component_dir")"
+    ESP_IDF_GLOB_UAC2_BASE="$(dirname "$component_dir")"
+    export ESP_IDF_GLOB_UAC2_BASE
     component_name="$(basename "$component_dir")"
     export ESP_IDF_GLOB_UAC2_1="$component_name/CMakeLists.txt"
     export ESP_IDF_GLOB_UAC2_2="$component_name/Kconfig"

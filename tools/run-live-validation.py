@@ -7,7 +7,7 @@
 # ///
 """Run repeatable live validation against minidsp-open targets.
 
-This script is the executable companion to docs/todo-checker.md. It covers the
+This script is the executable companion to docs/ref-live-validation.md. It covers the
 automatable subset of the compatibility and ezBEQ matrix so routine regressions
 can be exercised from one command instead of ad-hoc manual curls.
 
@@ -61,7 +61,7 @@ CATALOGUE_CACHE: dict[str, list[dict[str, Any]]] = {}
 
 
 # Client-side thread scheduling jitter allowed when comparing request times.
-SERIALIZATION_TOLERANCE_SEC = 0.25
+SCHEDULING_TOLERANCE_SEC = 0.25
 
 
 class StepFailed(RuntimeError):
@@ -975,10 +975,28 @@ def validate_strict_snapshot(snapshot: Any) -> None:
                     and isinstance(p.get("shadow"), dict) for p in presets), "snapshot contains unrestorable presets")
 
 
+def error_detail(data: Any) -> str:
+    return f": {data['error']}" if isinstance(data, dict) and data.get("error") else ""
+
+
+def assert_snapshot_refusals(target: Target, artifacts: SnapshotArtifacts) -> str:
+    baseline = json.loads(artifacts.snapshot_before.read_text())
+    verify_target_identity(target, baseline)
+    other_model = json.loads(json.dumps(baseline))
+    other_model["device"]["hwId"] += 1
+    incomplete = json.loads(json.dumps(baseline))
+    incomplete["completeness"]["strict"] = False
+    for name, document, expected in [("another model's", other_model, 400), ("an incomplete", incomplete, 409)]:
+        resp, data = http_json("POST", target.path(f"/devices/{target.device_id}/snapshot"), document, timeout=300.0)
+        assert_true(resp.status == expected,
+                    f"importing {name} snapshot expected {expected}, got {resp.status}{error_detail(data)}")
+    return "400 for another model, 409 for incomplete"
+
+
 def export_snapshot(target: Target, path: Path) -> dict[str, Any]:
     resp, snapshot = http_json("GET", target.path(f"/devices/{target.device_id}/snapshot"), timeout=300.0)
     json_dump(path, snapshot)
-    assert_true(resp.status == 200, f"strict snapshot export returned {resp.status}")
+    assert_true(resp.status == 200, f"strict snapshot export returned {resp.status}{error_detail(snapshot)}")
     validate_strict_snapshot(snapshot)
     return snapshot
 
@@ -1065,7 +1083,7 @@ def restore_snapshot(target: Target, snapshot_path: Path, restore_result_path: P
         validate_strict_snapshot(snapshot)
         verify_target_identity(target, snapshot)
         resp, verified = http_json("POST", target.path(f"/devices/{target.device_id}/snapshot"), snapshot, timeout=300.0)
-        assert_true(resp.status == 200, f"snapshot restore returned {resp.status}")
+        assert_true(resp.status == 200, f"snapshot restore returned {resp.status}{error_detail(verified)}")
         assert_snapshot_equal(snapshot, verified)
     except Exception as exc:
         json_dump(restore_result_path, {"restored": False, "snapshot": str(snapshot_path), "detail": str(exc)})
@@ -1185,6 +1203,11 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
         status = read_status(target)
         master = status.get("master", {})
         assert_true("volume" in master and "source" in master and "preset" in master, f"{target.label}: master status missing fields")
+        dsp = status.get("dsp")
+        assert_true(isinstance(dsp, dict) and type(dsp.get("sample_rate")) is int and dsp["sample_rate"] > 0
+                    and "max_output_delay_ms" in dsp
+                    and (dsp["max_output_delay_ms"] is None or dsp["max_output_delay_ms"] > 0),
+                    f"{target.label}: status missing dsp.sample_rate / dsp.max_output_delay_ms: {dsp}")
         return f"preset={master['preset']} source={master['source']} volume={master['volume']}"
 
     harness.run_step(section, "GET /devices/{id}", status_step)
@@ -1192,6 +1215,7 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
     def config_step() -> str:
         config = read_config(target)
         assert_true("master_status" in config and "inputs" in config and "outputs" in config, f"{target.label}: /config missing top-level fields")
+        assert_true("persist" in config.get("write_options", []), f"{target.label}: /config write_options missing persist")
         return f"inputs={len(config['inputs'])} outputs={len(config['outputs'])}"
 
     harness.run_step(section, "GET /devices/{id}/config", config_step)
@@ -1331,16 +1355,79 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
 
     harness.run_step(section, "POST /devices/{id}/config gain change + restore", config_write_step)
 
+    def refused_write_step() -> str:
+        url = target.path(f"/devices/{target.device_id}/config")
+        before = read_config(target)
+        # A server without write_options would shorten or skip some of these
+        # and answer 200.
+        assert_true("persist" in before.get("write_options", []), "server lacks write_options; nothing sent")
+        output = before["outputs"][0]
+        index = int(output["index"])
+        gain = float(output["gain"])
+        dsp = read_status(target).get("dsp") or {}
+        probes = [
+            (url, {"outputs": [{"index": index, "gain": gain - 0.5}, {"index": 200, "gain": 0.0}]}, 400, "outputs.200"),
+            (url, {"outputs": [{"index": index, "peq": [{"index": 200, "bypass": True}]}]}, 400,
+             f"outputs.{index}.peq.200."),
+            (target.path(f"/devices/{target.device_id}"), {"preset": 200}, 400, "master_status.preset"),
+        ]
+        if dsp.get("max_output_delay_ms") and output.get("delay") is not None:
+            too_long = (dsp["max_output_delay_ms"] + 5.0) / 1000.0
+            probes.append((url, {"outputs": [{"index": index, "delay": too_long}]}, 400, f"outputs.{index}.delay"))
+        fields = [str(field.get("path")) for field in before.get("readback", {}).get("fields", [])]
+        routes = [(row["index"], route["output"]) for row in before.get("inputs", []) for route in row.get("routing") or []]
+        if routes and fields and not any(path.endswith(".polarity_inverted") for path in fields):
+            row, route = routes[0]
+            probes.append((url, {"inputs": [{"index": row, "routing": [{"output": route, "polarity_inverted": False}]}]},
+                           501, f"inputs.{row}.routing.{route}.polarity_inverted"))
+
+        def observed(config: dict[str, Any]) -> tuple[Any, ...]:
+            return (config["outputs"][0]["gain"], config["outputs"][0].get("delay"),
+                    config.get("master_status", {}).get("preset"))
+
+        try:
+            for probe_url, payload, status, path in probes:
+                resp, data = http_json("POST", probe_url, payload)
+                assert_true(resp.status == status, f"{path}: expected {status}, got {resp.status}{error_detail(data)}")
+                assert_true(isinstance(data, dict) and str(data.get("error", "")).startswith(path),
+                            f"{path}: error does not name the field: {data}")
+            assert_true(observed(read_config(target)) == observed(before), "a refused request changed the configuration")
+        finally:
+            after = read_config(target)
+            if observed(after)[:2] != observed(before)[:2]:
+                restore = {"index": index, "gain": gain}
+                if output.get("delay") is not None:
+                    restore["delay"] = output["delay"]
+                resp, data = http_json("POST", url, {"outputs": [restore]})
+                assert_true(resp.status == 200, f"restoring output {index} returned {resp.status}{error_detail(data)}")
+        return f"{len(probes)} requests refused with the field path; nothing written"
+
+    harness.run_step(section, "refused writes name the field and write nothing", refused_write_step)
+
     def measurement_mode_step() -> str:
         before = read_config(target)
         before_fp = extract_input_peq_fingerprint(before)
-        resp, data = http_json("POST", target.path(f"/devices/{target.device_id}/measurement-mode"))
-        assert_true(resp.status == 200 and data.get("status") == "measurement_mode_active", f"{target.label}: measurement-mode enter failed")
-        entered = read_config(target)
-        entered_fp = extract_input_peq_fingerprint(entered)
-        assert_true(any(item[2] for item in entered_fp), f"{target.label}: measurement mode did not bypass any PEQ band")
-        resp, data = http_json("POST", target.path(f"/devices/{target.device_id}/measurement-mode/restore"))
-        assert_true(resp.status == 200 and data.get("status") == "measurement_mode_restored", f"{target.label}: measurement-mode restore failed")
+        url = target.path(f"/devices/{target.device_id}/measurement-mode")
+        resp, data = http_json("POST", url)
+        # The 2x4 HD can't report bypass switches, so a controller that hasn't
+        # written or restored them must refuse.
+        if resp.status == 409 and "isn't known which filters" in resp.text:
+            raise StepSkipped(f"refused, bypass switches unknown: {data['error']}")
+        assert_true(resp.status == 200 and data.get("status") == "measurement_mode_active",
+                    f"{target.label}: measurement-mode enter returned {resp.status}{error_detail(data)}")
+        restored = False
+        try:
+            entered = read_config(target)
+            entered_fp = extract_input_peq_fingerprint(entered)
+            assert_true(any(item[2] for item in entered_fp), f"{target.label}: measurement mode did not bypass any PEQ band")
+            resp, data = http_json("POST", url + "/restore")
+            restored = resp.status == 200
+            assert_true(restored and data.get("status") == "measurement_mode_restored",
+                        f"{target.label}: measurement-mode restore returned {resp.status}{error_detail(data)}")
+        finally:
+            if not restored:
+                with contextlib.suppress(Exception):
+                    http_json("POST", url + "/restore")
         after = read_config(target)
         after_fp = extract_input_peq_fingerprint(after)
         assert_true(after_fp == before_fp, f"{target.label}: measurement mode restore did not restore the original PEQ fingerprint")
@@ -1367,6 +1454,42 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
         return f"channels={len(data['channels'])}"
 
     harness.run_step(section, "GET /devices/{id}/bm", bm_route_step)
+
+    def persist_step() -> str:
+        before = read_config(target)
+        assert_true("persist" in before.get("write_options", []), "server lacks write_options; nothing sent")
+        original_preset = int(read_status(target)["master"]["preset"])
+        other_preset = 1 if original_preset == 0 else 0
+        output = before["outputs"][0]
+        index, original = int(output["index"]), float(output["gain"])
+        desired = round(original - 0.5, 2)
+
+        def select(preset: int) -> None:
+            resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/preset/{preset}"))
+            assert_true(resp.status == 200 and int(read_status(target)["master"]["preset"]) == preset,
+                        f"preset {preset} did not become active (POST returned {resp.status})")
+
+        def write(gain: float) -> None:
+            resp, data = http_json("POST", target.path(f"/devices/{target.device_id}/config"),
+                                   {"persist": True, "outputs": [{"index": index, "gain": gain}]})
+            assert_true(resp.status == 200, f"persisted gain write returned {resp.status}{error_detail(data)}")
+
+        try:
+            write(desired)
+            select(other_preset)
+            select(original_preset)
+            approx_equal(float(read_config(target)["outputs"][0]["gain"]), desired, tolerance=0.1)
+        finally:
+            # Never write the gain while another preset is active.
+            select(original_preset)
+            write(original)
+            approx_equal(float(read_config(target)["outputs"][0]["gain"]), original, tolerance=0.1)
+        return f"output{index} {desired} dB kept over preset {original_preset}->{other_preset}->{original_preset}"
+
+    if harness.args.allow_destructive:
+        harness.run_step(section, "persisted gain survives a preset change", persist_step)
+    else:
+        harness.skip(section, "persisted gain survives a preset change", "--allow-destructive not set")
 
     if harness.args.allow_destructive:
         def preset_copy_step() -> str:
@@ -1582,6 +1705,28 @@ def run_audio_steps(harness: Harness, target: Target) -> None:
 
     harness.run_step(section, "legacy playback field rejection", legacy_field_negative_step)
 
+    def stop_step() -> str:
+        play_resp, play_data = audio_request(
+            harness, target, f"/devices/{target.device_id}/play",
+            {"markerBefore": False, "markerAfter": False, "sweepDurationSec": 4.0, "decaySec": 1.0,
+             "levelDbfs": -20.0},
+        )
+        assert_true(play_resp.status == 200, f"stop-test playback returned {play_resp.status}{error_detail(play_data)}")
+        stop_url = target.path(f"/devices/{target.device_id}/play/stop")
+        resp, data = http_json("POST", stop_url)
+        assert_true(resp.status == 200, f"/play/stop returned {resp.status}{error_detail(data)}")
+        last = wait_for_idle_playback(target, harness.args.reconnect_timeout).get("last")
+        assert_true(isinstance(last, dict) and last.get("startedAtUs") == play_data.get("startedAtUs")
+                    and last.get("state") == "stopped", f"stopped run not reported as stopped: {last}")
+        for field in ("error", "sourceRestoreError", "volumeRestoreError"):
+            assert_true(last.get(field) is None, f"playback reported {field}: {last.get(field)}")
+        resp, _ = http_json("POST", stop_url)
+        assert_true(resp.status == 409, f"/play/stop with nothing playing expected 409, got {resp.status}")
+        return "stopped run reported as stopped; idle stop 409"
+
+    if harness.args.manual_audio:
+        harness.run_step(section, "/play/stop during a sweep", stop_step)
+
     if target.kind == "esp32":
         def playback_busy_step() -> str:
             play_resp, play_data = audio_request(
@@ -1666,6 +1811,21 @@ def run_transport_suite(harness: Harness, target: Target) -> None:
         return resp.hex()
 
     harness.run_step(section, "TCP bridge roundtrip", tcp_step)
+
+    def tcp_refusal_step() -> str:
+        # 62 bytes is one more than a HID report holds. It is a status read,
+        # so a bridge that forwards it anyway changes nothing.
+        payload = bytes([0x31]) + bytes(61)
+        frame = bytes([len(payload) + 1]) + payload
+        frame += bytes([sum(frame) & 0xFF])
+        try:
+            resp = tcp_roundtrip(target.host, target.tcp_port, frame, timeout=harness.args.timeout)
+        except TimeoutError as exc:
+            raise StepFailed(f"{target.label}: no reply to an oversized command; expected the error byte 00") from exc
+        assert_true(resp == b"\x00", f"{target.label}: expected the error byte 00, got {resp.hex() or 'a closed connection'}")
+        return "oversized command answered with 00"
+
+    harness.run_step(section, "TCP bridge error frame", tcp_refusal_step, abort_on_fail=False)
 
 
 def run_cli_suite(harness: Harness, target: Target) -> None:
@@ -1944,7 +2104,7 @@ def run_ezbeq_suite(harness: Harness, target: Target) -> None:
 
     if harness.args.allow_destructive:
         def overwrite_step() -> str:
-            # An ezBEQ 2.12.4 upload: one flat biquad on input 1 of the active
+            # An ezBEQ upload: one flat biquad on input 1 of the active
             # slot, with overwrite bypassing that channel's other bands. The
             # final snapshot restore puts the original filters back.
             slot = str(int(read_status(target)["master"]["preset"]) + 1)
@@ -2199,10 +2359,11 @@ def assert_snapshot_busy(harness: Harness, target: Target, artifacts: SnapshotAr
     result: dict[str, Any] = {}
     mutations_observed: list[dict[str, Any]] = []
     probe_observed: dict[str, Any] = {}
-    request_workers: list[threading.Thread] = []
+    second_observed: dict[str, Any] = {}
+    firmware_observed: dict[str, Any] = {}
     busy_observed = False
     started = threading.Event()
-    serialized = target.kind == "esp32"
+    board = target.kind == "esp32"
     # Same-value writes minimize damage if a broken guard admits a mutation.
     mutations = [
         (f"/devices/{target.device_id}", {"volume": current["volume"]}),
@@ -2224,16 +2385,15 @@ def assert_snapshot_busy(harness: Harness, target: Target, artifacts: SnapshotAr
             result["completedAt"] = time.monotonic()
             result["headersAt"] = timings.get("headersAt", result["completedAt"])
 
-    def request_worker(method: str, path: str, payload: Any, evidence: dict[str, Any]) -> None:
+    def timed_request(method: str, path: str, payload: Any, evidence: dict[str, Any]) -> None:
         evidence.update({"method": method, "path": path, "startedAt": time.monotonic()})
         try:
-            # ESP32 requests wait behind the synchronous snapshot handler.
-            resp, _ = http_json(method, target.path(path), payload, timeout=300.0 + harness.args.timeout)
+            resp, _ = http_json(method, target.path(path), payload, timeout=harness.args.timeout)
             evidence["status"] = resp.status
+        except SafetyStop:
+            raise
         except Exception as exc:
             evidence["error"] = str(exc)
-            if isinstance(exc, SafetyStop):
-                result["error"] = exc
         finally:
             evidence["completedAt"] = time.monotonic()
 
@@ -2241,19 +2401,17 @@ def assert_snapshot_busy(harness: Harness, target: Target, artifacts: SnapshotAr
     worker.start()
     started.wait(harness.args.timeout)
     try:
-        if serialized:
-            # Let the snapshot request reach the board's single httpd task
-            # first; its capture takes seconds, so later requests queue behind it.
+        if board:
+            # Let the board's worker take the snapshot job first.
             time.sleep(0.5)
-            for method_, path, payload, evidence in [
-                ("GET", f"/devices/{target.device_id}", None, probe_observed),
-                *[("POST", path, payload, {}) for path, payload in mutations],
-            ]:
-                if method_ == "POST":
-                    mutations_observed.append(evidence)
-                request_thread = threading.Thread(target=request_worker, args=(method_, path, payload, evidence), daemon=True)
-                request_workers.append(request_thread)
-                request_thread.start()
+            timed_request("GET", f"/devices/{target.device_id}/snapshot", None, second_observed)
+            for path, payload in mutations:
+                evidence: dict[str, Any] = {}
+                mutations_observed.append(evidence)
+                timed_request("POST", path, payload, evidence)
+            timed_request("GET", "/firmware", None, firmware_observed)
+            # Last: it may wait a second for the MiniDSP.
+            timed_request("GET", f"/devices/{target.device_id}", None, probe_observed)
         else:
             deadline = time.monotonic() + harness.args.timeout
             while worker.is_alive() and time.monotonic() < deadline:
@@ -2271,17 +2429,16 @@ def assert_snapshot_busy(harness: Harness, target: Target, artifacts: SnapshotAr
                 assert_true(resp.status == 409, f"concurrent mutation {path} expected 409, got {resp.status}")
     finally:
         worker.join(timeout=305.0)
-        for request_thread in request_workers:
-            request_thread.join(timeout=305.0 + harness.args.timeout)
-        timed_out = worker.is_alive() or any(thread.is_alive() for thread in request_workers)
+        timed_out = worker.is_alive()
         json_dump(artifacts.root / f"snapshot-busy-{method.lower()}.json",
                   {"status": result["response"].status if "response" in result else None,
                    "snapshot": result.get("snapshot"), "error": str(result.get("error", "")),
-                   "concurrencyModel": "serialized" if serialized else "busy-409",
+                   "concurrencyModel": "worker-409" if board else "busy-409",
                    "snapshotStartedAt": result.get("startedAt"), "snapshotHeadersAt": result.get("headersAt"),
                    "snapshotCompletedAt": result.get("completedAt"),
                    "busyObserved": busy_observed, "probe": probe_observed,
-                   "mutations": mutations_observed, "timedOut": timed_out})
+                   "mutations": mutations_observed, "secondSnapshot": second_observed,
+                   "firmware": firmware_observed, "timedOut": timed_out})
         if timed_out:
             raise SafetyStop("snapshot concurrency request exceeded its timeout; operation state is unknown")
     if "error" in result:
@@ -2290,24 +2447,29 @@ def assert_snapshot_busy(harness: Harness, target: Target, artifacts: SnapshotAr
         raise StepFailed(f"snapshot request failed: {result['error']}")
     assert_true(result["response"].status == 200, f"snapshot {method} returned {result['response'].status}")
     assert_snapshot_equal(baseline, result["snapshot"])
-    if serialized:
-        queued = [probe_observed, *mutations_observed]
-        # An export of trusted presets is answered from the board's cache in
-        # a fraction of a second, so nothing gets to queue behind it.
-        if method == "GET" and all("error" not in evidence and 200 <= evidence.get("status", 0) < 300
-                                   and evidence["startedAt"] >= result["completedAt"] for evidence in queued):
+    if board:
+        refused = [second_observed, *mutations_observed]
+        requests = [*refused, firmware_observed, probe_observed]
+        # An export of trusted presets can be answered from the board's cache
+        # before the other requests are even sent.
+        if method == "GET" and all("error" not in evidence and evidence["startedAt"] >= result["completedAt"]
+                                   for evidence in requests):
             raise StepSkipped(f"export answered in {result['completedAt'] - result['startedAt']:.2f} s, before the "
-                              "concurrent requests started; the POST restore checks serialization")
-        for evidence in queued:
-            assert_true("error" not in evidence and 200 <= evidence.get("status", 0) < 300,
-                        f"serialized request failed: {evidence}")
+                              "concurrent requests started; the POST restore checks concurrency")
+        for evidence in requests:
+            assert_true("error" not in evidence, f"concurrent request failed: {evidence}")
+        for evidence in [*refused, firmware_observed]:
+            assert_true(evidence["startedAt"] >= result["completedAt"]
+                        or evidence["completedAt"] <= result["headersAt"] + SCHEDULING_TOLERANCE_SEC,
+                        f"concurrent request {evidence['path']} waited for the snapshot")
             assert_true(evidence["startedAt"] < result["completedAt"],
-                        "snapshot completed before concurrent request started; serialization coverage is unproven")
-            # A serialized board answers queued requests only after sending
-            # the snapshot response, so none can finish before its headers.
-            assert_true(evidence["completedAt"] >= result["headersAt"] - SERIALIZATION_TOLERANCE_SEC,
-                        f"concurrent request {evidence['path']} completed before snapshot response")
-        return "probe, master and config requests completed successfully after snapshot response; strict baseline matched"
+                        "snapshot completed before concurrent request started; concurrency coverage is unproven")
+        for evidence in refused:
+            assert_true(evidence["status"] == 409,
+                        f"concurrent {evidence['method']} {evidence['path']} expected 409, got {evidence['status']}")
+        assert_true(firmware_observed["status"] == 200, f"GET /firmware returned {firmware_observed['status']}")
+        assert_true(probe_observed["status"] in {200, 409}, f"status probe returned {probe_observed['status']}")
+        return "second snapshot, master and config writes got 409 while the snapshot ran; board kept answering"
     return "master and config mutations both returned 409 inside observed snapshot busy window"
 
 
@@ -2387,6 +2549,8 @@ def run_target_suite(harness: Harness, target: Target, run_dir: Path | None) -> 
             harness.baselines[target.label] = json.loads(guard.snapshot_before.read_text())
             # Prove the baseline can be restored before enabling destructive groups.
             finish_destructive_snapshot_guard(harness, target, guard)
+            harness.run_step(f"{target.label}-snapshot", "wrong or incomplete snapshot imports are refused",
+                             lambda: assert_snapshot_refusals(target, guard))
             if harness.args.destructive_profile == "full":
                 for method in ("GET", "POST"):
                     harness.run_step(f"{target.label}-snapshot", f"{method} snapshot concurrent mutations",
@@ -2426,21 +2590,25 @@ def plan_lines(args: argparse.Namespace) -> list[str]:
         if args.restore_on_exit:
             lines += ["  preflight: idle playback / strict complete snapshot / device identity / baseline HTTP state",
                       "  hard stop: failed capture, unsupported strict snapshot, identity mismatch or failed restore/equality",
-                      "  preflight: import baseline, re-export and compare before mutations"]
+                      "  preflight: import baseline, re-export and compare before mutations",
+                      "  preflight: another model's snapshot gets 400, an incomplete one 409"]
         if args.destructive_profile == "full":
             if target.kind == "esp32":
-                lines.append("  snapshot GET and POST: concurrent probe/master/config requests must complete after snapshot response")
+                lines.append("  snapshot GET and POST: a second snapshot, master and config writes must get 409 while it runs")
             else:
                 lines.append("  snapshot GET and POST: concurrent master/config mutations must return 409")
         lines += ["  HTTP control/config/measurement-mode compatibility (with local restores)",
                   "  settings: GET shape / ceiling-aware volume steps / above-ceiling rattle rejection (audio, ceiling <= -35.5 dB)",
-                  "  raw WebSocket / TCP / CLI flags, URLs and environment compatibility"]
+                  "  refused writes (400/501) name the field and write nothing",
+                  "  raw WebSocket / TCP (with error frame) / CLI flags, URLs and environment compatibility"]
         if args.allow_destructive:
-            lines.append("  destructive: same-value settings POST and restore / preset copy / ESP32 ezBEQ overwrite")
+            lines.append("  destructive: same-value settings POST and restore / persisted gain over a preset change / preset copy / ESP32 ezBEQ overwrite")
         if args.allow_audio:
             lines += ["  confirm audio (interactive YES or --yes-i-know)",
                       "  audio: set and verify -35 dB / announce / sweep-only / marker-only / combined / legacy rejection / ESP32 busy",
                       "  audio: require successful terminal status without stream/restore errors, then restore previous volume"]
+            if args.manual_audio:
+                lines.append("  audio: /play/stop during a sweep reports stopped")
         if target.kind == "esp32":
             lines.append("  embedded ezBEQ REST/WS / firmware status shape / hosted bundle / updater compatibility")
         if args.run_upstream_ezbeq:
