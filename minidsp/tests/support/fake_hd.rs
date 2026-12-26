@@ -1,16 +1,18 @@
 //! A 2x4 HD that keeps working memory and stored presets apart and, like the
 //! real one, reads every route word as 1 and can't report its PEQ bypasses.
-use minidsp::transport::{Transport, TransportError};
+use minidsp::transport::{ReconnectFuture, Transport, TransportError};
 use minidsp_protocol::{commands::*, device::probe::identify};
 use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
+    time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 
 pub type Words = HashMap<u16, [u8; 4]>;
+pub type Matches = fn(&[u8]) -> bool;
 
 #[derive(Default)]
 pub struct Memory {
@@ -27,6 +29,10 @@ pub struct Memory {
     /// Answer writes to this address, or this command, with an error.
     pub refuse: Option<u16>,
     pub refuse_command: Option<u8>,
+    /// How long the answers to these commands take.
+    pub slow: Option<(Matches, Duration)>,
+    /// The answer to this command arrives cut short.
+    pub garbled: Option<u8>,
     /// A write to the address makes someone switch to the preset by remote.
     pub remote_switch: Option<(u16, u8)>,
     /// Status reads that still report the previous preset after a switch.
@@ -34,7 +40,8 @@ pub struct Memory {
     pub unsolicited: Vec<Vec<u8>>,
     pub sent: Vec<Vec<u8>>,
     pending_preset: Option<u8>,
-    reply: Vec<u8>,
+    reply: Option<Vec<u8>>,
+    reply_at: Option<Instant>,
     dsp_write: bool,
 }
 
@@ -161,22 +168,41 @@ impl Transport for FakeHd {
         let memory = &mut *self.memory.lock().unwrap();
         memory.dsp_write = false;
         memory.sent.push(payload.to_vec());
-        memory.reply = memory.answer(payload);
+        let mut reply = memory.answer(payload);
+        if memory.garbled == Some(payload[0]) {
+            reply.truncate(4);
+        }
+        memory.reply = Some(reply);
+        memory.reply_at = memory
+            .slow
+            .filter(|(slow, _)| slow(payload))
+            .map(|(_, delay)| Instant::now() + delay);
         Box::pin(async { Ok(()) })
     }
     fn recv_frame(
         &self,
-        _: u64,
+        timeout_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + '_>> {
-        Box::pin(async {
-            let (reply, dsp_write) = {
+        Box::pin(async move {
+            let give_up = Instant::now() + Duration::from_millis(timeout_ms);
+            let (reply_at, dsp_write) = {
                 let memory = self.memory.lock().unwrap();
-                (memory.reply.clone(), memory.dsp_write)
+                let reply_at = match memory.reply {
+                    Some(_) => memory.reply_at,
+                    None => Some(give_up),
+                };
+                (reply_at, memory.dsp_write)
             };
+            if let Some(at) = reply_at {
+                tokio::time::sleep_until(at.min(give_up)).await;
+                if at >= give_up {
+                    return Err(TransportError::Timeout);
+                }
+            }
             if dsp_write {
                 self.acks.acquire().await.unwrap().forget();
             }
-            Ok(reply)
+            Ok(self.memory.lock().unwrap().reply.take().unwrap())
         })
     }
     fn take_pending(&self) -> Pin<Box<dyn Future<Output = Vec<Vec<u8>>> + Send + '_>> {
@@ -185,6 +211,14 @@ impl Transport for FakeHd {
     }
     fn is_connected(&self) -> bool {
         true
+    }
+    fn reconnect(&self, _: Option<u32>) -> ReconnectFuture<'_> {
+        Box::pin(async {
+            Ok(Box::new(FakeHd {
+                memory: self.memory.clone(),
+                acks: self.acks.clone(),
+            }) as Box<dyn Transport>)
+        })
     }
     fn close(&self) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
         Box::pin(async { Ok(()) })

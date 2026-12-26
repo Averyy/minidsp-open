@@ -202,6 +202,7 @@ impl DeviceState {
         let _guard = self
             .begin_operation_with_wait(OPERATION_WAIT)
             .ok_or_else(busy)?;
+        self.refuse_while_measuring(|_| true)?;
         self.capture_device_snapshot_locked()
     }
 
@@ -209,6 +210,7 @@ impl DeviceState {
         let _guard = self
             .begin_operation_with_wait(OPERATION_WAIT)
             .ok_or_else(busy)?;
+        self.refuse_while_measuring(|_| true)?;
         self.learn_device_snapshot_locked()
     }
 
@@ -485,6 +487,8 @@ impl DeviceState {
             self.invalidate_snapshot_trust(None);
             return Err(error);
         }
+        self.end_measurement_if(|slot| slot == preset.slot);
+        self.persist_measurement_or_warn();
 
         if let Some(token) = preset.token.as_deref() {
             self.write_preset_token_exact(

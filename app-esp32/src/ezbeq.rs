@@ -13,6 +13,7 @@ use crate::http::{read_request_body, usb_status, SharedDeviceState, OPERATION_WA
 use crate::service_input::{parse_digest_prefix, truncate_utf8};
 use crate::storage;
 use log::info;
+use minidsp_protocol::eeprom::MasterStatusRaw;
 use minidsp_protocol::status::StatusSummary;
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
@@ -654,9 +655,9 @@ struct DeviceStateBody<'a> {
     slots: SlotsView<'a>,
 }
 
-fn device_state_body<'a>(device: &DeviceState, beq_state: &'a EzBeqState) -> DeviceStateBody<'a> {
-    // Single USB round-trip instead of two
-    let ms = device.get_master_status().ok();
+/// Callers read the status before they take the ezBEQ lock: the MiniDSP can
+/// take seconds to answer, and the web server's own task needs the lock.
+fn device_state_body(ms: Option<MasterStatusRaw>, beq_state: &EzBeqState) -> DeviceStateBody<'_> {
     DeviceStateBody {
         kind: "minidsp",
         name: "master",
@@ -676,14 +677,18 @@ fn state_message(body: &str) -> String {
 }
 
 /// Build the DeviceState JSON for the ezBEQ WebSocket protocol.
-pub fn device_state_json(device: &DeviceState, beq_state: &EzBeqState) -> String {
-    let body = serde_json::to_string(&device_state_body(device, beq_state)).unwrap_or_default();
+pub fn device_state_json(device: &DeviceState, beq_state: &SharedEzBeqState) -> String {
+    let status = device.get_master_status().ok();
+    let beq_state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+    let body = serde_json::to_string(&device_state_body(status, &beq_state)).unwrap_or_default();
     state_message(&body)
 }
 
 /// Sending stays with the WebSocket worker: detached sends wait for the httpd task.
-pub fn publish(device: &DeviceState, beq_state: &mut EzBeqState) -> String {
-    let body = serde_json::to_string(&device_state_body(device, beq_state)).unwrap_or_default();
+pub fn publish(device: &DeviceState, beq_state: &SharedEzBeqState) -> String {
+    let status = device.get_master_status().ok();
+    let mut beq_state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+    let body = serde_json::to_string(&device_state_body(status, &beq_state)).unwrap_or_default();
     if beq_state.has_clients {
         beq_state.pending_state = Some(state_message(&body));
     }
@@ -698,7 +703,8 @@ fn fail_slot(device: &DeviceState, beq_state: &SharedEzBeqState, slot_idx: usize
     slot.author = None;
     slot.coefficients = None;
     slot.profile = None;
-    publish(device, &mut state);
+    drop(state);
+    publish(device, beq_state);
 }
 
 fn clear_slot(slot: &mut SlotState) {
@@ -1012,8 +1018,7 @@ pub fn register_routes(
                 Some(op) => op,
                 None => return send_error(req, 409, crate::http::DEVICE_BUSY),
             };
-            let beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-            let json = device_state_json_rest(&dev, &beq_guard);
+            let json = device_state_json_rest(&dev, &beq);
             send_json(req, 200, &json)
         })?;
     }
@@ -1100,8 +1105,8 @@ pub fn register_routes(
             beq_guard.slots[slot_idx].last = filter.title;
             beq_guard.slots[slot_idx].author = Some(filter.author);
             beq_guard.activate(slot_idx);
-            let body = publish(&dev, &mut beq_guard);
             drop(beq_guard);
+            let body = publish(&dev, &beq);
             send_json(req, 200, &body)
         })?;
     }
@@ -1137,8 +1142,8 @@ pub fn register_routes(
             let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
             clear_slot(&mut beq_guard.slots[slot_idx]);
             beq_guard.activate(slot_idx);
-            let body = publish(&dev, &mut beq_guard);
             drop(beq_guard);
+            let body = publish(&dev, &beq);
             send_json(req, 200, &body)
         })?;
     }
@@ -1220,7 +1225,7 @@ pub fn register_routes(
             }
 
             dev.persist_peq_shadow();
-            let body = publish(&dev, &mut beq.lock().unwrap_or_else(|e| e.into_inner()));
+            let body = publish(&dev, &beq);
             send_json(req, 200, &body)
         })?;
     }
@@ -1330,8 +1335,8 @@ pub fn register_routes(
                 slot.coefficients = Some("standard".into());
                 slot.profile = None;
             }
-            let body = publish(&dev, &mut guard);
             drop(guard);
+            let body = publish(&dev, &beq);
             send_json(req, 200, &body)
         })?;
     }
@@ -1360,8 +1365,8 @@ pub fn register_routes(
             }
             let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
             beq_guard.activate(slot_idx);
-            let body = publish(&dev, &mut beq_guard);
             drop(beq_guard);
+            let body = publish(&dev, &beq);
             send_json(req, 200, &body)
         })?;
     }
@@ -1376,13 +1381,15 @@ pub fn register_routes(
 }
 
 /// Build REST response for GET /api/2/devices (different envelope than WS).
-fn device_state_json_rest(device: &DeviceState, beq_state: &EzBeqState) -> String {
+fn device_state_json_rest(device: &DeviceState, beq_state: &SharedEzBeqState) -> String {
     #[derive(serde::Serialize)]
     struct Devices<'a> {
         master: DeviceStateBody<'a>,
     }
+    let status = device.get_master_status().ok();
+    let beq_state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
     serde_json::to_string(&Devices {
-        master: device_state_body(device, beq_state),
+        master: device_state_body(status, &beq_state),
     })
     .unwrap_or_default()
 }

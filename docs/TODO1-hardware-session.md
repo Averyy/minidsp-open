@@ -22,6 +22,7 @@ Reads:
 - [ ] `ioreg -p IOUSB -l -w0` on macOS: does the 2x4 HD list a USB serial number? We assume it doesn't and check the device's own serial after a reconnect.
 - [ ] Mute one output and unmute it again with `minidsp output 0 mute on` and `off`. Both succeed. The program checks the written value (1 muted, 2 not) after each. If unmuting fails with "did not persist", the 2x4 HD reports both states as 1, as it does for routes, and that check has to go too.
 - [ ] With two 2x4 HDs: unplug one during use, then the other. Each comes back as itself, by serial.
+- [ ] Run `minidsp server` with `RUST_LOG=debug` and the ezBEQ levels open for ten minutes, without touching anything. `readback.snapshot_token` in `GET /config` stays the same and the log shows no "meter read failed". If it does, this device still sends level data we can't read, and each one costs a reconnect.
 - [ ] Start `minidsp server`, then unplug and replug. The device comes back under the same number within a few seconds.
 
 Writes:
@@ -46,6 +47,7 @@ runs 0.2.x. The access point and page checks need a phone.
 - [ ] Switch the router off for 15 minutes with the board running, then on. The board rejoins without help.
 - [ ] Repeat the write checks from step 1 against the board.
 - [ ] Measurement mode on and off, with filters made in Device Console. Nothing changes in the filters.
+- [ ] Measurement mode on, then restart the board. Ending the mode puts the bypass switches back.
 - [ ] Load, swap and clear BEQ filters on all four slots from two phones at once, with Levels open.
 - [ ] `/status`, `/firmware` and the ezBEQ page keep loading while a snapshot restore runs. Volume and other changes get 409 at once, because the restore holds the MiniDSP muted.
 - [ ] Close and reopen the ezBEQ page while a filter loads. It connects at once.

@@ -571,10 +571,7 @@ pub(super) fn register_ezbeq_ws(
                 .filter(|_| !audio_state.is_playing())
                 .and_then(|dev| {
                     let _op = dev.begin_operation_with_wait(OPERATION_WAIT)?;
-                    Some(crate::ezbeq::device_state_json(
-                        &dev,
-                        &beq_state.lock().unwrap_or_else(|e| e.into_inner()),
-                    ))
+                    Some(crate::ezbeq::device_state_json(&dev, &beq_state))
                 });
             if let Some(json) = &initial {
                 diagnostics::trace_internal_heap("ezBEQ WS state built");
@@ -761,10 +758,7 @@ pub(super) fn push_levels(
             .filter(|_| state_wanted && !audio_state.is_playing())
             .and_then(|dev| {
                 let _op = dev.try_begin_operation()?;
-                Some(crate::ezbeq::device_state_json(
-                    &dev,
-                    &beq_state.lock().unwrap_or_else(|e| e.into_inner()),
-                ))
+                Some(crate::ezbeq::device_state_json(&dev, &beq_state))
             });
         let (clients, pending, error) = {
             let mut clients = active_ws.lock().unwrap_or_else(|e| e.into_inner());

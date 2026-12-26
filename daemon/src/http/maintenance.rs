@@ -331,6 +331,9 @@ pub(super) async fn reset_preset_to_defaults_route(
     Path((id, preset)): Path<(usize, u8)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client = get_ready_device_or_404(&state, id).await?;
+    if preset >= client.profile().presets {
+        return Err(ApiError::bad_request("unknown preset"));
+    }
     let _operation = WorkGuard::exclusive(state.clone(), id)?;
     let result = client.reset_preset_to_defaults(preset).await;
     state.persist_device_shadow(&client).await;

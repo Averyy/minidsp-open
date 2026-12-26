@@ -61,6 +61,9 @@ const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A peer that accepts every connection and then drops it must not keep one
 /// command going forever.
 const MAX_REPLAYS: u32 = 2;
+/// After level data that doesn't fit the request, the right answer follows soon
+/// or not at all.
+const MALFORMED_READ_GRACE: Duration = Duration::from_millis(750);
 const OWN_RELOAD_GRACE: Duration = Duration::from_secs(5);
 const DEFAULT_SLOW_COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -606,7 +609,7 @@ impl QueueInner {
         cmd: &QueuedCommand,
     ) -> Result<QueueResponse, TransportError> {
         let transport = self.transport.lock().await;
-        let deadline = Instant::now() + cmd.timeout;
+        let mut deadline = Instant::now() + cmd.timeout;
         let request_opcode = cmd
             .payload
             .first()
@@ -684,7 +687,8 @@ impl QueueInner {
                     }
                 };
 
-                if !matches_typed_read {
+                if !matches_typed_read || !cmd.allow_unknown_response {
+                    deadline = deadline.min(Instant::now() + MALFORMED_READ_GRACE);
                     tracing::debug!(
                         "queue: skipping unknown readfloats response {:02x?} for request {:02x?}",
                         raw,

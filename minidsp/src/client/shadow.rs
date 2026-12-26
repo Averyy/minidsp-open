@@ -415,6 +415,9 @@ impl MiniDspClient {
             ) {
                 self.note_preset_mutation().await;
             }
+            if payload.first() == Some(&commands::CMD_COPY_PRESET) {
+                self.end_replaced_measurement().await;
+            }
             if let Some((addr, _)) = parse_raw_write_biquad(payload, &self.profile.dialect) {
                 self.peq_readback_known
                     .lock()

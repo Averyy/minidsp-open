@@ -64,6 +64,7 @@ live in [PROGRESS.md](PROGRESS.md).
 - Input level meters on the DDRC-24, SHD and Flex Eight Dirac models.
 - A preset switch and a write sent at the same time could store the write in the old preset. Writes now wait until the switch has finished.
 - A preset changed on the device or its remote and changed back before anyone read the status went unnoticed, and `GET /config` kept reporting settings the device had lost.
+- A level reading that took longer than 750 ms made the daemon reconnect, after which `GET /config` no longer knew the routes, mutes and gains it had set. It now waits up to 5 s.
 - With two 2x4 HDs on one computer, a unit that timed out once couldn't be reopened until the program was restarted.
 - Muting or changing the volume during a preset change waited up to 5 s for it to finish, and a mute could be refused as busy while many writes were queued.
 - A preset change on the remote during a snapshot restore sent the rest of one preset into another and still reported success. The restore now stops, and the device stays muted.
@@ -82,6 +83,9 @@ live in [PROGRESS.md](PROGRESS.md).
 - The desktop bridge acknowledged writes from clients that pad every request to 64 bytes with the echoed command, which MiniDSP's own software doesn't accept. They now get the same short acknowledgement as everyone else.
 - `GET /devices/0/tokens` on the board returned 16 separate bytes. It now returns the four preset tokens as numbers, as the desktop does.
 - `POST /devices/0/preset/4` and higher on the board answer 400 for an unknown preset instead of 405.
+- A restart of the ESP32 board during measurement mode lost which filters had been on, so they all stayed bypassed. The board now stores them.
+- A preset copy or a snapshot export during measurement mode saved every filter as bypassed. Both are refused with 409 until the mode ends.
+- `POST /devices/{id}/preset/{n}` for a preset the device doesn't have answered 500 on the desktop. It is now 400, as on the board.
 - Leaving measurement mode on the ESP32 could write flat filters over ones the board had never read. It now only restores the bypass switches.
 - The ESP32 sent output polarity in the wrong byte order and didn't save it. Both builds now send the same command and check for the exact value.
 - The ESP32 could show one preset's saved filters for another after a restart.

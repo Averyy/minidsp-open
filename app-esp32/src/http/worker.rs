@@ -61,8 +61,8 @@ pub(super) fn start_worker() {
 /// lets go of the device while it waits for it to come back, so its lock
 /// doesn't tell.
 pub(crate) fn finish_requests(deadline: Instant) {
-    CLOSED.store(true, Ordering::Release);
-    while PENDING.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+    CLOSED.store(true, Ordering::SeqCst);
+    while PENDING.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -122,37 +122,43 @@ pub(super) unsafe fn submit(
     kind: Kind,
     headers: [Option<CString>; 2],
 ) -> sys::esp_err_t {
+    // Counted before CLOSED is read, so a restart either waits for this
+    // request or it is refused.
+    let queued = PENDING.fetch_add(1, Ordering::SeqCst);
+    match accept(req, kind, headers, queued) {
+        Ok(()) => sys::ESP_OK,
+        Err((status, body)) => {
+            PENDING.fetch_sub(1, Ordering::SeqCst);
+            refuse(req, status, body)
+        }
+    }
+}
+
+unsafe fn accept(
+    req: *mut sys::httpd_req_t,
+    kind: Kind,
+    headers: [Option<CString>; 2],
+    queued: usize,
+) -> Result<(), (&'static CStr, &'static CStr)> {
     let unavailable = c"503 Service Unavailable";
+    let conflict = c"409 Conflict";
     let Some(jobs) = JOBS.get() else {
-        return refuse(
-            req,
-            unavailable,
-            cr#"{"error":"request worker not running"}"#,
-        );
+        return Err((unavailable, cr#"{"error":"request worker not running"}"#));
     };
-    if CLOSED.load(Ordering::Acquire) {
-        return refuse(
-            req,
-            c"409 Conflict",
-            cr#"{"error":"the board is restarting"}"#,
-        );
+    if CLOSED.load(Ordering::SeqCst) {
+        return Err((conflict, cr#"{"error":"the board is restarting"}"#));
     }
     let blocking = BLOCKING.load(Ordering::Acquire);
     if blocking == Kind::Playback as u8 {
-        return refuse(
-            req,
-            c"409 Conflict",
-            cr#"{"error":"device busy during playback"}"#,
-        );
+        return Err((conflict, cr#"{"error":"device busy during playback"}"#));
     }
-    if blocking == Kind::Long as u8 || PENDING.load(Ordering::Acquire) > MAX_QUEUED {
-        return refuse(req, c"409 Conflict", cr#"{"error":"device busy"}"#);
+    if blocking == Kind::Long as u8 || queued > MAX_QUEUED {
+        return Err((conflict, cr#"{"error":"device busy"}"#));
     }
     let mut request = core::ptr::null_mut();
     if sys::httpd_req_async_handler_begin(req, &mut request) != sys::ESP_OK {
-        return refuse(req, unavailable, cr#"{"error":"out of memory"}"#);
+        return Err((unavailable, cr#"{"error":"out of memory"}"#));
     }
-    PENDING.fetch_add(1, Ordering::AcqRel);
     if kind != Kind::Short {
         BLOCKING.store(kind as u8, Ordering::Release);
     }
@@ -164,7 +170,7 @@ pub(super) unsafe fn submit(
     if jobs.send(job).is_err() {
         log::error!("HTTP worker stopped");
     }
-    sys::ESP_OK
+    Ok(())
 }
 
 fn run(job: Job) {
@@ -174,7 +180,7 @@ fn run(job: Job) {
         if job.kind != Kind::Short {
             BLOCKING.store(Kind::Short as u8, Ordering::Release);
         }
-        PENDING.fetch_sub(1, Ordering::AcqRel);
+        PENDING.fetch_sub(1, Ordering::SeqCst);
         // Completing an async request leaves an unread body to be parsed as
         // the next request.
         let started = Instant::now();

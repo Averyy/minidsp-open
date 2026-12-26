@@ -72,8 +72,8 @@ gaps down to 0 ms (median 1 ms); no universal fixed sleep is supported. Most
 round trips are 1–5 ms, while normal preset changes take about 2.8 s and one
 meter request also waits about 2.8 s. Queue serialization and its deadline loop
 fit this evidence; no timing policy was changed. The replay uses no wall-clock
-capture timing and does not prove hardware latency or the client's 750 ms meter
-timeout adequate during transitions.
+capture timing and does not prove hardware latency. The 2.8 s meter request is
+one reason why the client waits 5 s for level reads.
 
 ## Why patch `node-hid`
 

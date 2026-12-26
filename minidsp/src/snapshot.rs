@@ -16,6 +16,7 @@ impl MiniDspClient {
     /// Read a snapshot of every preset. Fails if the preset changed or the
     /// device reconnected both times it was read.
     pub async fn capture_device_snapshot(&self) -> Result<DeviceSnapshot, ClientError> {
+        self.refuse_while_measuring(|_| true).await?;
         for _ in 0..CAPTURE_ATTEMPTS {
             let token = self.queue().snapshot_token();
             let snapshot = self.capture_snapshot_once().await?;
@@ -217,6 +218,7 @@ impl MiniDspClient {
     /// read from a device with reliable readback becomes trusted, and an
     /// unreliable one never replaces a trusted preset.
     pub async fn learn_device_snapshot(&self) -> Result<DeviceSnapshot, ClientError> {
+        self.refuse_while_measuring(|_| true).await?;
         let original_preset = self.get_master_status().await?.preset;
         self.refresh_modification_tokens().await?;
 
@@ -326,6 +328,7 @@ impl MiniDspClient {
             self.revoke_all_snapshot_trust().await;
             return Err(err);
         }
+        self.end_measurement_if(|slot| slot == preset.slot).await;
         if let Some(token) = preset.token.as_deref() {
             self.write_preset_token_exact(preset.slot, parse_hex_token(token)?)
                 .await?;

@@ -178,6 +178,9 @@ pub(super) async fn set_preset(
     Path((id, preset)): Path<(usize, u8)>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let client = get_ready_device_or_status(&state, id).await?;
+    if preset >= client.profile().presets {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let master = client
         .set_config(preset)
         .await

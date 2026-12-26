@@ -5,9 +5,11 @@ mod fake_hd;
 
 use fake_hd::{FakeHd, Memory};
 use minidsp::client::MiniDspClient;
-use minidsp_daemon::{http::routes, state::DaemonState};
+use minidsp_daemon::{bridge::execute_raw_bridge_command, http::routes, state::DaemonState};
 use minidsp_protocol::{
-    commands::{CMD_SET_CONFIG, CMD_SET_MUTE, CMD_SET_SOURCE, CMD_SET_VOLUME},
+    commands::{
+        CMD_SET_CONFIG, CMD_SET_MUTE, CMD_SET_SOURCE, CMD_SET_VOLUME, RESP_OK, copy_preset,
+    },
     device::probe::identify,
 };
 use std::{
@@ -35,6 +37,7 @@ impl axum::serve::Listener for MemoryListener {
 }
 
 struct Bench {
+    state: Arc<DaemonState>,
     sender: tokio::sync::mpsc::UnboundedSender<DuplexStream>,
     memory: Arc<Mutex<Memory>>,
     acks: Arc<Semaphore>,
@@ -66,11 +69,12 @@ impl Bench {
         .unwrap();
         state.devices.write().await.insert(0, Arc::new(client));
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let app = routes::router(state);
+        let app = routes::router(state.clone());
         let server = tokio::spawn(async move {
             axum::serve(MemoryListener(receiver), app).await.unwrap();
         });
         Self {
+            state,
             sender,
             memory,
             acks,
@@ -209,6 +213,26 @@ async fn persisted_settings_survive_a_preset_change_and_back() {
         assert_eq!(bench.request("POST", &path, "").await.0, 200);
     }
     assert_eq!(read(&bench), written);
+}
+
+#[tokio::test]
+async fn device_console_cannot_copy_a_preset_that_is_being_measured() {
+    let bench = Bench::new("measured").await;
+    let client = bench.state.get_device(0).await.unwrap();
+    client.reset_all_peq_to_defaults().await.unwrap();
+    client.enter_measurement_mode().await.unwrap();
+    let copy = || execute_raw_bridge_command(&bench.state, &client, copy_preset(true));
+    assert!(copy().await.is_err());
+    client.restore_measurement_mode().await.unwrap();
+    assert_eq!(copy().await.unwrap(), [RESP_OK]);
+}
+
+#[tokio::test]
+async fn a_preset_that_does_not_exist_is_a_bad_request() {
+    let bench = Bench::new("presets").await;
+    for path in ["/devices/0/preset/7", "/devices/0/preset/7/reset"] {
+        assert_eq!(bench.request("POST", path, "").await.0, 400, "{path}");
+    }
 }
 
 #[tokio::test]

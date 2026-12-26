@@ -41,6 +41,8 @@ device is named.
 - [ ] Identify HA-DSP, DDRC-22, DDRC-88 and C-DSP 8x12 DL on real units with `minidsp probe` ([identity notes](docs/NOTES-device-identity-and-dirac.md)).
 - [ ] The HT/HTx selectable-source bitmap at `0xFFEA` and the advanced Dirac controls (`mux_bypass`, `dirac_delay`, `mixer_fir`, `fir-ctrl`) are known from files only.
 - [ ] ezBEQ slot titles follow the active preset but not what other tools write into it. The board can't tell which catalogue entry a set of filters is.
+- [ ] A bypass switch changed in Device Console during measurement mode reaches the board's storage only with the next saved change. If the board restarts before that, ending the mode puts the old switch back.
+- [ ] The board keeps a mute, volume or source it still has to restore on an unplugged MiniDSP only in RAM, so a restart of the board before the MiniDSP is back loses it. A snapshot restore mutes first, so there the device stays muted anyway.
 - [ ] Replace the fixed wait after a MiniDSP is plugged into the ESP32 with polling and a limit.
 - [ ] Remove the Cargo workaround for external components once esp-idf-sys tracks component directories itself.
 

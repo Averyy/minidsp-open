@@ -189,7 +189,7 @@ This section defines the minidsp-rs-compatible daemon API surface.
 | `/devices/{id}/config` | `POST` | Empty body (200) | Change any parameters, including master status |
 | `/devices/{id}/volume/{direction}` | `POST` | `MasterStatus` JSON | Convenience route for `up`, `down`, `toggle_mute` |
 | `/devices/{id}/source/{source}` | `POST` | `MasterStatus` JSON | Convenience route |
-| `/devices/{id}/preset/{preset}` | `POST` | `MasterStatus` JSON | Convenience route |
+| `/devices/{id}/preset/{preset}` | `POST` | `MasterStatus` JSON | Convenience route. A preset the device doesn't have gets 400 |
 | `/devices/{id}` | `WebSocket upgrade` | — | Compatibility WebSocket endpoint, with query params |
 | `/devices/{id}/ws` | `WebSocket upgrade` | — | Raw frame bridge compatibility endpoint |
 
@@ -722,7 +722,7 @@ These are allowed, but they are not part of the compatibility contract unless la
   - `minidsp snapshot import <file>`
   - `snapshot export --allow-partial` writes an explicitly incomplete artifact instead of refusing it
 - `GET /status` — ESP32 status/rattle UI; no upstream counterpart and no desktop page
-- measurement-mode endpoints. 409 when the mode is already on, the current bypass switches aren't known, or another preset is active; restoring with nothing saved gets 404. A bypass switch that is written while the mode is on (a filter loaded, a reset, a snapshot) keeps its new value when the mode ends
+- measurement-mode endpoints. 409 when the mode is already on, the current bypass switches aren't known, or another preset is active; restoring with nothing saved gets 404. A bypass switch that is written while the mode is on (a filter loaded, a reset, a snapshot) keeps its new value when the mode ends. While the mode is on, exporting or learning a snapshot gets 409, and so does copying the measured preset (over the bridges the answer is `00`): all its filters are bypassed, and the copy would lose which ones were on. Clients look for `measurement mode is active` in that error text, so keep those words. The mode survives a restart of the daemon or the board
 - measurement playback endpoints:
   - `POST /sync` echoes `clientTimeUs` and returns `serverTimeUs` from the same platform clock basis used by `/play.startedAtUs`
   - desktop currently uses `SystemTime`-derived Unix-epoch microseconds for both values; ESP32 uses the `esp_timer_get_time()` domain, with `/play.startedAtUs` preferring the UAC2 hardware start timestamp and falling back into that same timer domain

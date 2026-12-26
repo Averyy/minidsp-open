@@ -22,7 +22,7 @@ use minidsp_protocol::snapshot::{
 };
 use minidsp_protocol::source::Source;
 use minidsp_protocol::status::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -35,6 +35,10 @@ struct SavedPeqState {
 }
 
 static MEASUREMENTS: Mutex<BTreeMap<u32, SavedPeqState>> = Mutex::new(BTreeMap::new());
+
+/// Units whose stored measurement was read since the start. After that,
+/// `MEASUREMENTS` is newer than the stored copy.
+static MEASUREMENTS_LOADED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct PendingRestore {
@@ -1995,6 +1999,7 @@ impl DeviceState {
     }
 
     pub fn copy_preset(&self) -> Result<(), UsbHidError> {
+        self.refuse_copy_of_measurement()?;
         self.expect_write_ok_slow(&commands::copy_preset(true), "copy preset")?;
         // Mirror Device Console's verifyProgram check: read 0xFFA3 and bail if
         // the device reports a failed flash persist (status > 0x0D).
@@ -2006,10 +2011,7 @@ impl DeviceState {
                 eeprom::VERIFY_PROGRAM_OK_MAX
             )));
         }
-        let copied = *self.active_preset.lock().unwrap_or_else(|e| e.into_inner());
-        if copied.is_some() {
-            self.end_measurement_if(|preset| Some(preset) != copied);
-        }
+        self.end_replaced_measurement();
         self.persist_peq_shadow();
         Ok(())
     }
@@ -2040,6 +2042,7 @@ impl DeviceState {
         let active = *self.active_preset.lock().unwrap_or_else(|e| e.into_inner());
         self.invalidate_snapshot_trust(active);
         self.end_measurement_if(|preset| Some(preset) == active);
+        self.persist_measurement_or_warn();
         self.write_flash_image_block(
             FLASH_BLOCK_PRESET_VALUES,
             &build_preset_values_block(image.params),
@@ -2403,6 +2406,10 @@ impl DeviceState {
                     bands: bands.clone(),
                 },
             );
+        if let Err(err) = self.persist_measurement() {
+            self.end_measurement_if(|_| true);
+            return Err(err);
+        }
         for &(addr, _) in &bands {
             self.write_filter_bypass(addr, true)?;
         }
@@ -2462,7 +2469,96 @@ impl DeviceState {
         }
     }
 
-    fn end_measurement_if(&self, replaced: impl Fn(u8) -> bool) {
+    /// Every filter is bypassed during a measurement. A copy made meanwhile
+    /// would lose which ones the user had switched on.
+    pub(crate) fn refuse_while_measuring(
+        &self,
+        copied: impl Fn(u8) -> bool,
+    ) -> Result<(), UsbHidError> {
+        match self.saved_measurement() {
+            Some(saved) if copied(saved.preset) => Err(UsbHidError::Conflict(format!(
+                "measurement mode is active on preset {}; end it first",
+                saved.preset
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn refuse_copy_of_measurement(&self) -> Result<(), UsbHidError> {
+        let active = self.get_master_status()?.preset;
+        self.refuse_while_measuring(|preset| preset == active)
+    }
+
+    /// A preset copy replaced every preset but the active one.
+    fn end_replaced_measurement(&self) {
+        let copied = *self.active_preset.lock().unwrap_or_else(|e| e.into_inner());
+        if copied.is_some() {
+            self.end_measurement_if(|preset| Some(preset) != copied);
+        }
+    }
+
+    /// The filters stay bypassed over a restart, so the switches to put back
+    /// must survive it too. Writes only on a change.
+    fn persist_measurement(&self) -> Result<(), UsbHidError> {
+        let Some(nvs) = self.nvs.get() else {
+            return Ok(());
+        };
+        let key = measurement_nvs_key(self.serial);
+        EspNvs::<NvsDefault>::new(nvs.clone(), PEQ_NVS_NAMESPACE, true)
+            .and_then(|ns| {
+                let Some(saved) = self.saved_measurement() else {
+                    return ns.remove(&key).map(|_| ());
+                };
+                let blob = encode_measurement(&saved);
+                let mut stored = vec![0u8; ns.blob_len(&key)?.unwrap_or(0)];
+                if ns.get_blob(&key, &mut stored)? == Some(blob.as_slice()) {
+                    return Ok(());
+                }
+                ns.set_blob(&key, &blob)
+            })
+            .map_err(|err| {
+                UsbHidError::Protocol(format!("cannot save the measurement state: {err}"))
+            })
+    }
+
+    pub(crate) fn persist_measurement_or_warn(&self) {
+        if let Err(err) = self.persist_measurement() {
+            warn!("{err}");
+        }
+    }
+
+    fn load_measurement(&self, nvs: &EspDefaultNvsPartition) {
+        if !MEASUREMENTS_LOADED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.serial)
+        {
+            return;
+        }
+        let key = measurement_nvs_key(self.serial);
+        let Ok(ns) = EspNvs::<NvsDefault>::new(nvs.clone(), PEQ_NVS_NAMESPACE, false) else {
+            return;
+        };
+        let Ok(Some(len)) = ns.blob_len(&key) else {
+            return;
+        };
+        let mut stored = vec![0u8; len];
+        let blob = ns.get_blob(&key, &mut stored).ok().flatten();
+        let Some(saved) = blob.and_then(decode_measurement) else {
+            warn!("the saved measurement state is unreadable");
+            return;
+        };
+        info!(
+            "measurement mode is still active on preset {}",
+            saved.preset
+        );
+        MEASUREMENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.serial, saved);
+    }
+
+    pub(crate) fn end_measurement_if(&self, replaced: impl Fn(u8) -> bool) {
         let mut measurements = MEASUREMENTS.lock().unwrap_or_else(|e| e.into_inner());
         if measurements
             .get(&self.serial)
@@ -2500,6 +2596,7 @@ impl DeviceState {
     /// non-fatal — we just log and keep the in-memory default.
     pub fn load_peq_shadow_from_nvs(&self, nvs: &EspDefaultNvsPartition) {
         let _ = self.nvs.set(nvs.clone());
+        self.load_measurement(nvs);
         let ns = match EspNvs::<NvsDefault>::new(nvs.clone(), PEQ_NVS_NAMESPACE, false) {
             Ok(ns) => ns,
             Err(e) => {
@@ -2553,6 +2650,7 @@ impl DeviceState {
     /// boundaries — on every `/config` POST tail, after measurement-mode
     /// enter/restore, etc. — not on every individual biquad write.
     pub(crate) fn persist_peq_shadow(&self) {
+        self.persist_measurement_or_warn();
         let Some(nvs) = self.nvs.get() else {
             return;
         };
@@ -3179,6 +3277,9 @@ impl DeviceState {
     /// the in-memory shadow state so `/config` reflects TCP bridge /
     /// WebSocket activity.
     pub fn raw_command(&self, payload: &[u8]) -> Result<Vec<u8>, UsbHidError> {
+        if payload.first() == Some(&commands::CMD_COPY_PRESET) {
+            self.refuse_copy_of_measurement()?;
+        }
         if matches!(
             payload.first().copied(),
             Some(
@@ -3291,6 +3392,10 @@ impl DeviceState {
     /// Parse a raw write payload and update in-memory shadow state for
     /// successful bridge / WebSocket writes.
     fn mirror_raw_to_shadow(&self, payload: &[u8]) {
+        if payload.first() == Some(&commands::CMD_COPY_PRESET) {
+            self.end_replaced_measurement();
+            return;
+        }
         if let Some((addr, coeffs)) = parse_raw_write_biquad(payload, self.dialect()) {
             if let Ok(mut shadow) = self.peq_shadow.lock() {
                 if let Some(entry) = shadow.get_mut(&addr) {
@@ -3543,6 +3648,32 @@ const PEQ_SHADOW_PRESET_UNKNOWN: u8 = 0xFF;
 
 fn peq_nvs_key(serial: u32) -> String {
     format!("s{serial:08x}")
+}
+
+fn measurement_nvs_key(serial: u32) -> String {
+    format!("m{serial:08x}")
+}
+
+/// The preset, then an address and a bypass switch per band.
+fn encode_measurement(saved: &SavedPeqState) -> Vec<u8> {
+    let mut blob = vec![saved.preset];
+    for &(addr, bypass) in &saved.bands {
+        blob.extend(addr.to_le_bytes());
+        blob.push(bypass.into());
+    }
+    blob
+}
+
+fn decode_measurement(blob: &[u8]) -> Option<SavedPeqState> {
+    let (&preset, bands) = blob.split_first()?;
+    if bands.is_empty() || bands.len() % 3 != 0 {
+        return None;
+    }
+    let bands = bands
+        .chunks_exact(3)
+        .map(|band| (u16::from_le_bytes([band[0], band[1]]), band[2] != 0))
+        .collect();
+    Some(SavedPeqState { preset, bands })
 }
 
 /// Binary-encode the PEQ shadow for NVS persistence. Layout:

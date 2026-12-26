@@ -31,6 +31,12 @@ pub async fn execute_raw_bridge_command(
     if !is_read(opcode) && state.operation_active_for(client).await {
         return Err("device busy".into());
     }
+    if opcode == commands::CMD_COPY_PRESET {
+        client
+            .refuse_copy_of_measurement()
+            .await
+            .map_err(|err| err.to_string())?;
+    }
     let _master = match opcode {
         commands::CMD_SET_VOLUME | commands::CMD_SET_MUTE | commands::CMD_SET_SOURCE => {
             Some(state.lock_master(client).await)

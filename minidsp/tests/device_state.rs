@@ -6,7 +6,10 @@ mod fake_hd;
 use fake_hd::{FakeHd, Memory};
 use minidsp::client::{ClientError, MiniDspClient};
 use minidsp_protocol::{commands::*, device::probe::identify, status::ConfigReadbackSource};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::Semaphore;
 
 async fn connect() -> (MiniDspClient, Arc<Mutex<Memory>>) {
@@ -58,6 +61,77 @@ async fn only_saved_gains_survive_a_preset_switch() {
         output_gain(&client, 0).await,
         (-6.0, ConfigReadbackSource::Default)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_answer_does_not_cost_what_is_known_about_the_device() {
+    let (client, memory) = connect().await;
+    let gain = identify(10, 100).dsp_table.unwrap().outputs[0].gain;
+    client.set_channel_gain(gain, -20.0).await.unwrap();
+    let token = client.queue().snapshot_token();
+    assert!(token.is_some());
+
+    for slow in [
+        (|command| command[0] == CMD_READ_FLASH) as fn(&[u8]) -> bool,
+        |command| command[0] == CMD_READ_FLOATS,
+    ] {
+        memory.lock().unwrap().slow = Some((slow, Duration::from_millis(3300)));
+        client.poll_active_preset().await.unwrap();
+        client.get_status_summary().await.unwrap();
+        memory.lock().unwrap().slow = None;
+        assert_eq!(client.queue().snapshot_token(), token);
+        assert_eq!(
+            output_gain(&client, 0).await,
+            (-20.0, ConfigReadbackSource::Shadow)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_levels_hold_up_neither_the_status_nor_a_mute() {
+    let meters = identify(10, 100).dsp_table.unwrap().meters;
+    for spoil in [
+        (|memory, _| memory.garbled = Some(CMD_READ_FLOATS)) as fn(&mut Memory, &[u16]),
+        |memory, meters| {
+            for &addr in meters {
+                memory.ram.insert(addr, f32::NAN.to_le_bytes());
+            }
+        },
+        |memory, _| {
+            memory.slow = Some((|sent| sent[0] == CMD_READ_FLOATS, Duration::from_secs(3600)));
+        },
+        |memory, _| {
+            memory.slow = Some((
+                |sent| sent[0] == CMD_READ_FLOATS && sent[3] > 1,
+                Duration::from_secs(3600),
+            ));
+        },
+    ] {
+        let (client, memory) = connect().await;
+        spoil(
+            &mut memory.lock().unwrap(),
+            &[meters.input, meters.output].concat(),
+        );
+        client.get_status_summary().await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let status = client.get_status_summary().await.unwrap();
+        assert!(status.input_levels.iter().all(|&level| level == -140.0));
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let polling = async {
+            loop {
+                client.get_status_summary_polled().await.unwrap();
+            }
+        };
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            result = client.set_mute(true) => result.unwrap(),
+            () = polling => unreachable!(),
+        }
+        assert_eq!(memory.lock().unwrap().master[1], 1);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -129,6 +203,65 @@ async fn filters_set_during_a_measurement_are_not_switched_back() {
     client.enter_measurement_mode().await.unwrap();
     client.reset_active_preset_to_defaults().await.unwrap();
     client.enter_measurement_mode().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_measurement_is_neither_copied_nor_exported() {
+    let (client, memory) = connect().await;
+    client.reset_all_peq_to_defaults().await.unwrap();
+    client.enter_measurement_mode().await.unwrap();
+    memory.lock().unwrap().sent.clear();
+    assert!(matches!(
+        client.copy_preset_verified().await,
+        Err(ClientError::Conflict(_))
+    ));
+    assert!(matches!(
+        client.capture_device_snapshot().await,
+        Err(ClientError::Conflict(_))
+    ));
+    assert!(matches!(
+        client.learn_device_snapshot().await,
+        Err(ClientError::Conflict(_))
+    ));
+    assert!(
+        memory
+            .lock()
+            .unwrap()
+            .sent
+            .iter()
+            .all(|payload| !is_write_command(payload[0]))
+    );
+    client.restore_measurement_mode().await.unwrap();
+    client.copy_preset_verified().await.unwrap();
+    client.capture_device_snapshot().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filter_writes_and_measurements_at_once_do_not_block_each_other() {
+    let (client, _memory) = connect().await;
+    let client = Arc::new(client);
+    client.reset_all_peq_to_defaults().await.unwrap();
+    let writer = {
+        let client = client.clone();
+        let addr = identify(10, 100).dsp_table.unwrap().inputs[0].peq[0].addr;
+        tokio::spawn(async move {
+            for _ in 0..2000 {
+                client.bypass_filter(addr, false).await.unwrap();
+            }
+        })
+    };
+    let measuring = tokio::spawn(async move {
+        for _ in 0..200 {
+            client.enter_measurement_mode().await.ok();
+            client.restore_measurement_mode().await.ok();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        writer.await.unwrap();
+        measuring.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(start_paused = true)]

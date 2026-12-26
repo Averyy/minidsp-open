@@ -43,7 +43,13 @@ can't be refused because a long batch is running.
 - An interrupted FIR load restarts from `FirLoadStart` once.
 
 Default reply timeouts are 10 s, or 35 s for preset copy, reset and flash
-blocks. Commands in a batch get 30 s. Meter and DSP reads use 750 ms.
+blocks. Commands in a batch get 30 s. Meter and DSP reads, and the daemon's
+own status check every second, use 5 s: a 2x4 HD can be silent for 3.3 s while it
+loads a preset, and giving up too early costs a reconnect, after which routes,
+mutes and gains count as unknown. Level data that doesn't fit the request ends
+the wait after another 750 ms. After a level read without a usable answer, the
+next one, and that same read from then on, wait only 750 ms until it succeeds, so
+a device without readable levels doesn't hold up a mute.
 
 ## Timing measured on a 2x4 HD (DSP 100)
 

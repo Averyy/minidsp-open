@@ -50,6 +50,13 @@ pub enum ClientError {
     Snapshot(#[from] SnapshotError),
 }
 
+/// Level reads, by address and count, whose latest try got no usable answer.
+#[derive(Default)]
+struct UnansweredLevels {
+    last: bool,
+    runs: HashSet<(u16, usize)>,
+}
+
 /// The PEQ bypass switches measurement mode changed. Coefficients are left
 /// alone, so a filter this controller never saw can't be lost.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -101,8 +108,12 @@ const RESET_MIN_OUTAGE: Duration = Duration::from_millis(500);
 const FIR_LOAD_END_TIMEOUT: Duration = Duration::from_secs(60);
 const GAIN_VERIFY_TOLERANCE_DB: f32 = 0.2;
 const SILENT_METER_DB: f32 = -140.0;
-const DSP_READ_TIMEOUT: Duration = Duration::from_millis(750);
-const METER_READ_TIMEOUT: Duration = Duration::from_millis(750);
+/// Longer than the 3.3 s a 2x4 HD can stay silent while it loads a preset: a
+/// missed answer costs a reconnect, and with it everything known about the device.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// For level reads after one that got no answer, so that a device without
+/// readable levels doesn't hold up a mute.
+const UNANSWERED_LEVEL_TIMEOUT: Duration = Duration::from_millis(750);
 const FLASH_BLOCK_PRESET_VALUES: u8 = 0x01;
 const FLASH_BLOCK_PRESET_BYPASS: u8 = 0x02;
 const IDENTITY_ATTEMPTS: u32 = 5;
@@ -216,6 +227,7 @@ pub struct MiniDspClient {
     active_preset: Mutex<Option<u8>>,
     /// Newest status answer applied to `active_preset`.
     status_sequence: Mutex<u64>,
+    unanswered_levels: std::sync::Mutex<UnansweredLevels>,
     /// Serializes state transitions so overlapping preset/reset calls cannot
     /// race against stale status while the device is still applying one.
     pub(crate) state_transition_lock: Mutex<()>,
@@ -371,6 +383,7 @@ impl MiniDspClient {
             skip_trusted_shadow_capture_once: Arc::default(),
             active_preset: Mutex::default(),
             status_sequence: Mutex::default(),
+            unanswered_levels: Default::default(),
             state_transition_lock: Mutex::default(),
         }
     }
@@ -463,7 +476,7 @@ impl MiniDspClient {
     /// client is asking.
     pub async fn poll_active_preset(&self) -> Result<(), ClientError> {
         if !self.queue.is_levels_paused() {
-            self.get_master_status_with_timeout_and_priority(Priority::Low, METER_READ_TIMEOUT)
+            self.get_master_status_with_timeout_and_priority(Priority::Low, READ_TIMEOUT)
                 .await?;
         }
         Ok(())
@@ -1471,6 +1484,7 @@ impl MiniDspClient {
             bypass: false,
         });
         entry.coeffs = *coeffs;
+        drop(shadow);
         self.peq_readback_known
             .lock()
             .await
@@ -1500,6 +1514,7 @@ impl MiniDspClient {
             bypass: false,
         });
         entry.bypass = bypass;
+        drop(shadow);
         self.peq_readback_known
             .lock()
             .await
@@ -1788,36 +1803,25 @@ impl MiniDspClient {
 
     /// Read float values from DSP memory.
     pub async fn read_floats(&self, addr: u16, count: u8) -> Result<Vec<f32>, ClientError> {
-        self.read_floats_with_priority(addr, count, Priority::Normal)
+        self.read_floats_within(addr, count, Priority::Normal, READ_TIMEOUT)
             .await
     }
 
-    async fn read_floats_with_priority(
+    async fn read_floats_within(
         &self,
         addr: u16,
         count: u8,
         priority: Priority,
+        timeout: Duration,
     ) -> Result<Vec<f32>, ClientError> {
-        self.read_floats_with_timeout(addr, count, priority, Some(DSP_READ_TIMEOUT))
-            .await
-    }
-
-    async fn read_floats_with_timeout(
-        &self,
-        addr: u16,
-        count: u8,
-        priority: Priority,
-        timeout: Option<Duration>,
-    ) -> Result<Vec<f32>, ClientError> {
-        let payload = commands::read_floats(addr, count, &self.profile.dialect);
-        let resp = match timeout {
-            Some(timeout) => {
-                self.queue
-                    .execute_with_timeout(payload, priority, timeout)
-                    .await?
-            }
-            None => self.queue.execute(payload, priority).await?,
-        };
+        let resp = self
+            .queue
+            .execute_with_timeout(
+                commands::read_floats(addr, count, &self.profile.dialect),
+                priority,
+                timeout,
+            )
+            .await?;
         match resp {
             Response::Floats(values) => Ok(values),
             _ => Err(ClientError::Protocol(
@@ -1831,7 +1835,7 @@ impl MiniDspClient {
         let req = commands::read_floats(addr, count, &self.profile.dialect);
         let raw = self
             .queue
-            .execute_typed_raw_with_timeout(req.clone(), Priority::Normal, DSP_READ_TIMEOUT)
+            .execute_typed_raw_with_timeout(req.clone(), Priority::Normal, READ_TIMEOUT)
             .await?;
         commands::parse_param_words_response_for_request(&req, &raw).ok_or_else(|| {
             ClientError::Protocol("unexpected raw response to typed ReadFloats".into())
@@ -1842,7 +1846,7 @@ impl MiniDspClient {
         let req = commands::read_floats(addr, count, &self.profile.dialect);
         let raw = self
             .queue
-            .execute_typed_raw_with_timeout(req.clone(), Priority::Normal, DSP_READ_TIMEOUT)
+            .execute_typed_raw_with_timeout(req.clone(), Priority::Normal, READ_TIMEOUT)
             .await?;
         commands::parse_param_words_be_response_for_request(&req, &raw).ok_or_else(|| {
             ClientError::Protocol("unexpected raw response to big-endian ReadFloats".into())
@@ -1876,6 +1880,7 @@ impl MiniDspClient {
     /// reports a status byte above [`eeprom::VERIFY_PROGRAM_OK_MAX`], which
     /// Device Console treats as a failed flash persist.
     pub async fn copy_preset_verified(&self) -> Result<(), ClientError> {
+        self.refuse_copy_of_measurement().await?;
         self.invalidate_readback_for_command(&commands::copy_preset(true))
             .await;
         let response = self
@@ -1890,9 +1895,7 @@ impl MiniDspClient {
                 eeprom::VERIFY_PROGRAM_OK_MAX
             )));
         }
-        if let Some(copied) = *self.active_preset.lock().await {
-            self.end_measurement_if(|preset| preset != copied).await;
-        }
+        self.end_replaced_measurement().await;
         Ok(())
     }
 
@@ -2346,7 +2349,9 @@ impl MiniDspClient {
             }
             // Half a filter, or none, can send a driver what it can't take.
             if let Err(mute_err) = self.set_mute(true).await {
-                tracing::warn!("failed to mute after an incomplete FIR transfer: {mute_err}");
+                return Err(ClientError::Protocol(format!(
+                    "the FIR filter is incomplete and the device could not be muted ({mute_err}); mute it before you load the filter again: {err}"
+                )));
             }
             return Err(ClientError::Protocol(format!(
                 "the FIR filter is incomplete, so the device was muted; load the filter again, then unmute: {err}"
@@ -2573,7 +2578,34 @@ impl MiniDspClient {
         }
     }
 
-    async fn end_measurement_if(&self, replaced: impl Fn(u8) -> bool) {
+    /// Every filter is bypassed during a measurement. A copy made meanwhile
+    /// would lose which ones the user had switched on.
+    pub(crate) async fn refuse_while_measuring(
+        &self,
+        copied: impl Fn(u8) -> bool,
+    ) -> Result<(), ClientError> {
+        match self.saved_peq.lock().await.as_ref() {
+            Some(saved) if copied(saved.preset) => Err(ClientError::Conflict(format!(
+                "measurement mode is active on preset {}; end it first",
+                saved.preset
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// A preset copy replaced every preset but the active one.
+    pub(crate) async fn end_replaced_measurement(&self) {
+        if let Some(copied) = *self.active_preset.lock().await {
+            self.end_measurement_if(|preset| preset != copied).await;
+        }
+    }
+
+    pub async fn refuse_copy_of_measurement(&self) -> Result<(), ClientError> {
+        let active = self.get_master_status().await?.preset;
+        self.refuse_while_measuring(|preset| preset == active).await
+    }
+
+    pub(crate) async fn end_measurement_if(&self, replaced: impl Fn(u8) -> bool) {
         self.saved_peq
             .lock()
             .await
@@ -3337,9 +3369,33 @@ impl MiniDspClient {
         count: usize,
         priority: Priority,
     ) -> Result<Vec<f32>, ClientError> {
-        let values = self
-            .read_floats_with_timeout(addr, count as u8, priority, Some(METER_READ_TIMEOUT))
-            .await?;
+        let unanswered = || {
+            self.unanswered_levels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let known = {
+            let unanswered = unanswered();
+            unanswered.last || unanswered.runs.contains(&(addr, count))
+        };
+        let timeout = if known {
+            UNANSWERED_LEVEL_TIMEOUT
+        } else {
+            READ_TIMEOUT
+        };
+        let result = self
+            .read_floats_within(addr, count as u8, priority, timeout)
+            .await;
+        {
+            let mut unanswered = unanswered();
+            unanswered.last = result.is_err();
+            if result.is_err() {
+                unanswered.runs.insert((addr, count));
+            } else {
+                unanswered.runs.remove(&(addr, count));
+            }
+        }
+        let values = result?;
         if values.len() != count {
             return Err(ClientError::Protocol(format!(
                 "meter read at addr {addr} returned {} values, expected {count}",
