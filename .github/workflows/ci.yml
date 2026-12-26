@@ -75,7 +75,7 @@ jobs:
             target
           key: host-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: host-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}-
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
 
   # Host tests for the catalogue builder, the live-validation harness and the
   # ESP32 status page. They need no network, hardware or Python packages.
