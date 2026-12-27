@@ -56,7 +56,7 @@ live in [PROGRESS.md](PROGRESS.md).
 - Requests to the board with `Transfer-Encoding: chunked` get 411, and a body that ends early gets 400 instead of being used as it is.
 - The hosted page's files are cached by the browser for good and the catalogue is sent only when it has changed, which makes repeat visits much faster.
 - `tools/build-catalogue.py` builds everything from one upstream commit, replaces the output folder only when all checks pass, and fails when the optimised profile is unavailable (`--allow-authored-fallback` builds without it). Entries that can't be represented are skipped with a warning.
-- CI also tests on macOS and Windows and lints the firmware, and a release needs the full test suite to pass.
+- CI also tests on Windows and lints the firmware, and a release needs the full test suite to pass.
 
 ### Fixed
 

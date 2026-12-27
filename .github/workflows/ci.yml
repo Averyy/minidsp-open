@@ -52,12 +52,8 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
 
-  host-other:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15, windows-latest]
-    runs-on: ${{ matrix.runner }}
+  host-windows:
+    runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -73,8 +69,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: host-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: host-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}-
+          key: host-windows-latest-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: host-windows-latest-${{ hashFiles('Cargo.lock') }}-
       - run: cargo test --workspace --locked --no-fail-fast
 
   # Host tests for the catalogue builder, the live-validation harness and the

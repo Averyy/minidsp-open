@@ -5,7 +5,7 @@ stay in the linked files; [PROGRESS.md](../PROGRESS.md) lists every open item.
 
 ## Now
 
-- [ ] Get every check on [pull request 1](https://github.com/Averyy/minidsp-open/pull/1) green.
+- [ ] Get every check on [pull request 1](https://github.com/Averyy/minidsp-open/pull/1) green, and run the desktop tests on a Mac (GitHub no longer does).
 - [ ] Merge to `main`, best by 2027-01-01. The last commit there is from 2026-11-02, and GitHub turns off scheduled workflows in a public repository after 60 days without activity. Pushes to other branches may count, but that isn't confirmed. If the catalogue sync does stop, turn it back on in the Actions tab.
 
 Merging changes no firmware or downloads; those need a release. It does change the
@@ -35,6 +35,7 @@ Everything here except item 4 changes firmware, so it needs the hardware session
 ## Before a release
 
 - [ ] The hardware session has passed.
+- [ ] The desktop tests pass on a Mac (command in [CONTRIBUTING.md](../CONTRIBUTING.md)).
 - [ ] Set up the ESP32 toolchain again on the development Mac: `~/export-esp.sh` is missing. The `espup install` command is in [CONTRIBUTING.md](../CONTRIBUTING.md).
 - [ ] Choose the version number and move the changelog's Unreleased section under it.
 

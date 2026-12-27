@@ -92,7 +92,8 @@ In override mode, `ESP_IDF_GLOB_UAC2_*` tracks the driver's C sources, headers, 
   cargo test --workspace --locked
   ```
 
-- CI also runs `cargo test` on macOS and Windows, builds the ESP32 firmware (with and without `dev-updater-override`), runs `tools/esp-cargo clippy` on it (warnings don't fail the job), and runs the host tests for the tools and status page: `uv run --no-project python tools/test-build-catalogue.py`, `uv run --offline --no-project python tools/test-live-validation.py`, `node --test tools/test-status-page.cjs`.
+- CI also runs `cargo test` on Windows, builds the ESP32 firmware (with and without `dev-updater-override`), runs `tools/esp-cargo clippy` on it (warnings don't fail the job), and runs the host tests for the tools and status page: `uv run --no-project python tools/test-build-catalogue.py`, `uv run --offline --no-project python tools/test-live-validation.py`, `node --test tools/test-status-page.cjs`.
+- CI doesn't test macOS. Before a merge or a release, the maintainer runs `cargo test --workspace --locked --no-fail-fast` on a Mac.
 - Note anything you couldn't verify on hardware.
 - Record user-visible changes under Unreleased in [CHANGELOG.md](CHANGELOG.md), and keep [PROGRESS.md](PROGRESS.md) limited to current status and open items.
 
