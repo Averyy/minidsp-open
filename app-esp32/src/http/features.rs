@@ -741,9 +741,10 @@ fn send_stopped<C: esp_idf_svc::http::server::Connection>(
     req: esp_idf_svc::http::server::Request<C>,
     stopped: &StoppedWrite<UsbHidError>,
 ) -> Result<(), C::Error> {
+    let status = stopped.status(usb_status);
     match stopped {
-        Stopped::Busy => send_error(req, 409, DEVICE_BUSY),
-        Stopped::Failed(_, error) => send_usb_error(req, error),
+        Stopped::Busy => send_error(req, status, DEVICE_BUSY),
+        Stopped::Failed { error, .. } => send_error(req, status, &error.to_string()),
     }
 }
 

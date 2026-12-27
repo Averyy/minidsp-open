@@ -238,7 +238,13 @@ fn setup_page_escapes_broadcast_network_names() {
 
 #[test]
 fn a_long_write_starts_over_once_when_the_device_comes_back() {
-    use resume::Stopped;
+    let failed = |device, error, started_over| {
+        Err(resume::Stopped::Failed {
+            device,
+            error,
+            started_over,
+        })
+    };
     // Each device is the number of writes it takes before it stops answering.
     let write = |first: usize, second: Option<usize>| {
         let mut written = Vec::new();
@@ -254,14 +260,30 @@ fn a_long_write_starts_over_once_when_the_device_comes_back() {
         (result, written)
     };
     assert_eq!(write(2, Some(9)), (Ok((9, "done")), vec![2, 4]));
-    assert_eq!(
-        write(2, Some(1)),
-        (Err(Stopped::Failed(Some(1), 1)), vec![2, 1])
-    );
-    assert_eq!(write(2, None), (Err(Stopped::Failed(None, 2)), vec![2]));
+    assert_eq!(write(2, Some(1)), (failed(Some(1), 1, true), vec![2, 1]));
+    assert_eq!(write(2, None), (failed(None, 2, false), vec![2]));
     let refused_by_a_device_that_still_answers = write(3, Some(9));
     assert_eq!(
         refused_by_a_device_that_still_answers,
-        (Err(Stopped::Failed(Some(3), 3)), vec![3])
+        (failed(Some(3), 3, false), vec![3])
     );
+}
+
+#[test]
+fn a_refusal_counts_as_a_failure_once_the_first_try_may_have_written() {
+    let refused_on_try = |refused: usize| {
+        let mut tries = 0;
+        let stopped = resume::run(
+            (),
+            |_| {
+                tries += 1;
+                Some(Err::<(), u16>(if tries == refused { 409 } else { 504 }))
+            },
+            |_, &status| status == 504,
+            |_, _| Some(()),
+        );
+        stopped.unwrap_err().status(|&status| status)
+    };
+    assert_eq!(refused_on_try(1), 409);
+    assert_eq!(refused_on_try(2), 500);
 }

@@ -61,7 +61,7 @@ runs 0.2.x. The access point and page checks need a phone.
 - [ ] `POST /debug/usb/reset-bus` and `POST /debug/usb/stall` with audio open but silent, then during a quiet signal. The MiniDSP comes back by itself.
 - [ ] Unplug the MiniDSP during a rattle session at low volume. After replugging, volume and source are the old ones.
 - [ ] Retries after a stall, with every ezBEQ page closed, because the board's own status reads count too. Before each request send `POST /debug/usb/stall {"afterCommands": 15}` and start within a few seconds: load a BEQ filter, clear it, reset a preset, enter and end measurement mode, `/config` with filters, and reset all presets last. Each takes about a minute and answers 200, and the filters are right.
-- [ ] The same with `/config` that has filters but no preset, switching the preset on the remote while the MiniDSP is away. It answers 409 and the other preset is untouched. Then with a volume and filters, turning the device down on the remote during the wait: it stays down.
+- [ ] The same with `/config` that has filters but no preset, switching the preset on the remote while the MiniDSP is away. It answers 500 and the other preset is untouched. Then with a volume and filters, turning the device down on the remote during the wait: it stays down.
 - [ ] Import the snapshot again, because the resets replaced whole presets.
 - [ ] Unplug it during a snapshot restore. The device stays muted, and a second restore finishes.
 

@@ -49,7 +49,8 @@ live in [PROGRESS.md](PROGRESS.md).
 - A catalogue check that fails while a bundle is installed is retried after 5 minutes instead of a day later.
 - If WiFi can't start at boot, the board restarts after 5 minutes to try again instead of staying offline until someone resets it.
 - `POST /devices/0/display` and `/dre` on the board check the whole request before writing, and refuse a wrong type with 400 instead of ignoring it.
-- ezBEQ loads, clears and slot edits, preset and filter resets, measurement mode and `POST /config` on the board start over once if the MiniDSP stops answering partway, as a snapshot restore already does. They used to fail. A volume or mute is never set a second time, and requests with a source change or a FIR filter still fail.
+- ezBEQ loads, clears and slot edits, preset and filter resets, measurement mode and `POST /config` on the board start over once if the MiniDSP stops answering partway, as a snapshot restore already does. They used to fail. A volume or mute is never set a second time, and requests with a source change or a FIR filter still fail. If the MiniDSP comes back on another preset, a request that didn't name one stops with 500.
+- `POST /devices/0/config` and `POST /devices/0` on the board answer 409 only when nothing was written. A request that finds the device busy after its first writes gets 500.
 - An ezBEQ load that fails partway marks the slot `ERROR` and answers 500, instead of showing the title of filters that aren't there. Input gains set in ezBEQ are saved with the preset.
 - `/play` and `/rattle` are refused with 409 during a firmware update, and a restart waits up to 3 minutes for running work, such as a snapshot restore, to finish. New changes get 409 meanwhile.
 - WiFi names over 32 bytes and passwords outside 8 to 64 characters are refused on the setup page, with the reason.

@@ -98,7 +98,8 @@ recovery relies on.
    so writing them twice is safe. Volume and mute are never written a second time,
    because someone may have turned the device down since: a request whose volume or
    mute wasn't set yet fails instead of starting over. A request that means the
-   active preset stops with 409 if the MiniDSP comes back on another one. During
+   active preset stops with 500 if the MiniDSP comes back on another one: the first
+   try may have written part of it, and 409 would say that nothing was. During
    the wait other changes get 409, or 503 on the short routes (`volume`, `display`,
    `dre`, `bm`).
 

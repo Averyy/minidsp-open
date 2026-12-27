@@ -5,7 +5,30 @@ pub enum Stopped<D, E> {
     /// Nothing was written.
     Busy,
     /// Some of it may be written. The device is missing if it didn't come back.
-    Failed(Option<D>, E),
+    Failed {
+        device: Option<D>,
+        error: E,
+        started_over: bool,
+    },
+}
+
+impl<D, E> Stopped<D, E> {
+    pub fn status(&self, status_of: impl Fn(&E) -> u16) -> u16 {
+        match self {
+            Self::Busy => 409,
+            Self::Failed {
+                error,
+                started_over: true,
+                ..
+            } => status_after_writes(status_of(error)),
+            Self::Failed { error, .. } => status_of(error),
+        }
+    }
+}
+
+/// Clients take an answer below 500 to mean that nothing was written.
+pub fn status_after_writes(status: u16) -> u16 {
+    status.max(500)
 }
 
 /// Runs `work`, and once more from its start on the new connection if the first
@@ -17,20 +40,27 @@ pub fn run<D, T, E>(
     lost: impl FnOnce(&D, &E) -> bool,
     reconnect: impl FnOnce(D, &E) -> Option<D>,
 ) -> Result<(D, T), Stopped<D, E>> {
+    let failed = |device, error, started_over| {
+        Err(Stopped::Failed {
+            device,
+            error,
+            started_over,
+        })
+    };
     let error = match work(&device) {
         None => return Err(Stopped::Busy),
         Some(Ok(done)) => return Ok((device, done)),
         Some(Err(error)) => error,
     };
     if !lost(&device, &error) {
-        return Err(Stopped::Failed(Some(device), error));
+        return failed(Some(device), error, false);
     }
     let Some(device) = reconnect(device, &error) else {
-        return Err(Stopped::Failed(None, error));
+        return failed(None, error, false);
     };
     match work(&device) {
-        None => Err(Stopped::Failed(Some(device), error)),
+        None => failed(Some(device), error, true),
         Some(Ok(done)) => Ok((device, done)),
-        Some(Err(error)) => Err(Stopped::Failed(Some(device), error)),
+        Some(Err(error)) => failed(Some(device), error, true),
     }
 }

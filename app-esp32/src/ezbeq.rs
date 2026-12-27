@@ -709,7 +709,7 @@ fn send_stopped_slot<C: esp_idf_svc::http::server::Connection>(
 ) -> Result<(), C::Error> {
     match stopped {
         Stopped::Busy => send_beq_error(beq, req, 409, crate::http::DEVICE_BUSY),
-        Stopped::Failed(device, error) => {
+        Stopped::Failed { device, error, .. } => {
             fail_slots(device.as_deref(), beq, &[slot_idx]);
             send_beq_error(beq, req, 500, &error)
         }
@@ -1283,7 +1283,9 @@ pub fn register_routes(
             match patched {
                 Ok((_, body)) => send_json(req, 200, &body),
                 Err(Stopped::Busy) => send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
-                Err(Stopped::Failed(dev, error)) => {
+                Err(Stopped::Failed {
+                    device: dev, error, ..
+                }) => {
                     if !unfinished.is_empty() {
                         fail_slots(dev.as_deref(), &beq, &unfinished);
                     }

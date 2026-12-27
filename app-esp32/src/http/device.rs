@@ -1,5 +1,5 @@
 use super::*;
-use crate::resume::Stopped;
+use crate::resume::{status_after_writes, Stopped};
 
 pub(super) fn register_master_routes(
     server: &mut EspHttpServer<'static>,
@@ -144,9 +144,10 @@ pub(super) fn register_master_routes(
                 Ok(dev) => dev,
                 Err((status, message)) => return send_error(req, status, &message),
             };
-            let status = {
-                let _op = try_device_operation_or_409!(req, dev);
-                dev.get_status_summary()
+            let status = match dev.begin_operation_with_wait(OPERATION_WAIT) {
+                Some(_op) => dev.get_status_summary(),
+                None if steps.is_empty() => return send_error(req, 409, DEVICE_BUSY),
+                None => return send_error(req, status_after_writes(409), DEVICE_BUSY),
             };
             match status {
                 Ok(status) => send_json(req, 200, &master_status_json(&status)),
@@ -906,11 +907,13 @@ fn write_config(
             execute_steps(dev, steps, wanted)
         },
     );
-    match result {
-        Ok(_) => Ok(()),
-        Err(Stopped::Busy) => Err((409, DEVICE_BUSY.into())),
-        Err(Stopped::Failed(_, stopped)) => Err(stopped.failure),
-    }
+    result.map(|_| ()).map_err(|stopped| {
+        let status = stopped.status(|step: &StoppedStep| step.failure.0);
+        match stopped {
+            Stopped::Busy => (status, DEVICE_BUSY.into()),
+            Stopped::Failed { error, .. } => (status, error.failure.1),
+        }
+    })
 }
 
 struct StoppedStep {
@@ -964,6 +967,15 @@ fn run_steps(
     let mut dev = dev.clone();
     let mut rest = steps;
     while let Some(step) = rest.first() {
+        let written = rest.len() < steps.len();
+        let failed = |(status, error): Failure| {
+            let status = if written {
+                status_after_writes(status)
+            } else {
+                status
+            };
+            (status, format!("{}: {error}", step.path))
+        };
         if let ConfigOp::Source(source) = step.op {
             rest = &rest[1..];
             dev = set_source_with_audio_coordination(
@@ -974,7 +986,7 @@ fn run_steps(
                 SOURCE_SWITCH_RECOVERY_TIMEOUT,
                 context,
             )
-            .map_err(|(status, error)| (status, format!("{}: {error}", step.path)))?
+            .map_err(failed)?
             .0;
             continue;
         }
@@ -985,7 +997,7 @@ fn run_steps(
         let (now, later) = rest.split_at(until_source);
         let _op = dev
             .begin_operation_with_wait(OPERATION_WAIT)
-            .ok_or_else(|| (409, format!("{}: {DEVICE_BUSY}", step.path)))?;
+            .ok_or_else(|| failed((409, DEVICE_BUSY.into())))?;
         execute_steps(&dev, now, |_| true).map_err(|stopped| stopped.failure)?;
         rest = later;
     }
