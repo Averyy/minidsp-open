@@ -372,6 +372,8 @@ Note: `voloffsets` = Device Console XML `voloffsets="true"` on `<AUDIO_IN_SOURCE
 | 113 | Flex HT*, Flex HTx* | 48kHz | 8/8 | **No** | No | Old firmware, Dirac capable, no input PEQ |
 | 115 | Flex HT, Flex HTx | 48kHz | 8/8 | **Yes (10)** | No | New firmware, adds input PEQ + bass management, no Dirac |
 
+Device Console 1.2.5 (November 2026) added a 48 kHz mode for the 2x4 HD and Flex. MiniDSP says it is a different DSP structure with a different hardware ID. Neither is in this table yet: our data is from version 1.2.3.
+
 ## Address Table Status
 
 Canonical source:

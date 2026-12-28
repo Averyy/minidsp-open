@@ -61,6 +61,14 @@ ESP-IDF's host stack uses descriptor DMA. When the root port is off, the same
 halt function marks the channel halted without waiting, which is what the
 recovery relies on.
 
+Another project reports the same symptom with other hardware: on 2026-11-23 a
+[comment on esp-usb#633](https://github.com/espressif/esp-usb/issues/633)
+described an ESP32-S31 whose interrupt OUT write to a Stream Deck never
+completed, twice in about 45 replugs, until the root port was power-cycled. There
+it was the first write after a replug, not a long burst. That points at the ESP32
+side, but doesn't prove it. The halt that waits forever is still open there, and
+espressif/usb 1.7.0 (2026-12-17) has no fix for either; we use 1.6.0.
+
 ## Ruled out
 
 - **Leftover data in the periodic TX FIFO.** The FIFO holds 150 words; the
@@ -120,7 +128,10 @@ TCP bridge.
 
 ## Next steps
 
-- Run long snapshot restores over direct USB from a computer. If the MiniDSP
+- Run about 170 snapshot restores over direct USB from a computer
+  ([hardware session, step 1](TODO1-hardware-session.md#1-desktop-minidsp-on-the-computers-usb)).
+  At the rate of the dedicated ESP32 loops (2 in about 115), that many clean ones
+  would happen by chance only about 5% of the time. If the MiniDSP
   never stalls there, the trigger is on the ESP32 side (scheduling, timing or
   descriptor-DMA behaviour) and is worth chasing in the host stack. If it stalls
   there too (minidsp-rs retries failed writes up to 10 times, 250 ms apart, which

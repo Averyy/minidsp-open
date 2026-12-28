@@ -6,7 +6,7 @@ Bug reports, device reports, and pull requests are all welcome.
 
 Most of the device support is modelled from MiniDSP's own data and hasn't met real hardware. If you have a MiniDSP other than the 2x4 HD, the most useful thing you can send is an issue with:
 
-- `minidsp probe` output (it prints the hardware ID, DSP version, and firmware the device reports)
+- the output of `minidsp probe` and `minidsp debug id` (hardware ID, DSP version, firmware and serial number)
 - what you tried, what you expected, and what happened
 - `minidsp -o json` status output if the device talks at all
 

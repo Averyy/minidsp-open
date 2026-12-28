@@ -6,7 +6,7 @@ stay in the linked files; [PROGRESS.md](../PROGRESS.md) lists every open item.
 ## Now
 
 - [ ] Get every check on [pull request 1](https://github.com/Averyy/minidsp-open/pull/1) green, and run the desktop tests on a Mac (GitHub no longer does).
-- [ ] Merge to `main`, best by 2027-01-01. The last commit there is from 2026-11-02, and GitHub turns off scheduled workflows in a public repository after 60 days without activity. Pushes to other branches may count, but that isn't confirmed. If the catalogue sync does stop, turn it back on in the Actions tab.
+- [ ] Merge to `main`, best after the [hardware session](TODO1-hardware-session.md) and by 2027-01-01. If the session takes longer than that, the merge can go first, because it changes no firmware. The last commit there is from 2026-11-02, and GitHub turns off scheduled workflows in a public repository after 60 days without activity. Pushes to other branches may count, but that isn't confirmed. If the catalogue sync does stop, turn it back on in the Actions tab.
 
 Merging changes no firmware or downloads; those need a release. It does change the
 hosted page: the catalogue sync builds from `main`, so within about four hours it
@@ -28,16 +28,22 @@ Everything here except item 4 changes firmware, so it needs the hardware session
 
 ## With hardware
 
-1. [ ] The [first hardware session](TODO1-hardware-session.md): reads first, then writes, recovery and sound.
-2. [ ] Find out why the 2x4 HD stops answering during long writes from the ESP32 ([bug notes](bug-usb-hid-write-stall.md)). First run long restores over direct USB from a computer, to tell which side causes it.
-3. [ ] The [ESP32 sound checks](TODO1-esp32-usb-audio.md).
+One plan, in order: the [first hardware session](TODO1-hardware-session.md).
+
+1. [ ] MiniDSP on the computer: reads, a backup, writes, then the long restores that tell which side causes the [write stall](bug-usb-hid-write-stall.md).
+2. [ ] MiniDSP on the board: control, recovery and the [ESP32 sound checks](TODO1-esp32-usb-audio.md), first with the released USB driver, then with the updated one.
+3. [ ] DSP firmware 2.0 at 96 kHz, then Device Console through both bridges.
+4. [ ] The 48 kHz mode, only if someone needs it. It takes a new device profile first.
+
+Before step 2, set up the ESP32 toolchain again on the development Mac:
+`~/export-esp.sh` is missing. The `espup install` command is in
+[CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Before a release
 
-- [ ] The hardware session has passed.
+- [ ] Steps 1 to 5 of the hardware session have passed. DSP firmware 2.0 (step 6) should pass too; if it doesn't, the release notes say so.
 - [ ] The desktop tests pass on a Mac (command in [CONTRIBUTING.md](../CONTRIBUTING.md)).
-- [ ] Set up the ESP32 toolchain again on the development Mac: `~/export-esp.sh` is missing. The `espup install` command is in [CONTRIBUTING.md](../CONTRIBUTING.md).
-- [ ] Choose the version number and move the changelog's Unreleased section under it.
+- [ ] Choose the version number and move the changelog's Unreleased section under it. Builds of this branch still report 0.2.1; until then, `/devices/{id}/play/stop` in `GET /openapi.json` tells them apart from the released 0.2.1.
 
 ## Later
 

@@ -5,7 +5,8 @@ History is in [CHANGELOG.md](CHANGELOG.md). The latest release is
 
 The tree has a full review's worth of changes since then. They pass the host
 tests and both builds, but **none of them has run on hardware yet**. Do
-[the first hardware session](docs/TODO1-hardware-session.md) before a release.
+[the first hardware session](docs/TODO1-hardware-session.md) before a release. It
+starts with the MiniDSP on a computer, then moves to the board.
 
 ## What works
 
@@ -34,9 +35,11 @@ device is named.
 
 ### Device control and compatibility
 
-- [ ] Find out why the 2x4 HD sometimes stops answering during long write bursts from the ESP32 ([bug-usb-hid-write-stall.md](docs/bug-usb-hid-write-stall.md)). Next: long restores over direct USB from a computer, to tell which side causes it.
+- [ ] Find out why the 2x4 HD sometimes stops answering during long write bursts from the ESP32 ([bug-usb-hid-write-stall.md](docs/bug-usb-hid-write-stall.md)). Next: about 170 restores over direct USB from a computer, to tell which side causes it.
 - [ ] Try the restart of ezBEQ loads, resets, measurement mode and `/config` after such a stall on hardware. Preset copies, `/config` with a source change or FIR filter, and writes through the TCP bridge still fail, and the board recovers.
 - [ ] The remaining [manual hardware checks](docs/ref-live-validation.md#manual-hardware-checks), above all Device Console through both bridges, two devices at once, and models other than the 2x4 HD.
+- [ ] SHARC DSP firmware 2.0 (Device Console 1.2.5) for the 2x4 HD, DDRC-24, Flex and Flex DL: untested, also on units that stay at 96 kHz ([step 6](docs/TODO1-hardware-session.md#6-dsp-firmware-20-still-at-96-khz)).
+- [ ] The new 48 kHz mode of the 2x4 HD and Flex. MiniDSP says it has a different hardware ID, which we don't know, so such a unit gets basic support only, without filters. What support needs is in [step 7](docs/TODO1-hardware-session.md#7-optional-the-48-khz-mode).
 - [ ] Older SigmaStudio units: the miniSHARC's sample rate (48 or 96 kHz) and the 10x10 HD's (48 kHz here, 96 in minidsp-rs) need a real unit. The DDRC-88BM's ninth mixer row and output mixer aren't exposed.
 - [ ] Identify HA-DSP, DDRC-22, DDRC-88 and C-DSP 8x12 DL on real units with `minidsp probe` ([identity notes](docs/NOTES-device-identity-and-dirac.md)).
 - [ ] The HT/HTx selectable-source bitmap at `0xFFEA` and the advanced Dirac controls (`mux_bypass`, `dirac_delay`, `mixer_fir`, `fir-ctrl`) are known from files only.
@@ -66,7 +69,7 @@ Details in the [parity plan](docs/plan-widg-parity.md) and the
 
 The order for all of it is in [next steps](docs/TODO1-next-steps.md).
 
-1. [First hardware session](docs/TODO1-hardware-session.md), then a release.
+1. [First hardware session](docs/TODO1-hardware-session.md), then a release. DSP firmware 2.0 comes at its end, and 48 kHz support only if someone needs it.
 2. [ESP32 token sync](docs/TODO2-token-sync.md): keep each preset's values trustworthy when other tools write to the device.
 3. [Apple TV companion](docs/TODO2-ATV-Companion.md): prove reconnecting on the ESP32 before building a page for it.
 4. [Shared code between both builds](docs/TODO3-shared-arch-codebase.md).

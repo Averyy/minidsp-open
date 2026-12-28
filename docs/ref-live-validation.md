@@ -24,9 +24,10 @@ run against a fake device and don't show that hardware works.
 
 - The suite expects the current API. Don't run it against v0.2.1 or older:
   its measurement-mode step could leave guessed filters on a tuned unit.
-- Save the MiniDSP's configuration with Device Console, and turn the amplifiers
-  off or the volume to -60 dB
-  ([first session](TODO1-hardware-session.md#before-anything-else)).
+- Back up the MiniDSP's configuration, and turn the amplifiers off or the volume to
+  -60 dB ([first session](TODO1-hardware-session.md#before-anything-else)).
+- Leave out `--manual-device-console` until the unit may be updated: Device Console
+  1.2.5 and newer can require new DSP firmware before it opens a unit.
 - Keep the unit idle, stop other clients and close Device Console except at its
   checkpoint. Leave measurement mode first if it is on.
 - Clear the ESP32 password. The suite sends no credentials, any `401` is a hard

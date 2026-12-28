@@ -7,6 +7,12 @@ status. The stable request, timing, marker, and rattle contracts are in
 
 ## Open checks
 
+These belong to steps 4 and 5 of the [hardware session](TODO1-hardware-session.md):
+run them with the released USB driver first, and repeat the failure and recovery
+ones with the updated driver. Unplugs, hung requests, failed restarts and missed
+disconnects have passed in a one-off simulation of the firmware's playback code
+(2026-12-27), not on hardware.
+
 Timing and formats:
 
 - [ ] Measure physical analog output duration against the shared sample plan. Software enqueue completion includes ring-buffer backpressure and isn't an output-clock measurement.
@@ -19,7 +25,9 @@ Failure and recovery:
 
 - [ ] Interrupt active playback with a USB disconnect, confirm bounded cleanup without a crash, then replug and check control and audio recovery.
 - [ ] Exercise a failed audio close and confirm the cleanup worker retains the handle and retries until the interface is released.
-- [ ] Force a hung control endpoint and confirm root-port recycle works while the open gate is held, including failure paths that must allow later reopening.
+- [ ] Force a hung control endpoint and confirm root-port recycle works while the open gate is held, including failure paths that must allow later reopening. Do it with the hang starting before `/play`, during it, and as it stops with another source to switch back to.
+- [ ] Unplug the MiniDSP within a second of plugging it in, ten times. Control and audio come back each time without restarting the board.
+- [ ] 50 short `/play` runs in a row. None fails with "playback ran out of audio" at a few hundred bytes.
 - [ ] Run cold-boot `Toslink -> /play -> Toslink`. Warm source switching and restoration already passed.
 
 Control:
