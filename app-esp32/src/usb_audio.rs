@@ -5,7 +5,8 @@
 
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_sys::{
-    esp_err_t, esp_timer_get_time, BaseType_t, EspError, ESP_ERR_INVALID_ARG, ESP_OK,
+    esp_err_t, esp_timer_get_time, BaseType_t, EspError, ESP_ERR_INVALID_ARG,
+    ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT, ESP_OK,
 };
 use log::{debug, error, info, warn};
 use minidsp_protocol::playback::{BitDepth, PlayResponse, PlaybackRunStatus, PlaybackStatus};
@@ -15,7 +16,7 @@ use minidsp_protocol::rattle::{
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -93,6 +94,7 @@ pub fn persist_stream_flag(partition: &EspDefaultNvsPartition) {
 pub struct AudioState {
     device: Mutex<Option<Arc<Uac2Device>>>,
     last_tx_interface: Mutex<Option<(u8, u8)>>,
+    last_open_result: AtomicI32,
     connected_flag: Mutex<bool>,
     pub connected: Condvar,
     pub playing: AtomicBool,
@@ -194,6 +196,7 @@ impl AudioState {
             Self {
                 device: Mutex::new(None),
                 last_tx_interface: Mutex::new(None),
+                last_open_result: AtomicI32::new(ESP_OK as esp_err_t),
                 connected_flag: Mutex::new(false),
                 connected: Condvar::new(),
                 playing: AtomicBool::new(false),
@@ -475,21 +478,24 @@ impl AudioState {
         self.open_gate_changed.notify_all();
     }
 
-    pub fn pause_and_close_current(&self, reason: &str) {
+    /// Returns whether an interface was open.
+    pub fn pause_and_close_current(&self, reason: &str) -> bool {
         self.pause_opening(reason);
 
         let Some(device) = self.current_device() else {
-            return;
+            return false;
         };
         let handle = device.handle_ptr();
         if handle.is_null() {
-            return;
+            return false;
         }
 
         info!("UAC2 closing TX interface ({reason})");
-        if let Some(device) = self.clear_device_by_handle(handle) {
-            self.defer_device_cleanup(device);
-        }
+        let Some(device) = self.clear_device_by_handle(handle) else {
+            return false;
+        };
+        self.defer_device_cleanup(device);
+        true
     }
 
     pub fn reopen_last_known(&self, reason: &str) -> bool {
@@ -503,11 +509,19 @@ impl AudioState {
         };
 
         info!("UAC2 requesting TX reopen ({reason})");
+        self.last_open_result
+            .store(ESP_OK as esp_err_t, Ordering::SeqCst);
         if let Err(err) = self.open_tx.send((addr, iface_num)) {
             error!("UAC2 reopen queue send failed: {err}");
             return false;
         }
         true
+    }
+
+    /// The driver refused the last open. While the device is connected, that
+    /// means an earlier control request is still unanswered.
+    pub fn open_was_refused(&self) -> bool {
+        self.last_open_result.load(Ordering::SeqCst) == ESP_ERR_INVALID_STATE as esp_err_t
     }
 
     pub fn wait_for_current_device(&self, timeout: Duration) -> Option<Arc<Uac2Device>> {
@@ -589,7 +603,19 @@ impl AudioState {
     }
 }
 
+static DRIVER_INSTALLED: Mutex<bool> = Mutex::new(false);
+
+/// Does nothing when the driver is already installed.
 pub fn install(state: SharedAudioState) -> Result<(), UsbAudioError> {
+    let mut installed = DRIVER_INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+    if !*installed {
+        install_driver(state)?;
+        *installed = true;
+    }
+    Ok(())
+}
+
+fn install_driver(state: SharedAudioState) -> Result<(), UsbAudioError> {
     let config = uac2_host_driver_config_t {
         create_background_task: true,
         // Keep the UAC2 event/submit task above default pthread priority so
@@ -608,8 +634,14 @@ pub fn install(state: SharedAudioState) -> Result<(), UsbAudioError> {
 
 pub fn restart(state: SharedAudioState, reason: &str) -> Result<(), UsbAudioError> {
     info!("restarting UAC2 host driver ({reason})");
-    driver_call("uac2_host_uninstall", unsafe { uac2_host_uninstall() })?;
-    install(state)
+    let mut installed = DRIVER_INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+    if *installed {
+        driver_call("uac2_host_uninstall", unsafe { uac2_host_uninstall() })?;
+        *installed = false;
+    }
+    install_driver(state)?;
+    *installed = true;
+    Ok(())
 }
 
 pub fn server_time_us() -> i64 {
@@ -623,6 +655,10 @@ pub fn reset_tx_need_data_count() {
 pub fn tx_need_data_count() -> u32 {
     TX_NEED_DATA_COUNT.load(Ordering::SeqCst)
 }
+
+/// The first control request of a run. INVALID_STATE from it means that an
+/// earlier control request is still unanswered.
+pub const SAMPLE_RATE_RANGE_CALL: &str = "uac2_host_device_get_sample_rate_range";
 
 #[derive(Debug)]
 pub enum UsbAudioError {
@@ -743,8 +779,11 @@ impl Uac2Device {
         let result = driver_call("uac2_host_device_start", unsafe {
             uac2_host_device_start(self.handle_ptr(), &config)
         });
-        if result.is_err() {
-            set_stream_active(false);
+        // INVALID_STATE can mean that an earlier stream still runs.
+        if let Err(err) = &result {
+            if err.esp_code() != Some(ESP_ERR_INVALID_STATE as esp_err_t) {
+                set_stream_active(false);
+            }
         }
         result
     }
@@ -817,6 +856,14 @@ impl Uac2Device {
                 &mut num_ranges,
             )
         };
+        if self.is_connected()
+            && (err == ESP_ERR_TIMEOUT as esp_err_t || err == ESP_ERR_INVALID_STATE as esp_err_t)
+        {
+            return Err(UsbAudioError::Driver {
+                call: SAMPLE_RATE_RANGE_CALL,
+                code: err,
+            });
+        }
         if err == ESP_OK as esp_err_t {
             let advertised = &ranges[..num_ranges as usize];
             if !advertised.is_empty()
@@ -1009,10 +1056,9 @@ fn open_tx_device(state: &SharedAudioState, addr: u8, iface_num: u8) {
     };
     let mut handle: uac2_host_device_handle_t = ptr::null_mut();
 
-    let result = driver_call("uac2_host_device_open", unsafe {
-        uac2_host_device_open(&config, &mut handle)
-    });
-    match result {
+    let code = unsafe { uac2_host_device_open(&config, &mut handle) };
+    state.last_open_result.store(code, Ordering::SeqCst);
+    match driver_call("uac2_host_device_open", code) {
         Ok(()) => {
             let device = Arc::new(Uac2Device::new(handle));
             match state.publish_opened_device(device) {

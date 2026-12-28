@@ -349,6 +349,12 @@ impl AudioRecoveryStep {
             Some(code) if code == esp_idf_sys::ESP_ERR_TIMEOUT as esp_idf_sys::esp_err_t => {
                 &[Self::RecycleRootPort]
             }
+            Some(code)
+                if code == esp_idf_sys::ESP_ERR_INVALID_STATE as esp_idf_sys::esp_err_t
+                    && err.driver_call() == Some(usb_audio::SAMPLE_RATE_RANGE_CALL) =>
+            {
+                &[Self::RecycleRootPort]
+            }
             // start() refuses while a stream from an earlier run whose stop
             // failed is still active; closing the interface stops it.
             Some(code)
@@ -380,6 +386,18 @@ pub(super) fn start_playback_with_recovery(
 ) -> Result<PlaybackStart, String> {
     if audio_state.playback_stop_requested() {
         return Err(STOPPED_BEFORE_START.into());
+    }
+    // A source switch that drops USB closes the interface taken before it.
+    if !audio_device
+        .as_ref()
+        .is_some_and(|device| device.is_connected())
+    {
+        *audio_device = Some(audio_device_for_playback(
+            state,
+            audio_state,
+            dev,
+            "playback start needs USB audio",
+        )?);
     }
     let mut result = start_playback_pregenerated(
         audio_device
@@ -545,13 +563,16 @@ pub(super) fn start_playback_pregenerated(
     let frames_per_chunk = playback_stream_chunk_frames(format.sample_rate);
     // Keep complete frames within the existing internal-SRAM scratch buffer,
     // including higher-rate / 24-bit formats.
-    let chunk_bytes =
-        (frames_per_chunk * format.frame_bytes).min(2880 / format.frame_bytes * format.frame_bytes);
+    let scratch_bytes = 2880 / format.frame_bytes * format.frame_bytes;
+    let chunk_bytes = (frames_per_chunk * format.frame_bytes).min(scratch_bytes);
 
     // Pre-fill well past the ring buffer's half-full low-watermark so
     // playback starts with enough slack to absorb WiFi/USB jitter across
     // repeated runs. At 48 KiB this keeps the buffer comfortably above the
     // default threshold while still leaving headroom for immediate writes.
+    // The stream already runs, so the first write must be longer than one
+    // 3 ms URB: a shorter one can be sent before the second arrives, which
+    // counts as an underrun and fails the run.
     let prefill_chunks = PREFILL_MS.div_ceil(PLAYBACK_STREAM_TARGET_CHUNK_MS).max(1);
     let prefill_end = chunk_bytes * prefill_chunks;
     let mut prefill_pos = 0;
@@ -560,7 +581,8 @@ pub(super) fn start_playback_pregenerated(
         .unwrap_or_else(|e| e.into_inner());
     let first_write_started_us = usb_audio::server_time_us();
     while prefill_pos < prefill_end {
-        let len = prefill(prefill_pos, &mut prefill_sram[..chunk_bytes]);
+        let wanted = scratch_bytes.min(prefill_end - prefill_pos);
+        let len = prefill(prefill_pos, &mut prefill_sram[..wanted]);
         if len == 0 {
             break;
         }

@@ -55,13 +55,18 @@ pub(super) fn register_play_routes(
                 return send_error(req, 409, "playback already in progress");
             }
             let mut busy = PlaybackBusyGuard(audio.clone(), true);
-            let audio_device =
-                match ensure_audio_device_available(&audio, "play request needs USB audio") {
-                    Ok(device) => device,
-                    Err(message) => {
-                        return send_error(req, 503, &message);
-                    }
-                };
+            let audio_device = match audio_device_for_playback(
+                &st,
+                &audio,
+                &dev,
+                "play request needs USB audio",
+            ) {
+                Ok(device) => device,
+                Err(message) => {
+                    return send_error(req, 503, &message);
+                }
+            };
+            let dev = get_device(&st).unwrap_or(dev);
 
             let test_mode = parse_query_param(&uri, "test");
 
@@ -324,10 +329,12 @@ pub(super) fn register_rattle_routes(
             Ok(plan) => plan,
             Err(err) => return send_error(req, 400, &err.to_string()),
         };
-        let device = match ensure_audio_device_available(&audio_state, "rattle needs USB audio") {
-            Ok(device) => device,
-            Err(err) => return send_error(req, 503, &err),
-        };
+        let device =
+            match audio_device_for_playback(&state, &audio_state, &dev, "rattle needs USB audio") {
+                Ok(device) => device,
+                Err(err) => return send_error(req, 503, &err),
+            };
+        let dev = get_device(&state).unwrap_or(dev);
         let (tx, rx) = mpsc::sync_channel(1);
         let st = state.clone();
         let audio = audio_state.clone();

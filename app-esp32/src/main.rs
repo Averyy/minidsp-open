@@ -302,12 +302,11 @@ fn main() {
     };
     // Wait for MiniDSP device (up to 30s)
     let mut usb_state = UsbState::Absent;
-    let mut audio_driver_installed = false;
     if bus.is_some() {
         // Register the UAC2 client before the first HID attach/probe pass so
         // a MiniDSP already present at boot still delivers the audio connect
         // callback without needing a second physical reconnect.
-        ensure_audio_driver_installed(&audio_state, &mut audio_driver_installed);
+        ensure_audio_driver_installed(&audio_state);
     }
     if let Some(ref bus) = bus {
         usb_hid::register_global_bus(bus.clone());
@@ -317,7 +316,7 @@ fn main() {
             Ok(state) => {
                 usb_state = UsbState::ProtocolReady;
                 on_device_activated(state, &device_state, &beq_state, &nvs);
-                ensure_audio_driver_installed(&audio_state, &mut audio_driver_installed);
+                ensure_audio_driver_installed(&audio_state);
                 audio_state.resume_opening("initial HID attach complete");
                 led::set_device_ready(true);
             }
@@ -390,6 +389,8 @@ fn main() {
     let mut next_diagnostics = Instant::now();
     let mut next_usb_scan = Instant::now();
     let mut setup_ap_idle_since = Instant::now();
+    let mut audio_close_pending = false;
+    let mut audio_closed_with_hid = false;
     MAIN_LOOP_ALIVE.store(uptime_secs(), Ordering::Relaxed);
     if let Err(e) = start_stall_supervisor() {
         error!("failed to spawn the stall supervisor: {e}");
@@ -419,16 +420,28 @@ fn main() {
         // Check for USB device — handles both initial detection and reconnection
         if let Some(ref bus) = bus {
             let has_device = device_state.lock().unwrap().is_some();
+            let lost = has_device && !bus.is_connected();
 
-            if has_device && !bus.is_connected() {
-                // Device was connected but is now gone
+            if lost {
                 warn!("USB device lost — clearing device state");
+                audio_state.pause_opening("HID session lost");
+                audio_close_pending = true;
+            }
+            // An unplug during an open can go unreported to the audio side,
+            // and the port stays dead until every client closes the device.
+            // A playback session still owns its interface, so wait for it.
+            if audio_close_pending && !audio_state.is_playing() {
+                audio_close_pending = false;
+                audio_closed_with_hid |= audio_state.pause_and_close_current("HID session lost");
+            }
+            if lost {
                 USB_CLEANUP_SINCE.store(uptime_secs().max(1), Ordering::Relaxed);
                 bus.cleanup_after_expected_disconnect("main loop device loss");
                 USB_CLEANUP_SINCE.store(0, Ordering::Relaxed);
                 *device_state.lock().unwrap() = None;
-                usb_state = UsbState::Absent;
+                // Until here a request could still find the device and resume.
                 audio_state.pause_opening("HID session lost");
+                usb_state = UsbState::Absent;
                 led::set_device_ready(false);
                 next_usb_scan = Instant::now();
             }
@@ -458,8 +471,12 @@ fn main() {
                         psram::external(|| {
                             on_device_activated(state, &device_state, &beq_state, &nvs)
                         });
-                        ensure_audio_driver_installed(&audio_state, &mut audio_driver_installed);
+                        ensure_audio_driver_installed(&audio_state);
                         audio_state.resume_opening("HID protocol ready");
+                        audio_close_pending = false;
+                        if std::mem::take(&mut audio_closed_with_hid) {
+                            audio_state.reopen_last_known("HID protocol ready");
+                        }
                         #[cfg(any(
                             esp_idf_comp_mdns_enabled,
                             esp_idf_comp_espressif__mdns_enabled
@@ -485,14 +502,9 @@ fn main() {
     }
 }
 
-fn ensure_audio_driver_installed(audio_state: &usb_audio::SharedAudioState, installed: &mut bool) {
-    if *installed {
-        return;
-    }
-
-    match usb_audio::install(audio_state.clone()) {
-        Ok(()) => *installed = true,
-        Err(e) => error!("UAC2 audio init failed: {e} — audio playback unavailable"),
+fn ensure_audio_driver_installed(audio_state: &usb_audio::SharedAudioState) {
+    if let Err(e) = usb_audio::install(audio_state.clone()) {
+        error!("UAC2 audio init failed: {e} — audio playback unavailable");
     }
 }
 

@@ -8,7 +8,9 @@ pub(super) const SOURCE_SWITCH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(
 // sooner reopens the connection before its next command.
 pub(super) const RAW_BRIDGE_OPERATION_WAIT: Duration = Duration::from_secs(8);
 
-pub(super) const AUDIO_REOPEN_TIMEOUT: Duration = Duration::from_secs(5);
+// Opening waits out a control request the MiniDSP never answers, which takes
+// the driver 5 s.
+pub(super) const AUDIO_REOPEN_TIMEOUT: Duration = Duration::from_secs(7);
 
 pub(super) const AUDIO_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -205,11 +207,31 @@ pub(super) fn ensure_audio_device_available(
         return Ok(device);
     }
 
+    usb_audio::install(audio.clone()).map_err(|err| err.to_string())?;
     audio.resume_opening(reason);
     let _ = audio.reopen_last_known(reason);
     audio
         .wait_for_current_device(AUDIO_REOPEN_TIMEOUT)
         .ok_or_else(|| "USB audio interface not connected".to_string())
+}
+
+/// `ensure_audio_device_available()` that also power-cycles the USB port when
+/// an unanswered control request keeps the driver from opening the interface.
+/// The cycle replaces the shared device state, so callers fetch it again.
+pub(super) fn audio_device_for_playback(
+    state: &SharedDeviceState,
+    audio: &usb_audio::SharedAudioState,
+    dev: &Arc<DeviceState>,
+    reason: &str,
+) -> Result<Arc<usb_audio::Uac2Device>, String> {
+    ensure_audio_device_available(audio, reason).or_else(|err| {
+        if !audio.open_was_refused() || dev.assert_connection_current().is_err() {
+            return Err(err);
+        }
+        warn!("USB audio cannot be opened; recycling the USB root port ({reason})");
+        recycle_root_port_for_playback(state, audio, dev, &mut None, reason)
+            .map_err(|recycle_err| format!("{err}; {recycle_err}"))
+    })
 }
 
 pub(super) fn settle_audio_device_after_recovery(reason: &str) {
@@ -291,6 +313,11 @@ pub(super) fn recycle_root_port_for_playback(
     current_device: &mut Option<Arc<usb_audio::Uac2Device>>,
     reason: &str,
 ) -> Result<Arc<usb_audio::Uac2Device>, String> {
+    // An earlier recycle in this run may have replaced the state, and the wait
+    // below ends as soon as it differs from this one.
+    let dev = get_device(state)
+        .filter(|current| same_device_identity(current, dev))
+        .unwrap_or_else(|| dev.clone());
     // HID reactivation after the recycle calls resume_opening(); the hold
     // keeps the interface closed until the driver restart below is done.
     let hold = audio.hold_opening(reason);
@@ -302,11 +329,7 @@ pub(super) fn recycle_root_port_for_playback(
 
     let recycled = (|| {
         crate::usb_hid::recycle_root_port_global(reason).map_err(|err| err.to_string())?;
-        wait_for_rebooted_device(
-            state,
-            RebootedDevice::of(dev.clone()),
-            REBOOT_RECOVERY_TIMEOUT,
-        )?;
+        wait_for_rebooted_device(state, RebootedDevice::of(dev), REBOOT_RECOVERY_TIMEOUT)?;
         if !audio.wait_for_cleanup_complete(AUDIO_CLOSE_TIMEOUT) {
             return Err(format!("USB audio teardown still pending after {reason}"));
         }

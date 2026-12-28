@@ -636,7 +636,10 @@ pub(super) fn wait_for_rebooted_device(
                 && current.dsp_version() == expected_dsp
                 && (expected_serial == 0 || current.serial() == expected_serial);
 
-            if same_identity && Arc::as_ptr(&current) != rebooted.previous.as_ptr() {
+            if same_identity
+                && Arc::as_ptr(&current) != rebooted.previous.as_ptr()
+                && current.assert_connection_current().is_ok()
+            {
                 info!(
                     "HTTP reboot wait: device recovered after {:?}",
                     started.elapsed()
