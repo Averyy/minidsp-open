@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Build a repeatable device support matrix from official app assets.
 
-Inputs:
-- app/MiniDSP Device Console.app/.../device_support_package/
-- app/apk-extracted/assets/www/js/controllers.js
-- protocol/src/device/probe.rs
+Usage: extract_device_support_matrix.py [APP_DIR]
+
+Inputs, below APP_DIR (default: app/ in the repository):
+- MiniDSP Device Console.app/.../device_support_package/
+- apk-extracted/assets/www/js/controllers.js
+- protocol/src/device/probe.rs, in the repository
+
+Only the device support package is required. A section whose files are missing
+keeps what the last run found.
 
 Outputs:
 - docs/ref-device-coverage.md
@@ -13,28 +18,35 @@ Outputs:
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import plistlib
 import re
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_ROOT = REPO_ROOT / "app" / "MiniDSP Device Console.app" / "Contents" / "Resources" / "device_support_package"
-APK_CONTROLLERS = REPO_ROOT / "app" / "apk-extracted" / "assets" / "www" / "js" / "controllers.js"
-APK_QUICK_TEMPLATE = REPO_ROOT / "app" / "apk-extracted" / "assets" / "www" / "templates" / "quick.html"
-APK_LOW_LEVEL_SERVICES = REPO_ROOT / "app" / "apk-extracted" / "assets" / "www" / "js" / "services" / "low_level_services.js"
-DESKTOP_MAIN_BUNDLE = REPO_ROOT / "app" / "app-extracted" / "build" / "src" / "index.js"
-DESKTOP_USERSETTINGS_BUNDLE = REPO_ROOT / "app" / "app-extracted" / "app" / "src_app_usersettings_usersettings_module_ts.e0768996ea536a9d.js"
-DESKTOP_DEVICE_TYPE_ASSET_DIR = REPO_ROOT / "app" / "app-extracted" / "app" / "assets" / "img" / "device-types"
-DESKTOP_PRODUCT_PATHS = REPO_ROOT / "app" / "MiniDSP Device Console.app" / "Contents" / "Resources" / "userdocs" / "product-path.json"
-DIRAC_BINARY = REPO_ROOT / "app" / "MiniDSP Device Console.app" / "Contents" / "Resources" / "dirac" / "minidsp_dirac"
-FIRMWARE_UPGRADE_CONFIG_XML = REPO_ROOT / "app" / "minidsp-firmware" / "XMOS Firmware" / "Firmware_Upgrade_Tools" / "miniDSP USB DFU.app" / "Contents" / "Resources" / "Config.xml"
-FIRMWARE_UPGRADE_LICENSE_INI = REPO_ROOT / "app" / "minidsp-firmware" / "XMOS Firmware" / "Firmware_Upgrade_Tools" / "miniDSP USB DFU.app" / "Contents" / "Resources" / "libtlusbdfuapi.dylib.license.ini"
-DC_MIGRATION_URLS = REPO_ROOT / "app" / "MiniDSP Device Console.app" / "Contents" / "Resources" / "dc_migrations" / "package-url.json"
+APP_ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO_ROOT / "app"
+DESKTOP_INFO_PLIST = APP_ROOT / "MiniDSP Device Console.app" / "Contents" / "Info.plist"
+PACKAGE_ROOT = APP_ROOT / "MiniDSP Device Console.app" / "Contents" / "Resources" / "device_support_package"
+APK_CONTROLLERS = APP_ROOT / "apk-extracted" / "assets" / "www" / "js" / "controllers.js"
+APK_QUICK_TEMPLATE = APP_ROOT / "apk-extracted" / "assets" / "www" / "templates" / "quick.html"
+APK_LOW_LEVEL_SERVICES = APP_ROOT / "apk-extracted" / "assets" / "www" / "js" / "services" / "low_level_services.js"
+DESKTOP_MAIN_BUNDLE = APP_ROOT / "app-extracted" / "build" / "src" / "index.js"
+DESKTOP_APP_DIR = APP_ROOT / "app-extracted" / "app"
+DESKTOP_DEVICE_TYPE_ASSET_DIR = APP_ROOT / "app-extracted" / "app" / "assets" / "img" / "device-types"
+DESKTOP_PRODUCT_PATHS = APP_ROOT / "MiniDSP Device Console.app" / "Contents" / "Resources" / "userdocs" / "product-path.json"
+DIRAC_BINARY = APP_ROOT / "MiniDSP Device Console.app" / "Contents" / "Resources" / "dirac" / "minidsp_dirac"
+FIRMWARE_UPGRADE_CONFIG_XML = APP_ROOT / "minidsp-firmware" / "XMOS Firmware" / "Firmware_Upgrade_Tools" / "miniDSP USB DFU.app" / "Contents" / "Resources" / "Config.xml"
+FIRMWARE_UPGRADE_LICENSE_INI = APP_ROOT / "minidsp-firmware" / "XMOS Firmware" / "Firmware_Upgrade_Tools" / "miniDSP USB DFU.app" / "Contents" / "Resources" / "libtlusbdfuapi.dylib.license.ini"
+DC_MIGRATION_URLS = APP_ROOT / "MiniDSP Device Console.app" / "Contents" / "Resources" / "dc_migrations" / "package-url.json"
 PROBE_RS = REPO_ROOT / "protocol" / "src" / "device" / "probe.rs"
 LEGACY_CONFIG_ROOT = REPO_ROOT / "third_party" / "legacy-configs"
 OUTPUT_MD = REPO_ROOT / "docs" / "ref-device-coverage.md"
@@ -75,7 +87,27 @@ LEGACY_CONFIGS: list[dict[str, Any]] = [
     {"key": "c8x12v2", "name": "C-DSP 8x12 v2", "hw_id": 11, "dsp_version": 97, "dialect": "new"},
 ]
 
+USB_LABEL_ALIASES = {"C-DSP-8x12/DL (PIC?)": "CDSP-8x12/DL"}
+
 USB_HINT_RESOLUTION: dict[str, dict[str, str]] = {
+    "miniDSP C-DSP 8x12 v3": {
+        "status": "family_candidate",
+        "exact_runtime_known": "false",
+        "public_product_family": "C-DSP 8x12 v3",
+        "resolution": "the package has structure 116 and a hw_id 40 row for it, but the row is commented out",
+    },
+    "miniDSP C-DSP 8x12 (DL) v3": {
+        "status": "family_candidate",
+        "exact_runtime_known": "false",
+        "public_product_family": "C-DSP 8x12 (DL) v3",
+        "resolution": "the package has structure 117 and a hw_id 40 row for it, but the row is commented out",
+    },
+    "miniDSP Tide 16": {
+        "status": "alias_only",
+        "exact_runtime_known": "false",
+        "public_product_family": "Tide16",
+        "resolution": "a Linux-based processor that the app controls over HTTP and WebSocket instead of this protocol",
+    },
     "all PIC base product without DIRAC": {
         "status": "covered",
         "exact_runtime_known": "false",
@@ -191,6 +223,14 @@ MINIDSP_RS_REFERENCE_PROFILES: list[dict[str, Any]] = [
     {"hw_id": 27, "dsp_version": 101, "name": "Flex (DL)"},
     {"hw_id": 32, "dsp_version": 113, "name": "Flex HTx"},
 ]
+
+
+def kept(section: str, parse: Callable[[], Any]) -> Any:
+    try:
+        return parse()
+    except FileNotFoundError as error:
+        print(f"Kept {section} from the last run: {error.filename} is missing")
+        return json.loads(OUTPUT_JSON.read_text())[section]
 
 
 def load_xml(path: Path) -> ET.Element:
@@ -349,11 +389,13 @@ def parse_top_level_modern_devices() -> tuple[list[dict[str, Any]], list[dict[st
             {
                 "vid": match.group("vid"),
                 "pid": match.group("pid"),
-                "label": match.group("label").strip(),
+                "label": USB_LABEL_ALIASES.get(match.group("label").strip(), match.group("label").strip()),
             }
         )
 
     for hw in root.findall("./DEVICES/HW"):
+        if not hw.get("id", "").isdigit():
+            continue
         hw_id = int(hw.get("id"))
         hw_info = parse_hw_info(PACKAGE_ROOT / "HW" / str(hw_id) / "info.xml")
         for dsp in hw.findall("./DSP_STRUCTURES/DSP"):
@@ -376,6 +418,19 @@ def parse_top_level_modern_devices() -> tuple[list[dict[str, Any]], list[dict[st
                 }
             )
     return devices, usb_entries
+
+
+def parse_device_console_version() -> str:
+    return plistlib.loads(DESKTOP_INFO_PLIST.read_bytes())["CFBundleShortVersionString"]
+
+
+def parse_dirac_dsp_versions() -> list[int]:
+    layouts = (PACKAGE_ROOT / "DSP_Structures").glob("*/DSP_structure_layout.xml")
+    return sorted(
+        int(layout.parent.name)
+        for layout in layouts
+        if layout.parent.name.isdigit() and "DIRAC_FIIR" in layout.read_text()
+    )
 
 
 def parse_package_inventory() -> dict[str, Any]:
@@ -422,6 +477,8 @@ def parse_product_path_map() -> dict[str, Any]:
     raw = json.loads(DESKTOP_PRODUCT_PATHS.read_text())
     pairs = []
     for hw_id, dsp_map in raw.items():
+        if not hw_id.isdigit():
+            continue
         for dsp_version, slug in dsp_map.items():
             pairs.append(
                 {
@@ -918,7 +975,11 @@ def parse_android_hints() -> dict[str, Any]:
 
 def parse_desktop_fallback_hints() -> dict[str, Any]:
     main_text = DESKTOP_MAIN_BUNDLE.read_text()
-    settings_text = DESKTOP_USERSETTINGS_BUNDLE.read_text()
+    settings = DESKTOP_APP_DIR / "src_app_usersettings_*.js"
+    found = next(DESKTOP_APP_DIR.glob(settings.name), None)
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(settings))
+    settings_text = found.read_text()
 
     handler_name = "get-dspid-fallback-models"
     return {
@@ -979,7 +1040,7 @@ def parse_rust_profiles() -> list[RustProfile]:
     for hw_match, dsp_match, fn_name, arg_expr in arm_pattern.findall(identify_body.group("body")):
         template = templates.get(fn_name)
         if template is None:
-            continue
+            raise ValueError(f"{fn_name} in probe.rs doesn't state its name, hw_id, dsp_version and tier")
         hw_id = int(hw_match)
         if dsp_match == "_":
             dsp_version = template.dsp_version
@@ -1004,14 +1065,16 @@ def parse_rust_profiles() -> list[RustProfile]:
 def build_matrix() -> dict[str, Any]:
     modern_devices, usb_entries = parse_top_level_modern_devices()
     legacy_configs = parse_legacy_configs()
-    android_hints = parse_android_hints()
-    desktop_fallback_hints = parse_desktop_fallback_hints()
+    android_hints = kept("android_hints", parse_android_hints)
+    desktop_fallback_hints = kept("desktop_fallback_hints", parse_desktop_fallback_hints)
     package_inventory = parse_package_inventory()
-    device_type_assets = parse_device_type_assets()
-    product_path_map = parse_product_path_map()
-    dirac_binary_hints = parse_dirac_binary_hints()
-    firmware_upgrade_bundle = parse_firmware_upgrade_bundle()
-    dc_migration_hardware_ids = parse_dc_migration_hardware_ids()
+    device_type_assets = kept("device_type_assets", parse_device_type_assets)
+    product_path_map = kept("product_path_map", parse_product_path_map)
+    dirac_binary_hints = kept("dirac_binary_hints", parse_dirac_binary_hints)
+    firmware_upgrade_bundle = kept("firmware_upgrade_bundle", parse_firmware_upgrade_bundle)
+    dc_migration_hardware_ids = kept("dc_migration_hardware_ids", parse_dc_migration_hardware_ids)
+    dirac_dsp_versions = parse_dirac_dsp_versions()
+    device_console_version = kept("device_console_version", parse_device_console_version)
     rust_profiles = parse_rust_profiles()
 
     enriched_usb_entries = []
@@ -1162,6 +1225,8 @@ def build_matrix() -> dict[str, Any]:
         "dirac_binary_hints": dirac_binary_hints,
         "firmware_upgrade_bundle": firmware_upgrade_bundle,
         "dc_migration_hardware_ids": dc_migration_hardware_ids,
+        "device_console_version": device_console_version,
+        "dirac_dsp_versions": dirac_dsp_versions,
         "minidsp_rs_reference_profiles": minidsp_rs_reference_rows,
         "rust_profiles": [asdict(p) for p in rust_profiles],
         "extra_rust_profiles": extra_rust_profiles,
@@ -1223,369 +1288,327 @@ def format_sources(sources: list[dict[str, Any]]) -> str:
     return ", ".join(parts)
 
 
-def render_markdown(matrix: dict[str, Any]) -> str:
-    license_only_pairs_fmt = [
-        (f'0x{entry["vid"]:04x}', f'0x{entry["pid"]:04x}')
-        for entry in matrix["firmware_upgrade_bundle"]["license_only_pairs"]
-    ]
+def markdown_table(header: list[str], rows: list[list[Any]]) -> list[str]:
     lines = [
-        "# Official App Device Coverage",
-        "",
-        "Generated by `tools/extract_device_support_matrix.py` from:",
-        "- `app/MiniDSP Device Console.app/Contents/Resources/device_support_package/`",
-        "- `app/apk-extracted/assets/www/js/controllers.js`",
-        "- `protocol/src/device/probe.rs`",
-        "- generated Rust mirror: `protocol/src/device/generated_official.rs`",
-        "",
-        "This file is the repeatable coverage snapshot for comparing official-app device data against the current Rust support table.",
-        "",
-        "## Summary",
-        "",
-        f'- Exact modern HW/DSP pairs in Device Console package: `{matrix["summary"]["modern_exact_count"]}`',
-        f'- Exact modern HW/DSP pairs implemented in `probe.rs`: `{matrix["summary"]["modern_implemented_count"]}`',
-        f'- Exact modern HW/DSP pairs still missing in `probe.rs`: `{matrix["summary"]["modern_missing_count"]}`',
-        f'- Cached legacy `config.xml` sources available locally: `{matrix["summary"]["legacy_config_count"]}`',
-        f'- Total Rust profiles in `probe.rs`: `{matrix["summary"]["rust_profile_count"]}`',
-        f'- Android source-map groups parsed from APK logic: `{matrix["summary"]["android_source_group_count"]}`',
-        f'- USB product hints in top-level Device Console package: `{matrix["summary"]["usb_product_hint_count"]}`',
-        f'- USB product hints still lacking exact runtime identity: `{matrix["summary"]["usb_product_hint_unresolved_exact_count"]}`',
-        f'- USB product hints with only alias labels and no family mapping: `{matrix["summary"]["usb_product_hint_alias_only_count"]}`',
-        f'- USB product hints with a source-backed family candidate but no exact identity: `{matrix["summary"]["usb_product_hint_family_candidate_count"]}`',
-        f'- Desktop fallback-model catalog path present: `{matrix["summary"]["desktop_fallback_catalog_present"]}`',
-        f'- Desktop fallback-model groups extracted from packaged app logic: `{matrix["summary"]["desktop_fallback_model_count"]}`',
-        f'- Exact HW directories present in the packaged Device Console assets: `{matrix["summary"]["package_exact_hw_count"]}`',
-        f'- Exact DSP directories present in the packaged Device Console assets: `{matrix["summary"]["package_exact_dsp_count"]}`',
-        f'- Product image rows in the extracted desktop assets: `{matrix["summary"]["device_type_product_asset_count"]}`',
-        f'- Product image rows matching exact modern HW/DSP pairs: `{matrix["summary"]["device_type_product_asset_exact_match_count"]}`',
-        f'- Official XMOS firmware-upgrade USB PID pairs tracked: `{matrix["summary"]["firmware_upgrade_usb_pid_count"]}`',
-        f'- Firmware-upgrade USB PID pairs outside the clean desktop USB list: `{matrix["summary"]["firmware_upgrade_extra_usb_pid_count"]}`',
-        f'- Hardware IDs with packaged DC migration bundles: `{matrix["summary"]["dc_migration_hardware_id_count"]}`',
-        f'- `minidsp-rs` reference profiles checked: `{matrix["summary"]["minidsp_rs_reference_count"]}`',
-        f'- `minidsp-rs` reference profiles covered by `probe.rs`: `{matrix["summary"]["minidsp_rs_reference_covered_count"]}`',
-        "",
-        "## Exact Modern Package Boundary",
-        "",
-        "These lists are the strongest repeatable evidence that the current packaged desktop assets only carry the exact modern matrix already enumerated above. The unresolved USB aliases do not have their own HW directory, DSP directory, or product image row in the extracted package.",
-        "",
-        f'- Exact HW directories: `{matrix["package_inventory"]["exact_hw_ids"]}`',
-        f'- Exact DSP directories: `{matrix["package_inventory"]["exact_dsp_ids"]}`',
-        f'- Extra desktop device-type assets: `{matrix["device_type_assets"]["extra_assets"]}`',
-        "",
-        "| Product Asset | HW | DSP |",
-        "|---------------|----|-----|",
+        "| " + " | ".join(header) + " |",
+        "|" + "|".join("-" * (len(name) + 2) for name in header) + "|",
+    ]
+    lines.extend("| " + " | ".join(str(cell) for cell in row) + " |" for row in rows)
+    return [*lines, ""]
+
+
+def yes_no(value: Any) -> str:
+    return "yes" if value in (True, "true") else "no"
+
+
+def joined(values: Any) -> str:
+    return ", ".join(str(value) for value in values) or "none"
+
+
+def counted(counts: dict[str, int]) -> str:
+    return ", ".join(f"{name} {count}" for name, count in sorted(counts.items())) or "none"
+
+
+def pairs_by_vid(pairs: list[dict[str, Any]]) -> list[str]:
+    by_vid: dict[int, list[int]] = {}
+    for pair in pairs:
+        by_vid.setdefault(pair["vid"], []).append(pair["pid"])
+    return [
+        f"- VID `0x{vid:04X}`: PID " + ", ".join(f"`0x{pid:04X}`" for pid in sorted(pids))
+        for vid, pids in sorted(by_vid.items())
     ]
 
-    for asset in matrix["device_type_assets"]["product_assets"]:
-        lines.append(
-            f'| `{asset["filename"]}` | `{asset["hw_id"]}` | `{asset["dsp_version"]}` |'
-        )
 
-    lines.extend(
-        [
-            "",
-        "## Exact Modern HW/DSP Pairs",
+def render_markdown(matrix: dict[str, Any]) -> str:
+    summary = matrix["summary"]
+    modern = matrix["modern_devices"]
+    modern_pairs = {(row["hw_id"], row["dsp_version"]) for row in modern}
+    package = matrix["package_inventory"]
+    assets = matrix["device_type_assets"]
+    images = {(asset["hw_id"], asset["dsp_version"]) for asset in assets["product_assets"]}
+    slugs = {(row["hw_id"], row["dsp_version"]): row["slug"] for row in matrix["product_path_map"]["pairs"]}
+    legacy = matrix["legacy_configs"]
+    android = matrix["android_hints"]
+    upstream = {
+        (row["hw_id"], row["dsp_version"]): row["name"] for row in matrix["minidsp_rs_reference_profiles"]
+    }
+    profiles = {(row["hw_id"], row["dsp_version"]) for row in matrix["rust_profiles"]}
+    listed_usb = {(int(entry["vid"], 16), int(entry["pid"], 16)) for entry in matrix["usb_product_hints"]}
+
+    def flags(hw: dict[str, Any]) -> str:
+        names = {
+            "rew_supported": "REW",
+            "has_display": "display",
+            "has_bluetooth_module": "Bluetooth",
+            "has_dre_option": "DRE",
+            "audio_src_has_voloffsets": "volume offsets",
+        }
+        return joined(name for key, name in names.items() if hw[key])
+
+    def without_row(numbers: list[int], position: int) -> str:
+        return joined(number for number in numbers if number not in {pair[position] for pair in modern_pairs})
+
+    lines = [
+        "# Device coverage: what MiniDSP's files declare",
         "",
-        "| HW | DSP | Official Product | Rust Status | Rust Tier | Sources | Flags |",
-        "|----|-----|------------------|-------------|-----------|---------|-------|",
-        ]
+        "Hardware IDs, DSP IDs, sources, value types and USB IDs as they stand in MiniDSP's own software, next to the profiles in `protocol/src/device/probe.rs`. Read it to check an entry in the device tables against its source, or to see what a newer Device Console changed. For what a model can do, read [ref-devices.md](ref-devices.md).",
+        "",
+        "Generated, so a change by hand is lost at the next run. This writes it again from the app in `APP_DIR` (default `app/`), and with it `docs/generated/device-support-matrix.json` and `protocol/src/device/generated_official.rs`:",
+        "",
+        "```bash",
+        "uv run python tools/extract_device_support_matrix.py APP_DIR",
+        "```",
+        "",
+        "It says what the files declare, not what was tried on a device: only a 2x4 HD was. Where a 2x4 HD disagrees, the device is right.",
+        "",
+        "Sources:",
+        "",
+        f'- Device Console {matrix["device_console_version"]}: `MiniDSP Device Console.app/Contents/Resources/device_support_package/`',
+        "- MiniDSP's Android app: `apk-extracted/assets/www/js/controllers.js`",
+        "- Older models: [`third_party/legacy-configs/`](../third_party/legacy-configs/README.md)",
+        "",
+        "## Profiles in this project",
+        "",
+        f'Device Console lists {summary["modern_exact_count"]} pairs of hardware ID and DSP ID, and `probe.rs` has {summary["modern_implemented_count"]} of them. '
+        f'minidsp-rs has {summary["minidsp_rs_reference_count"]} profiles, and `probe.rs` has {summary["minidsp_rs_reference_covered_count"]} of them. '
+        "DSP ID 0 stands for any number that has no row of its own.",
+        "",
+    ]
+    lines += markdown_table(
+        ["hw_id", "DSP ID", "Name in `probe.rs`", "Tier", "In Device Console", "Name in minidsp-rs"],
+        [
+            [
+                row["hw_id"],
+                row["dsp_version"],
+                row["name"],
+                row["tier"],
+                yes_no((row["hw_id"], row["dsp_version"]) in modern_pairs),
+                upstream.get((row["hw_id"], row["dsp_version"]), "none"),
+            ]
+            for row in sorted(matrix["rust_profiles"], key=lambda row: (row["hw_id"], row["dsp_version"]))
+        ],
+    )
+    missing = [row for row in modern if row["status"] != "implemented"]
+    missing_upstream = [name for pair, name in upstream.items() if pair not in profiles]
+    if missing:
+        lines += [f'Missing here: {joined(row["product_name"] for row in missing)}.', ""]
+    if missing_upstream:
+        lines += [f"In minidsp-rs only: {joined(missing_upstream)}.", ""]
+
+    lines += [
+        "## Device Console",
+        "",
+        "An asterisk in a name marks older firmware.",
+        "",
+    ]
+    lines += markdown_table(
+        ["hw_id", "DSP ID", "Product", "Sources", "Flags", "User guide", "Product image"],
+        [
+            [
+                row["hw_id"],
+                row["dsp_version"],
+                row["product_name"].replace("*", "\\*"),
+                format_sources(row["hw_info"]["audio_sources"]),
+                flags(row["hw_info"]),
+                f'`{slugs[pair]}`' if (pair := (row["hw_id"], row["dsp_version"])) in slugs else "none",
+                yes_no(pair in images),
+            ]
+            for row in modern
+        ],
+    )
+    lines += [
+        f'- Files without a row above: `HW/` {without_row(package["exact_hw_ids"], 0)}; `DSP_Structures/` {without_row(package["exact_dsp_ids"], 1)}; product images {joined(f"{hw}-{dsp}" for hw, dsp in sorted(images - modern_pairs))}. See [models left out](ref-devices.md#conversions-options-and-models-left-out).',
+        f'- Other images: {joined(f"`{name}`" for name in assets["extra_assets"])}.',
+        f'- Structures with a Dirac Live stage: {joined(matrix["dirac_dsp_versions"])}.',
+        f'- Hardware IDs with migration packages (`dc_migrations/`): {joined(matrix["dc_migration_hardware_ids"])}.',
+        "- The list the app offers for a unit without a valid DSP ID has the same models, grouped by DSP ID.",
+        "",
+        "### Value types",
+        "",
+        "Counts of the values and filters in each `DSP_default_parameters.xml`, and the first address of each type. [All addresses](ref-address-tables.md).",
+        "",
+    ]
+    structures = {row["dsp_version"]: row["dsp_defaults"] for row in modern}
+    lines += markdown_table(
+        ["DSP ID", "Values", "Filters", "First of each type", "Ranges given for"],
+        [
+            [
+                dsp_id,
+                counted(defaults["rep_counts"]),
+                counted(defaults["filter_counts"]),
+                joined(
+                    f'{rep} `{examples[0]["name"]}` at {examples[0]["idx"]}'
+                    for rep, examples in sorted(defaults["rep_examples"].items())
+                    if examples
+                ),
+                joined(defaults["range_names"]),
+            ]
+            for dsp_id, defaults in structures.items()
+        ],
     )
 
-    for row in matrix["modern_devices"]:
-        hw = row["hw_info"]
-        rust = row["rust_profile"]
-        flags = []
-        if hw["rew_supported"]:
-            flags.append("REW")
-        if hw["has_display"]:
-            flags.append("Display")
-        if hw["has_bluetooth_module"]:
-            flags.append("BT")
-        if hw["has_dre_option"]:
-            flags.append("DRE")
-        if hw["audio_src_has_voloffsets"]:
-            flags.append("VolOffsets")
-        lines.append(
-            f'| `{row["hw_id"]}` | `{row["dsp_version"]}` | {row["product_name"]} | '
-            f'{row["status"]} | {rust["tier"] if rust else "missing"} | '
-            f'{format_sources(hw["audio_sources"])} | {", ".join(flags) if flags else "-"} |'
-        )
-
-    lines.extend(
+    lines += [
+        "## Older models",
+        "",
+        "What the SigmaStudio exports hold. Channel counts guessed from filter names are wrong for some of the float32 models. [The channels in use](ref-legacy-devices.md#models).",
+        "",
+    ]
+    lines += markdown_table(
+        ["Model", "hw_id", "DSP ID", "DSP ID in the file", "Dialect", "Items", "Filters", "Highest item address", "Filter types", "File"],
         [
-            "",
-            "## DSP Config Typing Snapshot",
-            "",
-            "The Device Console XML exposes typed config storage directly through `rep`, `range`, and default hex values. This is the vendor-data source (see NOTICE) for systematizing config typing beyond the 2x4 HD workaround.",
-            "",
-            "| DSP | Rep Counts | Filter Counts | Example Typed Slots | Ranges |",
-            "|-----|------------|---------------|---------------------|--------|",
-        ]
+            [
+                row["name"],
+                row["hw_id"],
+                "any" if row["dsp_version"] is None else row["dsp_version"],
+                row["declared_dsp_version"],
+                row["dialect"],
+                row["item_count"],
+                row["filter_count"],
+                row["max_addr"],
+                counted(row["filter_type_counts"]),
+                f'`{row["path"].removeprefix("third_party/legacy-configs/")}`',
+            ]
+            for row in legacy
+        ],
     )
-    seen_dsp_ids = set()
-    for row in matrix["modern_devices"]:
-        dsp_defaults = row["dsp_defaults"]
-        dsp_id = row["dsp_version"]
-        if dsp_id in seen_dsp_ids:
-            continue
-        seen_dsp_ids.add(dsp_id)
-        rep_counts = ", ".join(f"{rep}:{count}" for rep, count in sorted(dsp_defaults["rep_counts"].items()))
-        filter_counts = ", ".join(
-            f"{filter_type}:{count}" for filter_type, count in sorted(dsp_defaults["filter_counts"].items())
-        )
-        example_parts = []
-        for rep, examples in sorted(dsp_defaults["rep_examples"].items()):
-            if not examples:
-                continue
-            ex = examples[0]
-            example_parts.append(f'{rep}={ex["name"]}@{ex["idx"]}')
-        lines.append(
-            f'| `{dsp_id}` | {rep_counts} | {filter_counts} | {"; ".join(example_parts)} | {", ".join(dsp_defaults["range_names"])} |'
-        )
-
-    lines.extend(
+    lines += markdown_table(
         [
-            "",
-            "## Cached Legacy Config Sources",
-            "",
-            "These SigmaStudio `config.xml` files are now cached locally under `third_party/legacy-configs/` so legacy-family support can be driven by repeatable source data instead of doc-only references.",
-            "",
-            "| Device | HW | DSP | Dialect | Labels | Items | Filters | Max Addr | Path |",
-            "|--------|----|-----|---------|--------|-------|---------|----------|------|",
-        ]
+            "Model",
+            "Labels",
+            "Input labels (different)",
+            "Output labels (different)",
+            "Input / output / compressor meters",
+            "FIR",
+            "Compressors",
+            "Channels with PEQ",
+            "Most bands",
+            "Guessed in / out",
+        ],
+        [
+            [
+                row["name"],
+                row["label_count"],
+                f'{row["input_label_count"]} ({row["unique_input_label_text_count"]})',
+                f'{row["output_label_count"]} ({row["unique_output_label_text_count"]})',
+                f'{row["meter_input_count"]} / {row["meter_output_count"]} / {row["meter_compressor_count"]}',
+                row["fir_count"],
+                row["compressor_count"],
+                row["peq_channel_count"],
+                row["max_peq_bands_per_channel"],
+                f'{row["inferred_input_channels"]} / {row["inferred_output_channels"]}',
+            ]
+            for row in legacy
+        ],
     )
-    for row in matrix["legacy_configs"]:
-        dsp_value = "-" if row["dsp_version"] is None else str(row["dsp_version"])
-        lines.append(
-            f'| {row["name"]} | `{row["hw_id"]}` | `{dsp_value}` | {row["dialect"]} | '
-            f'`{row["label_count"]}` | `{row["item_count"]}` | `{row["filter_count"]}` | '
-            f'`{row["max_addr"]}` | `{row["path"]}` |'
-        )
 
-    lines.extend(
+    lines += [
+        "## Android app",
+        "",
+        "Sources by hardware ID:",
+        "",
+    ]
+    variants = {
+        "input_source>2": "source number above 2",
+        "input_source<=2": "source number up to 2",
+        "dsp_version=100|101": "DSP ID 100 or 101",
+        "legacy_other_dsp": "any other DSP ID",
+    }
+    lines += markdown_table(
+        ["hw_id", "When", "Sources"],
         [
-            "",
-            "## Legacy Filter Typing Snapshot",
-            "",
-            "| Device | Declared DSP | Filter Types |",
-            "|--------|--------------|--------------|",
-        ]
+            [
+                joined(group["hw_ids"]),
+                variants.get(group.get("variant"), group.get("variant", "always")),
+                format_sources(group["sources"]).removeprefix(":"),
+            ]
+            for group in android["source_groups"]
+        ],
     )
-    for row in matrix["legacy_configs"]:
-        filter_types = ", ".join(
-            f"{name}:{count}" for name, count in sorted(row["filter_type_counts"].items())
-        )
-        lines.append(
-            f'| {row["name"]} | `{row["declared_dsp_version"]}` | {filter_types or "-"} |'
-        )
-
-    lines.extend(
+    hints = android["quick_template_hints"]
+    lines += [
+        f'- DSP IDs with Dirac Live: {joined(android["dirac_dsp_versions"])}. [What they are](ref-devices.md#dirac-live-by-dsp-id).',
+        f'- Hardware IDs whose list of sources starts at 1: {joined(android["select_index_offset_hw_ids"])}.',
+        f'- Hardware IDs the app names: {joined(android["explicit_hw_ids"])}, and {joined(android["hdmi_toggle_hw_ids"])} for an HDMI switch.',
+        "",
+        "## USB IDs",
+        "",
+        "The IDs in Device Console's `info.xml`. \"Model known\" means that a unit with this ID reports a pair from the table of profiles.",
+        "",
+    ]
+    lines += markdown_table(
+        ["VID", "PID", "Label", "Product family", "MiniDSP's software for it", "Links", "Model known"],
         [
-            "",
-            "## Legacy Runtime Metadata Snapshot",
-            "",
-            "These counts come directly from the cached `config.xml` corpus and are intended to drive importer/codegen work instead of hand-maintained profile guesses.",
-            "",
-            "| Device | In Labels | In Unique | Out Labels | Out Unique | Meter In | Meter Out | Meter Comp | FIR | Compressor | PEQ Ch | Max PEQ Bands | Inferred In | Inferred Out |",
-            "|--------|-----------|-----------|------------|------------|----------|-----------|------------|-----|------------|--------|---------------|-------------|--------------|",
-        ]
+            [
+                f'`{entry["vid"]}`',
+                f'`{entry["pid"]}`',
+                entry["label"],
+                entry.get("public_product_family", "-"),
+                entry.get("public_software_family", "-"),
+                joined(
+                    format_link_cell(entry[key], name)
+                    for key, name in (("public_product_url", "product"), ("public_manual_url", "manual"))
+                    if entry.get(key)
+                ),
+                yes_no(entry.get("exact_runtime_known", "false")),
+            ]
+            for entry in matrix["usb_product_hints"]
+        ],
     )
-    for row in matrix["legacy_configs"]:
-        lines.append(
-            f'| {row["name"]} | `{row["input_label_count"]}` | `{row["unique_input_label_text_count"]}` | `{row["output_label_count"]}` | `{row["unique_output_label_text_count"]}` | '
-            f'`{row["meter_input_count"]}` | `{row["meter_output_count"]}` | `{row["meter_compressor_count"]}` | '
-            f'`{row["fir_count"]}` | `{row["compressor_count"]}` | `{row["peq_channel_count"]}` | '
-            f'`{row["max_peq_bands_per_channel"]}` | `{row["inferred_input_channels"]}` | `{row["inferred_output_channels"]}` |'
-        )
-
-    lines.extend(
+    bundle = matrix["firmware_upgrade_bundle"]
+    lines += [
+        "PID `0x003F` covers many older models, and the hardware ID tells them apart. `0x004C` and `0x004D` belong to [models left out](ref-devices.md#conversions-options-and-models-left-out).",
+        "",
+        "### Firmware upgrade tool",
+        "",
+        f'MiniDSP\'s tool for XMOS firmware names {summary["firmware_upgrade_usb_pid_count"]} USB IDs, without products: {len(bundle["license_pairs"])} in its license file and {len(bundle["config_pairs"])} in `Config.xml`. {summary["firmware_upgrade_extra_usb_pid_count"]} aren\'t in the table above:',
+        "",
+        *pairs_by_vid([pair for pair in bundle["combined_pairs"] if (pair["vid"], pair["pid"]) not in listed_usb]),
+        "",
+        "The others are:",
+        "",
+        *pairs_by_vid([pair for pair in bundle["combined_pairs"] if (pair["vid"], pair["pid"]) in listed_usb]),
+        "",
+        "## Signs looked for in the apps",
+        "",
+        "Text and code that the tool finds or doesn't find. A change after a new version of the app means that the notes about it need another look: [identity notes](NOTES-device-identity-and-dirac.md).",
+        "",
+    ]
+    fallback = matrix["desktop_fallback_hints"]
+    helper = matrix["dirac_binary_hints"]
+    lines += markdown_table(
+        ["Where", "Sign", "Found"],
         [
-            "",
-            "## Android Source-Map Groups",
-            "",
-            "These are not exact product definitions by themselves, but they are useful official-app evidence for source maps and legacy-family coverage.",
-            "",
-            "| HW Group | Variant | Sources |",
-            "|----------|---------|---------|",
+            ["Android, `quick.html`", "commented-out Dirac Live test for DSP IDs 90 to 99", yes_no(hints["commented_dirac_band_90s"])],
+            ["Android, `quick.html`", "commented-out special case for DSP ID 61", yes_no(hints["commented_dsp_61_gate"])],
+            ["Android, `quick.html`", "`dirac_filter.visible` in use", yes_no(hints["active_dirac_filter_binding"])],
+            ["Android, `low_level_services.js`", "comment `0x61 = 97 is DDRC should show DG`; 97 is the C-DSP 8x12 v2", yes_no(hints["historical_dsp97_ddrc_comment"])],
+            ["Device Console, main process", f'handler `{fallback["handler_name"]}`', yes_no(fallback["main_handler_present"])],
+            ["Device Console, main process", "`allSupportedDevices` is `deviceSupportPkg.deviceIdList`", yes_no(fallback["all_supported_devices_exports_device_id_list"])],
+            ["Device Console, window", "`getDspIdFallbackModels()`", yes_no(fallback["ui_service_present"])],
+            ["Device Console, window", "setting `fallback-dspId-value`", yes_no(fallback["ui_setting_key_present"])],
+            ["Device Console, window", "text `Select a miniDSP Model`", yes_no(fallback["ui_prompt_present"])],
+            ["Dirac helper `minidsp_dirac`", "`Harmony DSP 8x12`", yes_no(helper["contains_harmony_dsp_8x12"])],
+            ["Dirac helper `minidsp_dirac`", "`PADSP-8x12-DL`", yes_no(helper["contains_padsp_8x12_dl"])],
+            ["Dirac helper `minidsp_dirac`", "`Harmony DSP 8x12` renamed to `PADSP-8x12-DL`", yes_no(helper["harmony_normalized_to_padsp"])],
+            ["Dirac helper `minidsp_dirac`", "`Failed to get dsp id, assume it is 113`", yes_no(helper["contains_assume_dsp_113"])],
+            ["Dirac helper `minidsp_dirac`", "`dsp id is 115`", yes_no(helper["contains_dsp_id_115"])],
         ]
-    )
-    for group in matrix["android_hints"]["source_groups"]:
-        variant = group.get("variant", "-")
-        lines.append(
-            f'| `{",".join(str(v) for v in group["hw_ids"])}` | {variant} | {format_sources(group["sources"])} |'
-        )
-
-    lines.extend(
-        [
-            "",
-            f'Android Dirac DSP versions: `{matrix["android_hints"]["dirac_dsp_versions"]}`',
-            "",
-            f'Android select-index offset hw_ids: `{matrix["android_hints"]["select_index_offset_hw_ids"]}`',
-            f'Android quick-controller explicit hw_ids: `{matrix["android_hints"]["explicit_hw_ids"]}`',
-            f'Android HDMI-toggle hw_ids: `{matrix["android_hints"]["hdmi_toggle_hw_ids"]}`',
-            "",
-            "Android quick-template historical hints:",
-            "",
-            f'| Signal | Present |',
-            f'|--------|---------|',
-            f'| commented broad `90..99` Dirac band gate | `{matrix["android_hints"]["quick_template_hints"]["commented_dirac_band_90s"]}` |',
-            f'| commented special-case `dspversion == 61` gate | `{matrix["android_hints"]["quick_template_hints"]["commented_dsp_61_gate"]}` |',
-            f'| historical low-level-service comment `0x61 = 97 is DDRC should show DG` | `{matrix["android_hints"]["quick_template_hints"]["historical_dsp97_ddrc_comment"]}` |',
-            f'| active `dirac_filter.visible` binding | `{matrix["android_hints"]["quick_template_hints"]["active_dirac_filter_binding"]}` |',
-            "",
-            matrix["android_hints"]["quick_template_hints"]["notes"],
-            "",
-            matrix["android_hints"]["notes"],
-            "",
-            "The `0x61 = 97 is DDRC should show DG` comment in the old APK test stub is useful as evidence that the app historically carried rough DSP-family heuristics, but it is not strong enough to override better source data. In this repo, cached `config.xml` already proves DSP `97` is the `C-DSP 8x12 v2` family, so treat that APK comment as historical/noisy rather than an exact runtime mapping.",
-            "",
-            "## Desktop Fallback-Model Catalog",
-            "",
-            "The extracted desktop app exposes a user-facing blank-device fallback-model picker. The decoded main-process logic groups `deviceSupportPkg.deviceIdList` by `dspId`, so this is evidence about the same exact modern device matrix already captured above rather than a hidden alias-identity catalog.",
-            "",
-            "| Signal | Present |",
-            "|--------|---------|",
-            f'| Main-process IPC handler `{matrix["desktop_fallback_hints"]["handler_name"]}` | `{matrix["desktop_fallback_hints"]["main_handler_present"]}` |',
-            f'| UI service method `getDspIdFallbackModels()` | `{matrix["desktop_fallback_hints"]["ui_service_present"]}` |',
-            f'| UI setting key `fallback-dspId-value` | `{matrix["desktop_fallback_hints"]["ui_setting_key_present"]}` |',
-            f'| UI prompt `Select a miniDSP Model` | `{matrix["desktop_fallback_hints"]["ui_prompt_present"]}` |',
-            f'| Main export `allSupportedDevices => deviceSupportPkg.deviceIdList` | `{matrix["desktop_fallback_hints"]["all_supported_devices_exports_device_id_list"]}` |',
-            f'| Exact model list extracted into this report | `{matrix["desktop_fallback_hints"]["exact_model_list_extracted"]}` |',
-            "",
-            matrix["desktop_fallback_hints"]["notes"],
-            "",
-            "## Desktop Product-Path Map",
-            "",
-            "The packaged desktop app also ships `Contents/Resources/userdocs/product-path.json`. It is another independent exact-model catalog for user docs, and it only enumerates the same modern HW/DSP pairs already seen in the XML, image assets, and fallback-model grouping.",
-            "",
-            "| HW | DSP | Userdocs Slug |",
-            "|----|-----|--------------|",
-        ]
-    )
-    for row in matrix["product_path_map"]["pairs"]:
-        lines.append(f'| `{row["hw_id"]}` | `{row["dsp_version"]}` | {row["slug"]} |')
-
-    lines.extend(
-        [
-            "",
-            "| DSP | Desktop Fallback Models |",
-            "|-----|-------------------------|",
-        ]
-    )
-    for entry in matrix["desktop_fallback_models"]:
-        lines.append(f'| `{entry["dsp_id"]}` | {", ".join(entry["models"])} |')
-
-    lines.extend(
-        [
-            "",
-            "## Packaged Dirac Binary Alias Hints",
-            "",
-            "These strings come from `Contents/Resources/dirac/minidsp_dirac`. They do not provide an exact `hw_id`, but they are stronger official evidence than the top-level USB PID comments for a subset of unresolved aliases.",
-            "",
-            "| Signal | Present |",
-            "|--------|---------|",
-            f'| `Harmony DSP 8x12` | `{matrix["dirac_binary_hints"]["contains_harmony_dsp_8x12"]}` |',
-            f'| `PADSP-8x12-DL` | `{matrix["dirac_binary_hints"]["contains_padsp_8x12_dl"]}` |',
-            f'| `Failed to get dsp id, assume it is 113` | `{matrix["dirac_binary_hints"]["contains_assume_dsp_113"]}` |',
-            f'| `dsp id is 115` | `{matrix["dirac_binary_hints"]["contains_dsp_id_115"]}` |',
-            f'| native `PID 0x0013` scan path | `{matrix["dirac_binary_hints"]["contains_pid_0013_scan"]}` |',
-            f'| native `PID 0x0040` scan path | `{matrix["dirac_binary_hints"]["contains_pid_0040_scan"]}` |',
-            f'| native `PID 0x0040` -> `create_default_dirac_info(1, 2, 1, ...)` | `{matrix["dirac_binary_hints"]["contains_pid_0040_fallback_2x1"]}` |',
-            f'| native `PID 0x0043` scan path | `{matrix["dirac_binary_hints"]["contains_pid_0043_scan"]}` |',
-            f'| native `PID 0x0043` -> `create_default_dirac_info(1, 8, 1, ...)` | `{matrix["dirac_binary_hints"]["contains_pid_0043_fallback_8x1"]}` |',
-            f'| native `PID 0x004b` scan path | `{matrix["dirac_binary_hints"]["contains_pid_004b_scan"]}` |',
-            f'| `Harmony DSP 8x12` normalized to `PADSP-8x12-DL` | `{matrix["dirac_binary_hints"]["harmony_normalized_to_padsp"]}` |',
-            "",
-            matrix["dirac_binary_hints"]["notes"],
-            "",
-            "## Firmware Upgrade Bundle USB Surface",
-            "",
-            "The separate XMOS firmware-upgrade bundle under `app/minidsp-firmware/` is not a clean runtime identity catalog, but it does provide a second official USB support surface. That surface is broader than the top-level desktop USB XML and helps distinguish products the official tooling knows how to upgrade from products that are only present in the clean app matrix.",
-            "",
-            "| Source | VID | PID |",
-            "|--------|-----|-----|",
-        ]
-    )
-    for entry in matrix["firmware_upgrade_bundle"]["config_pairs"]:
-        lines.append(f'| `Config.xml` | `{entry["vid"]:04x}` | `{entry["pid"]:04x}` |')
-    for entry in matrix["firmware_upgrade_bundle"]["license_only_pairs"]:
-        lines.append(f'| `license.ini only` | `{entry["vid"]:04x}` | `{entry["pid"]:04x}` |')
-
-    lines.extend(
-        [
-            "",
-            f"Firmware-upgrade PID pairs only seen outside the clean desktop USB XML: `{license_only_pairs_fmt}`",
-            "",
-            matrix["firmware_upgrade_bundle"]["notes"],
-            "",
-            "## Packaged DC Migration Boundary",
-            "",
-            "The desktop bundle only ships migration packages for a subset of the exact modern hardware IDs. This is useful negative evidence that migration/update support is not a hidden second product matrix either.",
-            "",
-            f'Packaged DC migration hardware IDs: `{matrix["dc_migration_hardware_ids"]}`',
-            "",
-            "## USB Product Hints Present In Official Package",
-            "",
-            "These come from the top-level Device Console package USB list. Some appear in the USB PID list even when they do not have a full HW/DSP definition in the packaged XML set.",
-            "",
-            "| VID | PID | Official Label | Public Family | Public Software | Public Product | Public Manual | Status | Exact Runtime Known | Runtime Bucket | Nearest Runtime Profiles | Resolution |",
-            "|-----|-----|----------------|---------------|-----------------|----------------|---------------|--------|---------------------|----------------|--------------------------|------------|",
-        ]
-    )
-    for entry in matrix["usb_product_hints"]:
-        lines.append(
-            f'| `{entry["vid"]}` | `{entry["pid"]}` | {entry["label"]} | '
-            f'{entry.get("public_product_family", "-")} | '
-            f'{entry.get("public_software_family", "-")} | '
-            f'{format_link_cell(entry.get("public_product_url"), "product")} | '
-            f'{format_link_cell(entry.get("public_manual_url"), "manual")} | '
-            f'{entry["status"]} | '
-            f'`{entry.get("exact_runtime_known", "false")}` | {entry.get("runtime_family_bucket", "-")} | '
-            f'{format_cell_list(entry.get("candidate_runtime_profiles"))} | {entry["resolution"]} |'
-        )
-
-    lines.extend(
-        [
-            "",
-            "## minidsp-rs Reference Cross-Check",
-            "",
-            "This is a secondary consistency check against the upstream `minidsp-rs` device set. When official app assets and `minidsp-rs` disagree, the official extracted assets remain the source of truth.",
-            "",
-            "| HW | DSP | minidsp-rs Name | Covered By Rust | Rust Profile | Name Match |",
-            "|----|-----|------------------|-----------------|-------------|------------|",
-        ]
-    )
-    for row in matrix["minidsp_rs_reference_profiles"]:
-        lines.append(
-            f'| `{row["hw_id"]}` | `{row["dsp_version"]}` | {row["name"]} | '
-            f'`{row["covered_by_rust"]}` | {row["rust_profile"] or "-"} | `{row["name_match"]}` |'
-        )
-
-    lines.extend(
-        [
-            "",
-            "## Rust Profiles Not Represented As Exact Modern XML Pairs",
-            "",
-            "These are mostly legacy/basic-support definitions and app-derived additions that do not appear as exact Device Console HW/DSP rows.",
-            "",
-            "| HW | DSP | Rust Name | Tier |",
-            "|----|-----|-----------|------|",
-        ]
-    )
-    for row in matrix["extra_rust_profiles"]:
-        lines.append(f'| `{row["hw_id"]}` | `{row["dsp_version"]}` | {row["name"]} | {row["tier"]} |')
-
-    lines.extend(
-        [
-            "",
-            "## Immediate Gaps To Close",
-            "",
-            "- Keep the importer/report pipeline generated from official assets instead of hand-maintained notes.",
-            "- Treat the remaining unresolved USB-only labels conservatively: all five now have stable public-family naming, and four also have source-backed runtime-bucket evidence, but none of them have an exact generated runtime identity yet.",
-            "- Do not treat the desktop fallback-model picker as a hidden alias-identity catalog; it is sourced from `deviceSupportPkg.deviceIdList` grouped by DSP ID.",
-            "- Keep checking against `minidsp-rs`, but treat it as a secondary reference rather than the contract source when it diverges from the official assets.",
-            "- Keep this report regenerated as the source of truth before claiming new device coverage in permanent docs.",
-            "",
-        ]
+        + [
+            [
+                "Dirac helper `minidsp_dirac`",
+                f"looks for PID `0x{pid.upper()}`" + (f", default of {channels} channels" if channels else ""),
+                yes_no(helper[f"contains_pid_{pid}_scan"] and (not channels or helper[f"contains_pid_{pid}_fallback_{channels}x1"])),
+            ]
+            for pid, channels in (
+                ("0013", None),
+                ("0040", 2),
+                ("0043", 8),
+                ("0046", 8),
+                ("0047", 8),
+                ("0048", 8),
+                ("004b", None),
+            )
+        ],
     )
     return "\n".join(lines)
 
@@ -1601,11 +1624,6 @@ def normalize_candidate_profiles(value: Any) -> list[str]:
         return []
     text = str(value).strip()
     return [text] if text else []
-
-
-def format_cell_list(value: Any) -> str:
-    items = normalize_candidate_profiles(value)
-    return ", ".join(items) if items else "-"
 
 
 def format_rust_option_str(value: Any) -> str:
@@ -1818,7 +1836,11 @@ def render_rust(matrix: dict[str, Any]) -> str:
             "pub static OFFICIAL_DIRAC_DSP_VERSIONS: &[u8] = &[",
         ]
     )
-    for dsp_version in matrix["android_hints"]["dirac_dsp_versions"]:
+    dirac_dsp_versions = {
+        *matrix["dirac_dsp_versions"],
+        *matrix["android_hints"]["dirac_dsp_versions"],
+    }
+    for dsp_version in sorted(dirac_dsp_versions):
         lines.append(f"    {dsp_version},")
     lines.extend(["];", "", "pub static MINIDSP_RS_REFERENCE_PROFILES: &[MinidspRsReferenceProfile] = &["])
     for row in matrix["minidsp_rs_reference_profiles"]:

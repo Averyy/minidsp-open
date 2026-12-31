@@ -1,290 +1,138 @@
-# Apple TV Companion Watcher Research
+# Apple TV companion
 
-The idea: watch one specific Apple TV on the LAN, find what it is playing, match
-the title to the ezBEQ catalogue and let the user choose the BEQ variant. The
-product only observes; it needs no touch, keyboard, Siri, remote-control parity,
-playback initiation or AirPlay.
+The plan: watch one Apple TV on the LAN, find out which film it plays, match it to the
+ezBEQ catalogue and let the user choose the BEQ variant. The watcher only observes. It
+doesn't need remote control, touch, keyboard, Siri, starting playback or AirPlay.
 
-## Findings
+A desktop experiment in [atv-companion-spike](../atv-companion-spike/) works for Infuse
+and Plex titles. Nothing runs on the board yet. Next are the session rules in phase 1
+and the [test on the board](#phase-2-test-on-the-board), which decides whether the work
+goes on.
 
-- Apple ships Apple TV remote surfaces on iPhone, iPad and Watch, and documents app-side Now Playing publishing, Bonjour and the security model. No public API was found that lets a third party observe what an Apple TV is playing over the LAN.
-- Apple's private frameworks (`TVRemoteCore`, `MediaRemote`, `Rapport`) contain a now-playing and system-status client.
-- Independent implementations show modern observation runs over Companion Link with pairing, pair-verify and encrypted sessions. Pairing authorizes the client and provides the credentials for reconnects and encryption. No need for Apple Home enrollment was found.
-- Passive capture shows discovery, endpoints, frame headers, timing and lengths, not playback metadata. Reading traffic needs a participating client or proxy that holds the session keys.
-- No unpaired path to rich metadata on tvOS 26+ was found. The exceptions are legacy `DMAP` Home Sharing, where Zeroconf properties can expose credentials, and AirPlay Bonjour TXT flags that distinguish `not playing`, local media and receiving AirPlay without any title.
-- The product path is a paired, read-only LAN-side watcher.
-
-## Official Apple sources
-
-- Remote features: <https://support.apple.com/en-ca/108778> (same Wi-Fi network, four-digit passcode at setup), <https://support.apple.com/en-ca/guide/tv/atvb701cadc1/26/tvos/26> (Watch; `Remote App and Devices` setting), <https://support.apple.com/en-ca/guide/tv/atvb7944597f/26/tvos/26> (`InSight` metadata also shows on the remote device).
-- Developer: <https://developer.apple.com/bonjour/>, <https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/NetServices/Articles/programming.html>, <https://developer.apple.com/documentation/avfoundation/supporting-remote-interactions-in-tvos>, WWDC 2017 <https://developer.apple.com/videos/play/wwdc2017/251/> (apps publish Now Playing; the iOS TV Remote shows it), WWDC 2022 <https://developer.apple.com/videos/play/wwdc2022/110338/> (`MPNowPlayingSession`, `MPNowPlayingInfoCenter`, `MPRemoteCommandCenter`).
-- Security: <https://support.apple.com/en-ca/guide/security/sec3a881ccb1/web> (Ed25519 identities, encrypted HAP sessions), <https://support.apple.com/en-ca/guide/security/sec5d283419e/web> (a per-session `HKDF-SHA512` key pair encrypts the local connection to Apple TV).
-- Packet traces: <https://developer.apple.com/documentation/network/recording-a-packet-trace>, <https://developer.apple.com/documentation/network/troubleshooting-packet-traces>.
-
-## Apple private framework evidence
+## What is known
 
-`.tbd` files under
-`/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk/System/Library/PrivateFrameworks/{TVRemoteCore,MediaRemote,Rapport}.framework/Versions/A/`.
+- Apple has no public API that shows what an Apple TV on the LAN is playing. Its own remotes use the private frameworks `Rapport` (transport and sessions), `TVRemoteCore` (remote client) and `MediaRemote` (playback data).
+- Independent clients do it over the Companion Link protocol: pair once, then verify the pairing, encrypt the session and subscribe to events. Apple Home isn't needed.
+- Without pairing there is no title on tvOS 26 and newer. AirPlay's Bonjour records only tell not playing, local media and receiving AirPlay apart. Old `DMAP` Home Sharing can expose credentials in its Zeroconf properties.
+- Captured traffic shows discovery, frame headers, timing and lengths only. To read it you need the session keys, as a client or a proxy has them.
 
-- `TVRemoteCore`: `TVRCFetchAttentionState`, `TVRCFetchCurrentNowPlayingInfoEvent`, `TVRCFetchUpNextInfoEvent`, `TVRCNowPlayingInfoEvent`, `TVRCSystemStatus`, `TVRCNowPlayingInfo`, `TVRCNowPlayingMetadata`, `TVRCPINEntryAttributes`, `TVRCRPCompanionLinkClientWrapper`, `TVRCRapportDeviceImpl`, `TVRCRapportDeviceQuery`, `TVRCRapportMediaEventsManager`.
-- `MediaRemote`: `MRRapportTransport`, `MRNowPlayingClientProtobuf._bundleIdentifier`, and `MRNowPlayingInfoProtobuf` fields `_title`, `_artist`, `_album`, `_duration`, `_elapsedTime`, `_playbackRate`, `_timestamp`, `_artworkDataDigest`.
-
-The layering is `Rapport` for transport and sessions, `TVRemoteCore` for remote
-client behaviour and `MediaRemote` for the playback data model.
-
-Runtime headers, under `https://raw.githubusercontent.com/qingralf/iOS18-Runtime-Headers/master/PrivateFrameworks/`:
-
-- `TVRemoteCore.framework/TVRCRPCompanionLinkClientWrapper.h`: `_mediaManager`, `_nowPlayingInfo`, `_fetchTVSystemStatusAndStartMonitoring`, `_startMonitoringNowPlayingInfo`, `_startMonitoringTVSystemStatus`, `registerEvent:options:handler:`, `sendEvent:options:response:`, `fetchUpNextInfoWithPaginationToken:completion:`, `markAsWatchedWithMediaIdentifier:completion:`, `playItem:completion:`.
-- `TVRemoteCore.framework/TVRCDevice.h` and `https://raw.githubusercontent.com/qingralf/iOS18-Runtime-Headers/master/protocols/TVRCDeviceDelegate.h`: a `nowPlayingInfo` property and the callback `device:updatedNowPlayingInfo:`.
-- `TVRemoteCore.framework/TVRCNowPlayingMetadata.h`: `bundleID`, `canonicalID`, `duration`, `episodeNumber`, `episodeTitle`, `extendedDescription`, `genre`, `iTunesStoreIdentifier`, `mainContentStartTime`, `productPageURL`, `programID`, `releaseDate`, `seasonNumber`, `showID`, `showProductPageURL`, `timeOffset`, `timestamp`, `title`.
-- `TVRemoteCore.framework/TVRCRapportMediaEventsManager.h`: `RPMediaControlSession * _mediaSession`, `sendMediaEvent:`, `supportedMediaCommands`, `volumeSupported`.
-- `Rapport.framework/RPCompanionLinkDevice.h` (pairing and session properties) and `MediaRemote.framework/MRRapportTransport.h` (`RPCompanionLinkDevice *targetDevice`).
+### Protocol
 
-## Open implementations
+- Service `_companion-link._tcp.local.`; a frame is one type byte and three length bytes.
+- Order: discover, pair (pair-setup) and store the credentials; then for each connection pair-verify, `_systemInfo`, `_sessionStart`, `_interest` for now-playing and system status. After pair-verify everything is encrypted. `FetchCurrentNowPlayingInfoEvent` and `FetchUpNextInfoEvent` are optional.
+- Useful fields: title, episode title, season and episode, duration, elapsed time, playback state and rate, timestamp, bundle ID, canonical ID, iTunes Store identifier, program ID, show ID, product page URL, artwork. Films mainly need title, duration, and bundle, canonical, program or store ID.
+- Newer tvOS versions look at the identity in `_systemInfo`, and there is a report of pairing trouble on tvOS 26.3. Keep the client's identity and credentials stable, offer to pair again, and log the start of a connection.
 
-Use them as behavioural references and write our own code.
-
-- <https://github.com/basmilius/apple-protocols> (TypeScript; `packages/companion-link/src/{messages,pairing,protocol}.ts`): first reference for the metadata slice: `_systemInfo`, `_sessionStart`, `_interest`, `FetchCurrentNowPlayingInfoEvent`, `FetchUpNextInfoEvent`, now-playing state.
-- `pyatv` (<https://github.com/postlund/pyatv>): pairing, reconnect, storage and edge cases. Protocol: <https://pyatv.dev/documentation/protocols/#companion-link>; also <https://pyatv.dev/development/scan_pair_and_connect/>, <https://pyatv.dev/documentation/supported_features/>, <https://pyatv.dev/support/faq/>. Issues with newer tvOS observations: 2325, 2461, 2656, 2837; legacy Home Sharing discovery: 214.
-- <https://github.com/LaurentVoillot/AppleTVr> (native macOS; `ATVDiscovery.swift`, `CompanionConnection.swift`, `SRPClient.swift`, `OPACK.swift`; SRP and ChaCha20-Poly1305): sanity check for framing and session lifecycle.
-- <https://github.com/jeanregisser/mediaremotetv-protocol> (older MRP era, history only) and <https://openairplay.github.io/airplay-spec/service_discovery.html> (AirPlay discovery).
-
-Protocol facts: the service is `_companion-link._tcp.local.`, frames are a
-one-byte type plus a three-byte length, pair-setup and pair-verify are separate
-phases, traffic after verify is encrypted and events are subscribed with
-`_interest`. To study traffic use `atvproxy`
-(<https://pyatv.dev/documentation/atvproxy/>), which terminates both legs and logs
-decrypted messages.
+### Checked with a real Apple TV
 
-The observer needs: discover the configured Apple TV, pair once and store
-credentials, pair-verify, `_systemInfo`, session start, register interest,
-subscribe to now-playing and system status, and optionally fetch now-playing and
-up-next.
+| App | What arrives |
+|---|---|
+| Infuse, Plex | Title and duration. No reliable app or program identity and no progress. The UUIDs belong to the item, not the app |
+| Prime Video | App and content identifiers. No program, show or episode fields in the captured film |
+| Apple TV app | Also program and store identifiers and progress |
+| Netflix | Empty metadata, also after the attention-state checks |
 
-Fields useful for matching: title, episode title, season and episode numbers,
-duration, playback state and rate, elapsed time, timestamp, bundle ID, canonical
-ID, iTunes Store identifier, program ID, product page URL, show ID and artwork.
-Movies need mainly title, duration, bundle ID and canonical/program/store IDs.
+- Useful metadata comes in later events. The answer to a direct fetch is almost empty.
+- Up Next can be old or fail, so it isn't a source for other apps.
+- The Apple TV's address changes. Reconnecting has to work without pairing again.
+- Of six captured titles, three matched several catalogue entries and three none.
 
-Newer tvOS builds appear sensitive to `_systemInfo` identity details, and there is
-a report of pairing quirks on tvOS 26.3, so keep a stable client identity, stored
-credentials, a re-pair path and bring-up logging.
+## Matching
 
-## Other metadata sources
+- The normalized title must be equal, and the duration within 15 minutes (900 s).
+- Stronger identifiers (bundle, canonical, program, store or provider content ID) win where they exist. Infuse and Plex have none, so title and duration decide. Netflix isn't supported.
+- Results are grouped by film and list its BEQ variants.
+- The [experiment's matcher](../atv-companion-spike/src/matcher.rs) uses title and duration only, and lists variants without grouping them.
+- **A variant is never applied by itself, even if only one is left.** The catalogue has entries with the same title for different audio mixes and editions, with similar runtimes. A BEQ has to fit the actual mix; a wrong one can be risky, and the watcher can't see codec or mix.
+- The ezBEQ catalogue from `tools/build-catalogue.py` stays the only source. If the watcher needs more search fields (normalized and original title, duration, year, content type, digest), add them to the compact index that the board already gets. No second database.
 
-- Infuse (<https://support.firecore.com/hc/en-us/articles/215090997-API-for-Third-Party-Apps-Services>, <https://support.firecore.com/hc/en-us/articles/4405110679447-Media-Server-Sync>): x-callback playback URLs, TMDB deep links and server sync, with no "now playing" API.
-- Plex webhooks (<https://support.plex.tv/articles/115002267687-webhooks/>): `media.play/pause/resume/stop/scrobble` with player and metadata IDs. The cleanest source for Plex-server playback, but only for Plex.
-- Trakt (<https://trakt.docs.apiary.io/>): cloud watch state, possibly useful for enrichment, not a live local observer.
+## Automation
 
-The watcher stays in this repo, in its own crate or tool, not wired into
-`protocol`, `daemon` or `app-esp32` until proven. It is desktop first and
-portable, not macOS only. Later candidates for sharing are the normalized
-now-playing model, matching and confidence scoring, apply policy and
-configuration schema; discovery, pairing, credentials and reconnect are not
-assumed shared.
+The user applies a variant. Only the way back is automatic:
 
-## Current spike status
+- The automatic reset to a default preset or slot, which the user chooses, is on by default and can be turned off.
+- It is armed only when the user applies a variant from the detected film.
+- The session becomes active when the same film is seen again after that, and lasts while it matches.
+- The reset comes only after the film has been gone for a longer grace period, never after one empty or changed message. A lost connection, idle and unknown metadata count as weak signs under the same period. This covers pause screens, menus and short reconnects.
+- It is disarmed at once when the user changes the preset or slot, clears the BEQ or applies another variant.
 
-The desktop spike in [atv-companion-spike](../atv-companion-spike/) implements
-discovery, pairing, restricted credential storage keyed by stable device ID,
-IPv4/IPv6 reconnect hints, decoded asynchronous events, and replayable movie
-suggestions. Completed changes are in [CHANGELOG.md](../CHANGELOG.md).
+## Phases
 
-Real Apple TV checks established:
-
-- Infuse and Plex provide title/duration, but no reliable app/program identity or progress. Per-item UUIDs aren't app routing keys.
-- Prime supplies app/content identifiers but lacks program/show/episode fields in the captured movie sample; Apple TV movie payloads also supply program/store identifiers and progress.
-- Netflix supplies empty now-playing metadata even after attention-state/bootstrap checks. Up Next can be stale or fail, so it isn't a reliable third-party playback source.
-- Useful metadata arrives in later events rather than the almost-empty direct fetch reply. Address churn must be handled without re-pairing.
-
-The matcher uses normalized title plus duration within ±15 min and exposes
-candidate variants. It doesn't determine the actual audio mix; manual variant
-selection remains required even for one hit. Backend/session rules, sustained
-reconnect/watch behavior, ESP32 feasibility, and the product phases below are
-still open. Samples and replay output stay under ignored
-`.scratch/atv-companion/`.
-
-## Matching policy
-
-- require an exact normalized title match
-- allow duration drift of ±15 min (±900 s)
-- prefer stronger identifiers when present (bundle, canonical, program, store or provider content ID)
-- let Infuse and Plex match on title plus duration, since they expose no stable app identifier
-- treat Netflix as unsupported: the watcher receives empty payloads
-- group results by movie, list its BEQ variants, and log to `.scratch/atv-companion/matches.jsonl`
-- never auto-apply, even when one catalogue row remains
-
-The external ezBEQ catalogue fetched by `tools/build-catalogue.py` stays the only
-source of truth. If the watcher needs search fields (normalized and original
-title, duration, year, content type, entry digest), add them to the compact index
-already published for the ESP32; don't keep a second database.
-
-Replay of captured samples against the upstream `database.json`:
-
-- ambiguous (several digests): `Example Film C`, `Example Film D`, `Example Film B`
-- no match: `Example Film F`, `Example Film A`, `Example Film E`
-
-Title plus duration finds likely movies but often can't pick one variant, because
-the catalogue holds several same-title entries for different audio mixes or
-editions with similar runtimes. AVSForum guidance is to match the BEQ to the
-actual audio mix; a mismatched entry is unsupported and can be risky. The watcher
-can't tell the codec or mix, so it only suggests.
-
-Spike state lives in gitignored `.scratch/atv-companion/`: `devices.json`,
-`credentials.json`, `metadata.jsonl`, `matches.jsonl`, `debug/`. Decide the
-production persistence format after the watcher is proven.
-
-## Automation boundary
-
-Manual apply in, automatic reset out:
-
-- never auto-apply a variant because a movie matches
-- auto-reset to a user-configured default preset/slot is on by default and can be turned off
-- arm it only when the user applies a variant from the detected-movie flow
-- after apply, require the same movie to be observed again before the session is active
-- keep the session alive while that movie matches
-- reset only after the movie is absent for a sustained grace period, never on one empty or changed payload
-- disarm at once if the user changes preset/slot, clears the BEQ or applies another variant
-- treat disconnects, idle and unknown metadata as weak exit signals under the same grace period
-
-This tolerates pause screens, menus, empty payloads and short reconnect gaps, and
-never guesses the variant on the way in.
-
-## Product Phases
-
-This is the plan of record, including the custom UI.
-
-Pairing and reconnect work, and Infuse and Plex were validated on real playback.
-Still to prove: catalogue matching good enough to rely on, stable reconnect over
-long periods, and the ESP32.
-
-Product goal:
-
-- pick the one Apple TV to watch
-- see what is playing now
-- show the detected movie match
-- show the matching BEQ variants
-- let the user choose the variant to apply
-- preserve a default "normal" slot or preset
-- support optional auto-reset back to that default after a watcher-owned movie session ends
-
-Scope:
-
-- one watched Apple TV per product instance, no multi-Apple-TV management (one MiniDSP/receiver chain has one relevant Apple TV)
-- the automation boundary above
-- stock ezBEQ stays available as `/classic`, with no broad frontend rewrite; the custom flow is Apple-TV-first, not catalogue-first
-- the next work is the backend session model and the ESP32 gate, not more protocol digging
-
-Phase 1: desktop watcher lock-in
-
-- keep the current desktop watcher as the source of truth unless something regresses
-- define backend session state for the one watched Apple TV, detected movie, candidate variants, chosen variant, default slot or preset, and auto-reset state
-- implement the automation boundary rules
-- confirm the watcher cadence and reconnect behavior are good enough for daily desktop use
-
-Phase 2: early ESP32 feasibility gate
-
-- keep it narrow, disposable, and separate from the main product path
-- no custom UI is required for this gate
-- first prove the Companion client can run acceptably on the actual ESP32 target:
-  - reconnect with persisted credentials
-  - perform the Companion handshake
-  - fetch and/or subscribe to now-playing metadata
-  - keep a long-running watcher alive without obvious memory or stability problems
-- if pairing on-device is straightforward, include it in this gate; if not, start with imported credentials and prove reconnect/watch first
-- use the existing compact ESP32 catalogue artifacts if any local title/runtime lookup is needed; do not introduce a second watcher-only database
-- this is a hard product gate:
-  - if the watcher cannot be made reliable enough on ESP32, stop ATV product work before investing in a custom UI
-  - if the watcher works on ESP32 well enough, continue to the custom UI phase
-
-Repo-specific implementation guidance for the ESP gate:
-
-- do not try to transplant the desktop spike wholesale into firmware
-- the current ESP32 codebase uses blocking `std` plus dedicated worker threads and `Arc<Mutex<...>>` shared state, not a Tokio-style runtime
-- the first embedded watcher should follow that existing pattern:
-  - one dedicated background watcher service
-  - shared watcher state exposed to the rest of the firmware
-  - small debug/inspection surface first, before any product UI
-- the first embedded milestone should be narrower than the desktop spike:
-  - imported credentials are acceptable
-  - selected device ID plus manual host is acceptable
-  - reconnect plus watch is the real go/no-go test
-- keep the embedded scope single-device as well:
-  - one watched Apple TV
-  - one stored credential record in active use
-  - no multi-ATV selection UX is required for this gate
-- do not make Bonjour discovery the first embedded hurdle
-- do not make on-device pairing the first embedded hurdle
-- once reconnect/watch is proven on the board, discovery and pairing can become follow-up embedded slices
-
-Repo-specific persistence guidance for the ESP gate:
-
-- use NVS for small durable watcher config such as:
-  - selected Apple TV device ID
-  - paired credential blob
-  - small reconnect hints or watcher settings
-- use LittleFS for file-like watcher data such as:
-  - raw metadata samples
-  - debug dumps
-  - optional exported logs
-- keep the same rough split the firmware already uses elsewhere: NVS for small config, LittleFS for larger file-like state
-
-Repo-specific observability guidance for the ESP gate:
-
-- treat runtime observability as part of the feasibility check, not a later polish task
-- expose enough watcher state to answer the real kill-question quickly:
-  - connected / reconnecting / failed state
-  - last successful metadata time
-  - reconnect count
-  - last error
-  - heap free / heap minimum around watcher activity
-- if the watcher appears unstable on ESP32, the first response should be more diagnostics, not more product UI work
-
-Phase 3: minimum custom UI slice
-
-- build the smallest product-owned UI needed for the watcher flow while keeping stock ezBEQ available at `/classic`
-- first UI scope:
-  - Apple TV discovery screen
-  - pair / unpair flow
-  - watched-device selection for the single active watched Apple TV
-  - watcher connection state
-  - current now-playing panel
-  - matched movie candidate, match confidence, duration delta, and BEQ variants
-  - default "normal" slot or preset selection
-  - auto-reset enabled toggle (default on)
-  - current movie-session state: armed, pending confirmation, active, grace, disarmed
-  - actions such as `Apply`, `Apply And Auto-Reset`, `Reset Slot`, and `Remember This Variant`
-
-Phase 4: safe automation
-
-- keep entry manual: no automatic BEQ apply from Companion matching alone
-- automatic reset out is the default behavior after a watcher-owned movie session ends
-- allow the user to disable automatic reset out
-- tune the grace-period behavior against real pause/menu/reconnect cases
-
-Phase 5: desktop soak testing
-
-- use the full flow on real Infuse and Plex playback over time
-- tune the exit rules and grace windows
-- confirm the default-slot behavior feels right in daily use
-- confirm the narrow custom UI already solves the main workflow cleanly
-
-Phase 6: broader product integration
-
-- only after the desktop and ESP32 watcher flows are stable, decide what pieces to fold into the main product path
-- only after that, decide whether a broader main-UI replacement is warranted
-- only after that, do the real product integration work rather than keeping ATV in spike-shaped slices
-
-Flash budget for the ESP32 gate: two 3 MB app slots and about 9.9 MB data, with
-the ezBEQ bundle about 6.9 MB. Remeasure watcher headroom against that.
-
-Before the custom UI: the desktop watcher is proven end to end, one ESP32 path
-proves reconnect and watch on the device, and the shared code, persistence,
-reconnect requirements and apply policy are known.
-
-Kill criteria for the spike should stay explicit:
-
-- pairing is too brittle to rely on
-- metadata is too weak or inconsistent to match usefully
-- the watcher cannot be made acceptably stable or memory-safe on ESP32
-- the required implementation path is not something we would ship
+Scope: one Apple TV per MiniDSP. ezBEQ stays available at `/classic`, without a rewrite. The page for the watcher starts from the film that is playing, not from the catalogue.
+
+### Phase 1: desktop
+
+- Backend state: the Apple TV, the detected film, its variants, the chosen one, the default slot or preset, the state of the automatic reset.
+- The automation rules above.
+- Polling and reconnecting are good enough for daily use.
+
+### Phase 2: test on the board
+
+The smallest watcher that answers one question: does it reconnect and keep watching on the ESP32, for a long time and without memory problems? If not, the Apple TV work stops here, before any page is built.
+
+- Imported credentials, a chosen device ID and a fixed host are enough. Bonjour and pairing on the board come later.
+- One background thread with shared state behind `Arc<Mutex<...>>`, like the firmware's other services. Don't port the desktop experiment, which uses Tokio.
+- One Apple TV, one stored credential.
+- NVS holds the device ID, credentials and reconnect hints. LittleFS holds samples, dumps and logs.
+- A debug route shows the state (connected, reconnecting, failed), the time of the last metadata, the number of reconnects, the last error, and free and lowest heap. If the watcher is unstable, add diagnostics before anything else.
+- Flash: two app slots of 3 MB and about 9.9 MB for data, of which the ezBEQ bundle takes about 6.9 MB. Measure again.
+
+### Phase 3: a small page
+
+Find, pair and unpair an Apple TV; connection state; what is playing; the matched film with confidence, difference in duration and BEQ variants; the default slot or preset; a switch for the automatic reset; the session's state (armed, waiting for confirmation, active, grace period, disarmed); the actions Apply, Apply And Auto-Reset, Reset Slot and Remember This Variant.
+
+### Phases 4 to 6
+
+4. The automatic reset, tuned with real pauses, menus and reconnects.
+5. Daily use on desktop with Infuse and Plex over a longer time.
+6. Then decide what moves into the main product, and whether the main page changes.
+
+Stop the project if pairing is too brittle, the metadata is too weak to match, the
+watcher isn't stable on the board, or it needs an implementation we wouldn't ship.
+
+## Where the code stays
+
+The watcher has its own crate and isn't part of `protocol`, `daemon` or `app-esp32` until
+it has proved itself. It must stay portable, not only for macOS. The now-playing model,
+matching with its confidence, the rules for applying and the configuration may be shared
+later; discovery, pairing, credentials and reconnecting may not be.
+
+Its state is in the ignored folder `.scratch/atv-companion/`: `devices.json`,
+`credentials.json`, `metadata.jsonl`, `matches.jsonl` and `debug/`. The format for the
+product isn't decided. Commands: `scan`, `pair`, `watch` and `match`, for example
+`cargo run -p atv-companion-spike -- scan`.
+
+## Sources
+
+Other implementations, to learn the behaviour from. Write our own code.
+
+- [apple-protocols](https://github.com/basmilius/apple-protocols) (TypeScript, `packages/companion-link/src/{messages,pairing,protocol}.ts`): the first place to look for the messages above.
+- [pyatv](https://github.com/postlund/pyatv): pairing, reconnecting, storage, edge cases. [Companion protocol](https://pyatv.dev/documentation/protocols/#companion-link), [connecting](https://pyatv.dev/development/scan_pair_and_connect/), [features](https://pyatv.dev/documentation/supported_features/), [FAQ](https://pyatv.dev/support/faq/). Its [atvproxy](https://pyatv.dev/documentation/atvproxy/) sits between a remote and an Apple TV and logs the decrypted messages. Issues about newer tvOS: 2325, 2461, 2656, 2837; about old Home Sharing: 214.
+- [AppleTVr](https://github.com/LaurentVoillot/AppleTVr) (macOS; `ATVDiscovery.swift`, `CompanionConnection.swift`, `SRPClient.swift`, `OPACK.swift`; SRP and ChaCha20-Poly1305): to compare framing and sessions.
+- [mediaremotetv-protocol](https://github.com/jeanregisser/mediaremotetv-protocol) (the older MRP) and [AirPlay discovery](https://openairplay.github.io/airplay-spec/service_discovery.html): history only.
+
+Apple:
+
+- Remotes: [iPhone and iPad](https://support.apple.com/en-ca/108778) (same WiFi, four-digit code), [Watch](https://support.apple.com/en-ca/guide/tv/atvb701cadc1/26/tvos/26) (the setting Remote App and Devices), [InSight](https://support.apple.com/en-ca/guide/tv/atvb7944597f/26/tvos/26).
+- Developers: [Bonjour](https://developer.apple.com/bonjour/), [its programming guide](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/NetServices/Articles/programming.html), [remote interactions](https://developer.apple.com/documentation/avfoundation/supporting-remote-interactions-in-tvos), [WWDC 2017, 251](https://developer.apple.com/videos/play/wwdc2017/251/) (apps publish Now Playing, the remote shows it), [WWDC 2022, 110338](https://developer.apple.com/videos/play/wwdc2022/110338/) (`MPNowPlayingSession`, `MPNowPlayingInfoCenter`, `MPRemoteCommandCenter`).
+- Security: [Ed25519 identities and encrypted HAP sessions](https://support.apple.com/en-ca/guide/security/sec3a881ccb1/web), [keys for each session with `HKDF-SHA512`](https://support.apple.com/en-ca/guide/security/sec5d283419e/web).
+- Captures: [recording](https://developer.apple.com/documentation/network/recording-a-packet-trace), [analysing](https://developer.apple.com/documentation/network/troubleshooting-packet-traces).
+
+Names in Apple's private frameworks, for searching. The `.tbd` files are in
+`/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk/System/Library/PrivateFrameworks/{TVRemoteCore,MediaRemote,Rapport}.framework/Versions/A/`,
+runtime headers in
+`https://raw.githubusercontent.com/qingralf/iOS18-Runtime-Headers/master/PrivateFrameworks/`.
+
+| Where | Names |
+|---|---|
+| `TVRemoteCore` | `TVRCFetchAttentionState`, `TVRCFetchCurrentNowPlayingInfoEvent`, `TVRCFetchUpNextInfoEvent`, `TVRCNowPlayingInfoEvent`, `TVRCSystemStatus`, `TVRCNowPlayingInfo`, `TVRCPINEntryAttributes`, `TVRCRapportDeviceImpl`, `TVRCRapportDeviceQuery` |
+| `TVRCRPCompanionLinkClientWrapper.h` | `_mediaManager`, `_nowPlayingInfo`, `_fetchTVSystemStatusAndStartMonitoring`, `_startMonitoringNowPlayingInfo`, `_startMonitoringTVSystemStatus`, `registerEvent:options:handler:`, `sendEvent:options:response:`, `fetchUpNextInfoWithPaginationToken:completion:`, `markAsWatchedWithMediaIdentifier:completion:`, `playItem:completion:` |
+| `TVRCDevice.h`, `../protocols/TVRCDeviceDelegate.h` | `nowPlayingInfo`, `device:updatedNowPlayingInfo:` |
+| `TVRCNowPlayingMetadata.h` | `bundleID`, `canonicalID`, `duration`, `episodeNumber`, `episodeTitle`, `extendedDescription`, `genre`, `iTunesStoreIdentifier`, `mainContentStartTime`, `productPageURL`, `programID`, `releaseDate`, `seasonNumber`, `showID`, `showProductPageURL`, `timeOffset`, `timestamp`, `title` |
+| `TVRCRapportMediaEventsManager.h` | `RPMediaControlSession * _mediaSession`, `sendMediaEvent:`, `supportedMediaCommands`, `volumeSupported` |
+| `MediaRemote` | `MRRapportTransport` (`RPCompanionLinkDevice *targetDevice`), `MRNowPlayingClientProtobuf._bundleIdentifier`, `MRNowPlayingInfoProtobuf` with `_title`, `_artist`, `_album`, `_duration`, `_elapsedTime`, `_playbackRate`, `_timestamp`, `_artworkDataDigest` |
+| `Rapport` | `RPCompanionLinkDevice.h`: pairing and session properties |
+
+Metadata from other places: Infuse has [playback links](https://support.firecore.com/hc/en-us/articles/215090997-API-for-Third-Party-Apps-Services)
+with TMDB IDs and [server sync](https://support.firecore.com/hc/en-us/articles/4405110679447-Media-Server-Sync),
+but no "now playing". Plex and Trakt are in [their own plan](TODO3-Plex-Trakt-Int.md).

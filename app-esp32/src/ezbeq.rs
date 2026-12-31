@@ -1,7 +1,7 @@
 //! ezBEQ integration: filter load/clear, slot state, REST API handlers.
 //!
 //! Reads biquad coefficients from the binary catalogue index on LittleFS,
-//! writes them to MiniDSP input PEQ bands via USB HID.
+//! writes them to MiniDSP PEQ bands via USB HID.
 //!
 //! Entry lookup uses digest-based binary search (BEQ v3; v2 read compatibility).
 //! The browser fetches the full catalogue through the board's same-origin
@@ -10,39 +10,40 @@
 
 use crate::device::DeviceState;
 use crate::http::{
-    read_request_body, usb_status, write_surviving_stall, write_surviving_stall_if,
+    change_preset, read_request_body, usb_status, write_surviving_stall, write_surviving_stall_if,
     SharedDeviceState, StoppedWrite, OPERATION_WAIT,
 };
-use crate::resume::Stopped;
-use crate::service_input::{parse_digest_prefix, truncate_utf8};
+use crate::known_presets::{self, LoadedFilm, LoadedFilms};
+use crate::preset_watch::PresetWatch;
+use crate::resume::{status_after_writes, Stopped};
+use crate::service_input::{parse_digest_prefix, parse_json, truncate_utf8};
 use crate::storage;
-use log::info;
+use crate::usb_hid::UsbHidError;
+use log::{info, warn};
+use minidsp_protocol::device::dsp::DspTable;
 use minidsp_protocol::eeprom::MasterStatusRaw;
+use minidsp_protocol::reading::{self, Level};
 use minidsp_protocol::status::StatusSummary;
 use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Number of ezBEQ slots (matches MiniDSP presets 1-4).
 const NUM_SLOTS: usize = 4;
-
-/// Bypass biquad: identity filter [1, 0, 0, 0, 0].
-const BYPASS_COEFFS: [f32; 5] = [1.0, 0.0, 0.0, 0.0, 0.0];
 
 /// Per-slot state tracking.
 #[derive(Clone, Default)]
 pub struct SlotState {
     pub id: String,
-    pub last: String,
+    pub film: Option<LoadedFilm>,
     pub active: bool,
-    pub author: Option<String>,
     pub gains: Vec<ChannelValue<f32>>,
     pub mutes: Vec<ChannelValue<bool>>,
     pub can_activate: bool,
     pub inputs: u8,
     pub outputs: u8,
     pub optimise: bool,
-    pub coefficients: Option<String>,
-    pub profile: Option<String>,
     pub output_gains: Vec<ChannelValue<f32>>,
     pub output_mutes: Vec<ChannelValue<bool>>,
 }
@@ -63,26 +64,23 @@ impl SlotState {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        // An empty slot carries no coefficient provenance, whatever was last loaded.
-        let loaded = self.last != "Empty";
-        let coefficients = self.coefficients.as_ref().filter(|_| loaded);
-        let profile = self.profile.as_ref().filter(|_| loaded);
+        let film = self.film.as_ref();
         let mut slot = serializer.serialize_struct("SlotState", 14)?;
         slot.serialize_field("id", &self.id)?;
-        slot.serialize_field("last", &self.last)?;
+        slot.serialize_field("last", film.map_or("Empty", |film| &film.title))?;
         slot.serialize_field("active", &active)?;
-        slot.serialize_field("author", &self.author)?;
+        slot.serialize_field("author", &film.and_then(|film| film.author.as_ref()))?;
         slot.serialize_field("gains", &self.gains)?;
         slot.serialize_field("mutes", &self.mutes)?;
         slot.serialize_field("canActivate", &self.can_activate)?;
         slot.serialize_field("inputs", &self.inputs)?;
         slot.serialize_field("outputs", &self.outputs)?;
         slot.serialize_field("optimise", &self.optimise)?;
-        match coefficients {
+        match film.and_then(|film| film.coefficients.as_ref()) {
             Some(coefficients) => slot.serialize_field("coefficients", coefficients)?,
             None => slot.skip_field("coefficients")?,
         }
-        match profile {
+        match film.and_then(|film| film.profile.as_ref()) {
             Some(profile) => slot.serialize_field("profile", profile)?,
             None => slot.skip_field("profile")?,
         }
@@ -125,25 +123,53 @@ pub struct ChannelValue<T: Clone> {
     pub value: T,
 }
 
-pub enum PresetChange {
-    Reset(usize),
-    ResetAll,
-    Copied(usize),
-}
-
 /// Shared ezBEQ state.
 pub struct EzBeqState {
     pub slots: [SlotState; NUM_SLOTS],
-    device: Option<(u32, u8, u8)>,
+    stored_films: LoadedFilms,
+    device: Option<(u32, Channels)>,
     pub has_clients: bool,
     pub pending_state: Option<String>,
     pub pending_error: Option<String>,
+    status: Option<MasterStatusRaw>,
+    shown: Option<MasterStatusRaw>,
     pub refresh: bool,
 }
 
 pub type SharedEzBeqState = Arc<Mutex<EzBeqState>>;
 
-fn empty_slots(inputs: u8, outputs: u8) -> [SlotState; NUM_SLOTS] {
+/// The channels the page offers.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Channels {
+    /// Inputs that take filters.
+    inputs: u8,
+    /// Inputs with a gain and mute.
+    levels: u8,
+    outputs: u8,
+}
+
+impl Channels {
+    /// What a 2x4 HD has, shown until a device is known.
+    pub const DEFAULT: Self = Self {
+        inputs: 2,
+        levels: 2,
+        outputs: 4,
+    };
+
+    pub fn of(table: &DspTable) -> Self {
+        let inputs = table.inputs.iter().enumerate();
+        let levels = inputs
+            .clone()
+            .filter(|(i, _)| table.input_level(*i).is_some());
+        Self {
+            inputs: inputs.filter(|(_, input)| !input.peq.is_empty()).count() as u8,
+            levels: levels.count() as u8,
+            outputs: table.outputs.len() as u8,
+        }
+    }
+}
+
+fn empty_slots(shown: Channels) -> [SlotState; NUM_SLOTS] {
     fn channels<T: Clone + Default>(count: u8) -> Vec<ChannelValue<T>> {
         (0..count)
             .map(|ch| ChannelValue {
@@ -154,73 +180,145 @@ fn empty_slots(inputs: u8, outputs: u8) -> [SlotState; NUM_SLOTS] {
     }
     core::array::from_fn(|i| SlotState {
         id: (i + 1).to_string(),
-        last: "Empty".into(),
+        film: None,
         active: i == 0,
-        author: None,
-        gains: channels(inputs),
-        mutes: channels(inputs),
+        gains: channels(shown.levels),
+        mutes: channels(shown.levels),
         can_activate: true,
-        inputs,
-        outputs,
+        inputs: shown.inputs,
+        outputs: shown.outputs,
         optimise: true,
-        coefficients: None,
-        profile: None,
-        output_gains: channels(outputs),
-        output_mutes: channels(outputs),
+        output_gains: channels(shown.outputs),
+        output_mutes: channels(shown.outputs),
     })
 }
 
 impl EzBeqState {
-    pub fn new(inputs: u8, outputs: u8) -> Self {
+    pub fn new() -> Self {
         Self {
-            slots: empty_slots(inputs, outputs),
+            slots: empty_slots(Channels::DEFAULT),
+            stored_films: LoadedFilms::default(),
             device: None,
             has_clients: false,
             pending_state: None,
             pending_error: None,
+            status: None,
+            shown: None,
             refresh: false,
         }
     }
 
-    pub fn device_connected(&mut self, serial: u32, inputs: u8, outputs: u8) {
-        let device = Some((serial, inputs, outputs));
-        if self.device != device {
-            self.slots = empty_slots(inputs, outputs);
-            self.device = device;
-        }
-        self.refresh = true;
+    pub fn is_outdated(&self, seen: Option<MasterStatusRaw>) -> bool {
+        let visible = |status: MasterStatusRaw| (status.preset, status.volume, status.mute);
+        seen.map(visible) != self.shown.map(visible)
     }
 
-    pub fn presets_changed(&mut self, change: PresetChange) {
-        match change {
-            PresetChange::Reset(preset) if preset < NUM_SLOTS => {
-                reset_slot(&mut self.slots[preset]);
-                self.activate(preset);
-            }
-            PresetChange::Reset(_) => return,
-            PresetChange::ResetAll => {
-                self.slots.iter_mut().for_each(reset_slot);
-                self.activate(0);
-            }
-            PresetChange::Copied(from) if from < NUM_SLOTS => {
-                let source = self.slots[from].clone();
-                for slot in &mut self.slots {
-                    *slot = SlotState {
-                        id: std::mem::take(&mut slot.id),
-                        active: slot.active,
-                        ..source.clone()
-                    };
-                }
-            }
-            PresetChange::Copied(_) => return,
-        }
-        self.refresh = true;
+    fn show(&mut self, status: Option<MasterStatusRaw>) {
+        self.shown = status;
+        self.status = status.or(self.status);
     }
 
     fn activate(&mut self, slot_idx: usize) {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             slot.active = i == slot_idx;
         }
+    }
+
+    fn show_levels(&mut self, levels: Vec<Option<Levels>>) {
+        for (slot, levels) in self.slots.iter_mut().zip(levels) {
+            let Some((inputs, outputs)) = levels else {
+                continue;
+            };
+            let shown_inputs = slot.gains.iter_mut().zip(&mut slot.mutes);
+            let shown_outputs = slot.output_gains.iter_mut().zip(&mut slot.output_mutes);
+            let shown = shown_inputs.zip(inputs).chain(shown_outputs.zip(outputs));
+            for ((gain, mute), known) in shown {
+                let known = (known.0.unwrap_or(gain.value), known.1.unwrap_or(mute.value));
+                self.refresh |= (gain.value, mute.value) != known;
+                (gain.value, mute.value) = known;
+            }
+        }
+    }
+}
+
+type Levels = (Vec<Level>, Vec<Level>);
+
+fn known_levels(device: &DeviceState) -> Vec<Option<Levels>> {
+    let known = (0..NUM_SLOTS as u8).map(|preset| device.preset_contents(preset));
+    known
+        .map(|contents| Some(reading::channel_levels(device.profile(), &contents?)))
+        .collect()
+}
+
+/// Show what was loaded into the presets of a MiniDSP that was connected.
+pub fn device_connected(beq_state: &SharedEzBeqState, device: &DeviceState) {
+    let Some(table) = device.profile().dsp_table else {
+        return;
+    };
+    save_films(beq_state);
+    let connected = (device.serial(), Channels::of(table));
+    let films = known_presets::load_films(Path::new(&storage::full_path("")), connected.0);
+    let mut state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.device != Some(connected) {
+        state.slots = empty_slots(connected.1);
+        state.device = Some(connected);
+        state.status = None;
+        for (slot, film) in state.slots.iter_mut().zip(&films) {
+            slot.film.clone_from(film);
+        }
+        state.stored_films = films;
+    }
+    for (preset, slot) in (0..).zip(&mut state.slots) {
+        slot.film.take_if(|_| device.was_reset(preset));
+    }
+    state.refresh = true;
+    drop(state);
+    show_known_presets(beq_state, device);
+}
+
+/// Show gains and mutes that were set elsewhere, such as in `/config` or by another
+/// program. Of a preset with other contents than before nobody can say which film its
+/// filters belong to, unless it is a copy.
+pub fn show_known_presets(beq_state: &SharedEzBeqState, device: &DeviceState) {
+    let levels = known_levels(device);
+    let selected = device.last_known_preset();
+    let mut state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+    if state
+        .device
+        .is_none_or(|(shown, _)| shown != device.serial())
+    {
+        return;
+    }
+    let films = state.slots.each_ref().map(|slot| slot.film.clone());
+    for (preset, origin) in device.take_replaced_presets() {
+        if let Some(slot) = state.slots.get_mut(usize::from(preset)) {
+            slot.film = origin.and_then(|from| films.get(usize::from(from))?.clone());
+            state.refresh = true;
+        }
+    }
+    state.show_levels(levels);
+    if let Some(preset) = selected {
+        state.activate(preset.into());
+    }
+}
+
+/// Store what is loaded if that changed, so it is known after a restart.
+pub fn save_films(beq_state: &SharedEzBeqState) {
+    let (serial, films) = {
+        let mut state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stored = state.slots.iter().zip(&state.stored_films);
+        let Some((serial, _)) = state.device else {
+            return;
+        };
+        if stored.all(|(slot, stored)| slot.film == *stored) {
+            return;
+        }
+        state.stored_films = state.slots.each_ref().map(|slot| slot.film.clone());
+        (serial, state.stored_films.clone())
+    };
+    let root = storage::full_path("");
+    if let Err(err) = known_presets::save_films(Path::new(&root), serial, &films) {
+        warn!("cannot store which films are loaded: {err}");
     }
 }
 
@@ -231,12 +329,12 @@ type EntryBiquads = (u8, f32, Vec<[f32; 5]>, bool);
 /// Returns (filter_count, mv_adjust, coefficients[filter_count][5]).
 pub fn read_entry_biquads_by_digest(
     digest_hex: &str,
-    expected_rate: u32,
+    device_rate: u32,
 ) -> Result<EntryBiquads, Box<dyn std::error::Error>> {
     let target = parse_digest_prefix(digest_hex)?;
 
     let mut file = std::fs::File::open(storage::full_path("catalogue.bin"))?;
-    let entry = command_text::read_entry(&mut file, &target, Some(expected_rate))?;
+    let entry = command_text::read_entry(&mut file, &target, Some(device_rate))?;
     Ok((
         entry.coefficients.len() as u8,
         entry.mv,
@@ -297,24 +395,39 @@ struct Filter {
     optimised: bool,
 }
 
+impl Filter {
+    fn loaded(&self) -> LoadedFilm {
+        LoadedFilm {
+            title: self.title.clone(),
+            author: Some(self.author.clone()).filter(|author| !author.is_empty()),
+            coefficients: Some(
+                if self.optimised {
+                    "optimised"
+                } else {
+                    "standard"
+                }
+                .into(),
+            ),
+            profile: self.optimised.then(|| "float32-96k".into()),
+        }
+    }
+}
+
+fn beq_bands(device: &DeviceState) -> Result<Vec<Vec<u16>>, String> {
+    let table = device
+        .profile()
+        .dsp_table
+        .ok_or("device has no DSP table")?;
+    let outputs = crate::settings::beq_outputs(device.serial());
+    Ok(command_text::beq_bands(table, &outputs))
+}
+
 fn prepare_filter(device: &DeviceState, digest: &str) -> Result<Filter, String> {
     let (title, author) = entry_metadata(digest)?;
     let (_, mv_adjust, coeffs, optimised) =
         read_entry_biquads_by_digest(digest, device.profile().sample_rate)
             .map_err(|e| e.to_string())?;
-    let table = device
-        .profile()
-        .dsp_table
-        .ok_or("device has no DSP table")?;
-
-    if table.inputs.is_empty() || table.inputs.iter().any(|ch| ch.peq.len() < coeffs.len()) {
-        return Err("device has insufficient input PEQ bands for this catalogue entry".into());
-    }
-    if optimised
-        && device.profile().dialect.value_format != minidsp_protocol::dialect::ValueFormat::Float32
-    {
-        return Err("optimised catalogue coefficients require a float32 DSP".into());
-    }
+    bands_for(device, coeffs.len())?;
     Ok(Filter {
         title,
         author,
@@ -324,64 +437,80 @@ fn prepare_filter(device: &DeviceState, digest: &str) -> Result<Filter, String> 
     })
 }
 
-/// Write a filter to the input PEQ bands of every input channel. Unused bands
-/// are set to bypass (identity filter).
-fn write_filter(device: &DeviceState, filter: &Filter) -> Result<(), String> {
-    let table = device
-        .profile()
-        .dsp_table
-        .ok_or("device has no DSP table")?;
+/// The bands of an entry with `filters` filters, or why it doesn't fit.
+fn bands_for(device: &DeviceState, filters: usize) -> Result<Vec<Vec<u16>>, String> {
+    let bands = beq_bands(device)?;
+    if bands.is_empty() {
+        return Err("the inputs of this miniDSP have no filters; choose outputs for BEQ filters on the board's status page".into());
+    }
+    if bands.len() < filters {
+        return Err(format!(
+            "this entry has {filters} filters and the inputs hold {}; choose outputs for the rest on the board's status page",
+            bands.len()
+        ));
+    }
+    Ok(bands)
+}
+
+/// Select a slot's preset and run `writes`, which belong together there and get the
+/// slot to show what they have written. The state isn't locked meanwhile: the web
+/// server's own task needs it too.
+fn in_slot(
+    beq_state: &SharedEzBeqState,
+    device: &DeviceState,
+    slot_idx: usize,
+    writes: impl FnOnce(&mut PresetWatch<'_>, &mut SlotState) -> Result<(), UsbHidError>,
+) -> Result<(), UsbHidError> {
+    let preset = slot_idx as u8;
+    device.set_preset(preset)?;
+    show_known_presets(beq_state, device);
+    let state = || beq_state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = state().slots[slot_idx].clone();
+    let written = device.in_one_preset(Some(preset), |watch| writes(watch, &mut slot));
+    let mut state = state();
+    state.slots[slot_idx] = slot;
+    state.activate(slot_idx);
+    written
+}
+
+/// Write a filter to its bands. Unused bands are set to bypass (identity filter).
+fn write_filter(watch: &mut PresetWatch<'_>, filter: &Filter) -> Result<(), UsbHidError> {
     info!(
         "loading BEQ: {} ({} filters, mv={:+.1}dB)",
         filter.title,
         filter.coeffs.len(),
         filter.mv_adjust
     );
-
-    for input in table.inputs {
-        for (band_idx, band) in input.peq.iter().enumerate() {
-            let coeffs = filter.coeffs.get(band_idx);
-            device
-                .write_biquad(band.addr, coeffs.unwrap_or(&BYPASS_COEFFS))
-                .map_err(|e| e.to_string())?;
-            device
-                .bypass_filter(band.addr, coeffs.is_none())
-                .map_err(|e| e.to_string())?;
-        }
-    }
-
-    Ok(())
+    let bands = bands_for(watch.device, filter.coeffs.len()).map_err(UsbHidError::Protocol)?;
+    write_bands(watch, &bands, &filter.coeffs)
 }
 
-/// Clear all input PEQ bands (set to bypass).
-pub fn clear_filter(device: &DeviceState) -> Result<(), String> {
-    let table = device
-        .profile()
-        .dsp_table
-        .ok_or("device has no DSP table")?;
+fn write_bands(
+    watch: &mut PresetWatch<'_>,
+    bands: &[Vec<u16>],
+    filters: &[[f32; 5]],
+) -> Result<(), UsbHidError> {
+    let bands = bands.iter().enumerate().flat_map(|(index, channels)| {
+        let coeffs = filters.get(index).copied();
+        channels.iter().map(move |&addr| (addr, coeffs))
+    });
+    watch.replace_filters(&bands.collect::<Vec<_>>())
+}
 
-    for input in table.inputs {
-        for band in input.peq {
-            device
-                .write_biquad(band.addr, &BYPASS_COEFFS)
-                .map_err(|e| e.to_string())?;
-            device
-                .bypass_filter(band.addr, true)
-                .map_err(|e| e.to_string())?;
-        }
+/// Set every band that BEQ filters use to bypass, and reset the inputs.
+fn clear_filter(watch: &mut PresetWatch<'_>) -> Result<(), UsbHidError> {
+    let device = watch.device;
+    let bands = beq_bands(device).map_err(UsbHidError::Protocol)?;
+    write_bands(watch, &bands, &[])?;
+    let table = device.profile().dsp_table;
+    for index in 0..table.map_or(0, |table| table.inputs.len()) {
         // Match ezBEQ clear: reset input gain and mute.
-        if let Some(gain_addr) = input.gain {
-            device
-                .set_channel_gain_persisted(gain_addr, 0.0)
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(mute_addr) = input.mute {
-            device
-                .set_channel_mute(mute_addr, false)
-                .map_err(|e| e.to_string())?;
+        if let Some((mute, gain)) = table.and_then(|table| table.input_level(index)) {
+            device.set_channel_gain(gain, 0.0, true)?;
+            device.set_channel_mute(mute, false)?;
+            watch.check()?;
         }
     }
-
     Ok(())
 }
 
@@ -395,100 +524,29 @@ fn parse_slot_index(slot_id: &str) -> Result<usize, String> {
     Ok(slot_num - 1)
 }
 
-fn set_input_gain_mute_state(
+/// Set gains and mutes of channels, whose mute and gain `addresses` gives. What
+/// makes it quieter comes first.
+fn set_levels(
     device: &DeviceState,
     gains: &[ChannelValue<f32>],
     mutes: &[ChannelValue<bool>],
-) -> Result<(), String> {
-    let table = device
-        .profile()
-        .dsp_table
-        .ok_or("device has no DSP table")?;
-
+    addresses: impl Fn(usize) -> Option<(u16, u16)>,
+) -> Result<(), UsbHidError> {
+    let of = |id: &str| {
+        let index = id.parse::<usize>().ok().and_then(|id| id.checked_sub(1));
+        index
+            .and_then(&addresses)
+            .ok_or_else(|| UsbHidError::Protocol(format!("channel {id} has no gain or mute")))
+    };
+    let set_mutes = |muted: bool| {
+        let mut mutes = mutes.iter().filter(|mute| mute.value == muted);
+        mutes.try_for_each(|mute| device.set_channel_mute(of(&mute.id)?.0, muted))
+    };
+    set_mutes(true)?;
     for gain in gains {
-        if !gain.value.is_finite() || !(-72.0..=12.0).contains(&gain.value) {
-            return Err(format!(
-                "gain for input {} out of range (-72 to 12 dB)",
-                gain.id
-            ));
-        }
-        let ch = gain
-            .id
-            .parse::<usize>()
-            .map_err(|_| format!("invalid gain channel id '{}'", gain.id))?;
-        let input = table
-            .inputs
-            .get(ch.checked_sub(1).ok_or("channel ids start at 1")?)
-            .ok_or_else(|| format!("gain channel {} out of range", gain.id))?;
-        let addr = input
-            .gain
-            .ok_or_else(|| format!("input {} has no gain control", gain.id))?;
-        device
-            .set_channel_gain_persisted(addr, gain.value)
-            .map_err(|e| format!("set input {} gain: {e}", gain.id))?;
+        device.set_channel_gain(of(&gain.id)?.1, gain.value, true)?;
     }
-
-    for mute in mutes {
-        let ch = mute
-            .id
-            .parse::<usize>()
-            .map_err(|_| format!("invalid mute channel id '{}'", mute.id))?;
-        let input = table
-            .inputs
-            .get(ch.checked_sub(1).ok_or("channel ids start at 1")?)
-            .ok_or_else(|| format!("mute channel {} out of range", mute.id))?;
-        let addr = input
-            .mute
-            .ok_or_else(|| format!("input {} has no mute control", mute.id))?;
-        device
-            .set_channel_mute(addr, mute.value)
-            .map_err(|e| format!("set input {} mute: {e}", mute.id))?;
-    }
-
-    Ok(())
-}
-
-fn set_provenance(slot: &mut SlotState, optimised: bool) {
-    slot.coefficients = Some(if optimised { "optimised" } else { "standard" }.into());
-    slot.profile = optimised.then(|| "float32-96k".into());
-}
-
-fn set_output_gain_mute_state(
-    device: &DeviceState,
-    gains: &[ChannelValue<f32>],
-    mutes: &[ChannelValue<bool>],
-) -> Result<(), String> {
-    let table = device
-        .profile()
-        .dsp_table
-        .ok_or("device has no DSP table")?;
-    for gain in gains {
-        let ch = gain
-            .id
-            .parse::<usize>()
-            .map_err(|_| "invalid output channel")?;
-        let output = table
-            .outputs
-            .get(ch.checked_sub(1).ok_or("channel ids start at 1")?)
-            .ok_or("output channel out of range")?;
-        device
-            .set_channel_gain_persisted(output.gain, gain.value)
-            .map_err(|e| e.to_string())?;
-    }
-    for mute in mutes {
-        let ch = mute
-            .id
-            .parse::<usize>()
-            .map_err(|_| "invalid output channel")?;
-        let output = table
-            .outputs
-            .get(ch.checked_sub(1).ok_or("channel ids start at 1")?)
-            .ok_or("output channel out of range")?;
-        device
-            .set_channel_mute(output.mute, mute.value)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    set_mutes(false)
 }
 
 /// Validate advertised PATCH fields before changing the active preset or DSP.
@@ -583,10 +641,7 @@ fn validate_patch(device: &DeviceState, json: &serde_json::Value) -> Result<(), 
                             return Err("output channel out of range".into());
                         }
                     } else {
-                        let input = table.inputs.get(idx).ok_or("input channel out of range")?;
-                        if (gain && input.gain.is_none()) || (!gain && input.mute.is_none()) {
-                            return Err("input has no requested control".into());
-                        }
+                        table.input_level(idx).ok_or("input has no gain or mute")?;
                     }
                     if gain {
                         let number = value
@@ -609,36 +664,10 @@ fn validate_patch(device: &DeviceState, json: &serde_json::Value) -> Result<(), 
 #[path = "ezbeq_contract.rs"]
 mod command_text;
 
-fn sync_slot_state(
-    slot: &mut SlotState,
-    title: Option<&str>,
-    author: Option<&str>,
-    gains: &[ChannelValue<f32>],
-    mutes: &[ChannelValue<bool>],
-) {
-    if let Some(title) = title {
-        slot.last = if title.is_empty() {
-            "Empty".into()
-        } else {
-            title.to_string()
-        };
-    }
-    if let Some(author) = author {
-        slot.author = if author.is_empty() {
-            None
-        } else {
-            Some(author.to_string())
-        };
-    }
-
-    for gain in gains {
-        if let Some(existing) = slot.gains.iter_mut().find(|ch| ch.id == gain.id) {
-            existing.value = gain.value;
-        }
-    }
-    for mute in mutes {
-        if let Some(existing) = slot.mutes.iter_mut().find(|ch| ch.id == mute.id) {
-            existing.value = mute.value;
+fn show_changes<T: Clone>(shown: &mut [ChannelValue<T>], changes: Vec<ChannelValue<T>>) {
+    for change in changes {
+        if let Some(channel) = shown.iter_mut().find(|channel| channel.id == change.id) {
+            channel.value = change.value;
         }
     }
 }
@@ -662,12 +691,14 @@ struct DeviceStateBody<'a> {
 /// Callers read the status before they take the ezBEQ lock: the MiniDSP can
 /// take seconds to answer, and the web server's own task needs the lock.
 fn device_state_body(ms: Option<MasterStatusRaw>, beq_state: &EzBeqState) -> DeviceStateBody<'_> {
+    let connected = ms.is_some();
+    let ms = ms.or(beq_state.status);
     DeviceStateBody {
         kind: "minidsp",
         name: "master",
         master_volume: ms.as_ref().map(|m| m.volume_db()).unwrap_or(-10.0),
         mute: ms.as_ref().map(|m| m.is_muted()).unwrap_or(false),
-        connected: ms.is_some(),
+        connected,
         optimisation: (),
         slots: SlotsView {
             slots: &beq_state.slots,
@@ -681,17 +712,22 @@ fn state_message(body: &str) -> String {
 }
 
 /// Build the DeviceState JSON for the ezBEQ WebSocket protocol.
-pub fn device_state_json(device: &DeviceState, beq_state: &SharedEzBeqState) -> String {
-    let status = device.get_master_status().ok();
-    let beq_state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+pub fn device_state_json(device: Option<&DeviceState>, beq_state: &SharedEzBeqState) -> String {
+    let status = device.and_then(|device| device.get_master_status().ok());
+    let mut beq_state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+    beq_state.show(status);
     let body = serde_json::to_string(&device_state_body(status, &beq_state)).unwrap_or_default();
-    state_message(&body)
+    let message = state_message(&body);
+    if let Some(waiting) = &mut beq_state.pending_state {
+        waiting.clone_from(&message);
+    }
+    message
 }
 
 /// Sending stays with the WebSocket worker: detached sends wait for the httpd task.
-pub fn publish(device: Option<&DeviceState>, beq_state: &SharedEzBeqState) -> String {
-    let status = device.and_then(|device| device.get_master_status().ok());
+fn publish(status: Option<MasterStatusRaw>, beq_state: &SharedEzBeqState) -> String {
     let mut beq_state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+    beq_state.show(status);
     let body = serde_json::to_string(&device_state_body(status, &beq_state)).unwrap_or_default();
     if beq_state.has_clients {
         beq_state.pending_state = Some(state_message(&body));
@@ -700,46 +736,51 @@ pub fn publish(device: Option<&DeviceState>, beq_state: &SharedEzBeqState) -> St
 }
 
 /// Answers for a slot write that didn't finish. Its filters are unknown then,
-/// unless the device was busy and nothing was written.
+/// unless it was refused before anything was written.
 fn send_stopped_slot<C: esp_idf_svc::http::server::Connection>(
     beq: &SharedEzBeqState,
     req: esp_idf_svc::http::server::Request<C>,
+    serial: u32,
     slot_idx: usize,
-    stopped: StoppedWrite<String>,
+    stopped: StoppedWrite<UsbHidError>,
 ) -> Result<(), C::Error> {
     match stopped {
         Stopped::Busy => send_beq_error(beq, req, 409, crate::http::DEVICE_BUSY),
+        Stopped::Failed {
+            error: error @ UsbHidError::Conflict(_),
+            started_over: false,
+            ..
+        } => send_beq_error(beq, req, 409, &error.to_string()),
         Stopped::Failed { device, error, .. } => {
-            fail_slots(device.as_deref(), beq, &[slot_idx]);
-            send_beq_error(beq, req, 500, &error)
+            fail_slots(device.as_deref(), beq, serial, &[slot_idx]);
+            send_beq_error(beq, req, 500, &error.to_string())
         }
     }
 }
 
-fn fail_slots(device: Option<&DeviceState>, beq_state: &SharedEzBeqState, failed: &[usize]) {
-    let device = device.filter(|device| device.assert_connection_current().is_ok());
-    if let Some(device) = device {
-        if let Some(_op) = device.begin_operation_with_wait(OPERATION_WAIT) {
-            device.persist_peq_shadow();
-        }
-    }
+/// Another MiniDSP than the one with `serial` may be connected by now.
+fn fail_slots(
+    device: Option<&DeviceState>,
+    beq_state: &SharedEzBeqState,
+    serial: u32,
+    failed: &[usize],
+) {
     let mut state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.device.is_none_or(|(shown, _)| shown != serial) {
+        return;
+    }
     for &slot_idx in failed {
-        let slot = &mut state.slots[slot_idx];
-        slot.last = "ERROR".into();
-        slot.author = None;
-        slot.coefficients = None;
-        slot.profile = None;
+        state.slots[slot_idx].film = Some(LoadedFilm {
+            title: "ERROR".into(),
+            ..Default::default()
+        });
     }
     drop(state);
-    publish(device, beq_state);
+    publish(device.and_then(status_without_waiting), beq_state);
 }
 
 fn clear_slot(slot: &mut SlotState) {
-    slot.last = "Empty".into();
-    slot.author = None;
-    slot.coefficients = None;
-    slot.profile = None;
+    slot.film = None;
     for gain in &mut slot.gains {
         gain.value = 0.0;
     }
@@ -748,78 +789,63 @@ fn clear_slot(slot: &mut SlotState) {
     }
 }
 
-fn reset_slot(slot: &mut SlotState) {
-    clear_slot(slot);
-    for gain in &mut slot.output_gains {
-        gain.value = 0.0;
-    }
-    for mute in &mut slot.output_mutes {
-        mute.value = false;
-    }
-}
-
 fn channel_values<T: Clone + serde::de::DeserializeOwned>(
     patch: &serde_json::Value,
     key: &str,
-) -> Result<Vec<ChannelValue<T>>, String> {
+) -> Result<Vec<ChannelValue<T>>, UsbHidError> {
     patch.get(key).map_or_else(
         || Ok(Vec::new()),
-        |value| serde_json::from_value(value.clone()).map_err(|_| format!("invalid slot {key}")),
+        |value| {
+            serde_json::from_value(value.clone())
+                .map_err(|_| UsbHidError::Protocol(format!("invalid slot {key}")))
+        },
     )
 }
 
 fn apply_slot(
-    device: &DeviceState,
+    watch: &mut PresetWatch<'_>,
     patch: &serde_json::Value,
     steps: &[command_text::SlotStep],
-    slot_idx: usize,
     slot: &mut SlotState,
-) -> Result<(), String> {
-    device
-        .set_preset(slot_idx as u8)
-        .map_err(|e| format!("set_preset: {e}"))?;
+) -> Result<(), UsbHidError> {
+    let device = watch.device;
+    let table = device.profile().dsp_table;
     for step in steps {
         match step {
             command_text::SlotStep::Inputs => {
                 let gains = channel_values::<f32>(patch, "gains")?;
                 let mutes = channel_values::<bool>(patch, "mutes")?;
-                set_input_gain_mute_state(device, &gains, &mutes)?;
-                sync_slot_state(slot, None, None, &gains, &mutes);
+                set_levels(device, &gains, &mutes, |index| table?.input_level(index))?;
+                show_changes(&mut slot.gains, gains);
+                show_changes(&mut slot.mutes, mutes);
             }
             command_text::SlotStep::Outputs => {
                 let gains = channel_values::<f32>(patch, "outputGains")?;
                 let mutes = channel_values::<bool>(patch, "outputMutes")?;
-                set_output_gain_mute_state(device, &gains, &mutes)?;
-                for gain in gains {
-                    if let Some(ch) = slot.output_gains.iter_mut().find(|ch| ch.id == gain.id) {
-                        ch.value = gain.value;
-                    }
-                }
-                for mute in mutes {
-                    if let Some(ch) = slot.output_mutes.iter_mut().find(|ch| ch.id == mute.id) {
-                        ch.value = mute.value;
-                    }
-                }
+                set_levels(device, &gains, &mutes, |index| {
+                    let output = table?.outputs.get(index)?;
+                    Some((output.mute, output.gain))
+                })?;
+                show_changes(&mut slot.output_gains, gains);
+                show_changes(&mut slot.output_mutes, mutes);
             }
             command_text::SlotStep::Entry => {
                 let Some(entry) = patch.get("entry") else {
                     continue;
                 };
-                let digest = entry.as_str().ok_or("slot entry must be a string")?;
+                let digest = entry.as_str().unwrap_or_default();
                 if digest.is_empty() {
-                    clear_filter(device)?;
+                    clear_filter(watch)?;
                     clear_slot(slot);
                 } else {
-                    let filter = prepare_filter(device, digest)?;
-                    write_filter(device, &filter)?;
-                    set_provenance(slot, filter.optimised);
-                    slot.last = filter.title;
-                    slot.author = (!filter.author.is_empty()).then_some(filter.author);
+                    let filter = prepare_filter(device, digest).map_err(UsbHidError::Protocol)?;
+                    write_filter(watch, &filter)?;
+                    slot.film = Some(filter.loaded());
                 }
             }
-            // Every mutation above already selects this preset.
             command_text::SlotStep::Activate => {}
         }
+        watch.check()?;
     }
     Ok(())
 }
@@ -992,11 +1018,9 @@ impl std::fmt::Display for PatchError {
 
 fn send_refreshing<C: esp_idf_svc::http::server::Connection>(
     req: esp_idf_svc::http::server::Request<C>,
-    nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition,
     error: &str,
 ) -> Result<(), C::Error> {
-    let started =
-        crate::updater::trigger_background_refresh(nvs.clone(), "catalogue entry unavailable");
+    let started = crate::updater::trigger_background_refresh("catalogue entry unavailable");
     let body = serde_json::json!({"error": error, "refreshStarted": started});
     crate::http::send_json(req, 404, &body.to_string())
 }
@@ -1004,6 +1028,25 @@ fn send_refreshing<C: esp_idf_svc::http::server::Connection>(
 // ---------------------------------------------------------------------------
 // HTTP route registration
 // ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BeqOutputs {
+    outputs: Vec<usize>,
+    /// The MiniDSP they were chosen for.
+    serial: Option<u32>,
+}
+
+fn beq_outputs_json(device: &DeviceState) -> String {
+    let table = device.profile().dsp_table;
+    serde_json::json!({
+        "inputBands": table.map_or(0, |table| command_text::beq_bands(table, &[]).len()),
+        "outputCount": table.map_or(0, |table| table.outputs.len()),
+        "outputs": crate::settings::beq_outputs(device.serial()),
+        "serial": device.serial(),
+    })
+    .to_string()
+}
 
 /// Register ezBEQ REST API routes on the HTTP server.
 pub fn register_routes(
@@ -1015,6 +1058,67 @@ pub fn register_routes(
 ) -> Result<(), esp_idf_svc::sys::EspError> {
     use crate::http::{get_device, reject_hid_during_playback, send_error, send_json};
     use esp_idf_svc::http::Method;
+
+    {
+        let st = device_state.clone();
+        server.fn_handler(
+            "/settings/beq-outputs",
+            Method::Get,
+            move |req| match get_device(&st) {
+                Some(dev) => send_json(req, 200, &beq_outputs_json(&dev)),
+                None => send_error(req, 503, "no device"),
+            },
+        )?;
+    }
+    {
+        let st = device_state.clone();
+        let audio = audio_state.clone();
+        let beq = beq_state.clone();
+        let partition = nvs;
+        server.fn_handler("/settings/beq-outputs", Method::Post, move |req| {
+            let mut req = match reject_hid_during_playback(req, &audio)? {
+                Some(req) => req,
+                None => return Ok(()),
+            };
+            let body = match read_request_body(&mut req, 512) {
+                Ok(body) => body,
+                Err((status, message)) => return send_error(req, status, message),
+            };
+            let Some(dev) = get_device(&st) else {
+                return send_error(req, 503, "no device");
+            };
+            let choice: BeqOutputs = match parse_json(&body) {
+                Ok(choice) => choice,
+                Err(err) => return send_error(req, 400, &format!("invalid outputs: {err}")),
+            };
+            if choice.serial.is_some_and(|serial| serial != dev.serial()) {
+                return send_error(req, 409, "Another MiniDSP is connected now. Reload the page.");
+            }
+            let table = dev.profile().dsp_table;
+            let count = table.map_or(0, |table| table.outputs.len());
+            if choice.outputs.iter().any(|&output| output >= count) {
+                return send_error(req, 400, &format!("outputs are 0 to {}", count.max(1) - 1));
+            }
+            let Some(_operation) = dev.begin_operation_with_wait(OPERATION_WAIT) else {
+                return send_error(req, 409, crate::http::DEVICE_BUSY);
+            };
+            let bands = |outputs: &[usize]| {
+                table.map_or(Vec::new(), |table| command_text::beq_bands(table, outputs).concat())
+            };
+            let now = bands(&crate::settings::beq_outputs(dev.serial()));
+            let kept = bands(&choice.outputs);
+            let is_loaded = |slot: &SlotState| slot.film.is_some();
+            if now.iter().any(|band| !kept.contains(band))
+                && (beq.lock().unwrap_or_else(|e| e.into_inner()).slots.iter()).any(is_loaded)
+            {
+                return send_error(req, 409, "Clear the loaded films first. Their filters would stay on the outputs you remove.");
+            }
+            match crate::settings::save_beq_outputs(&partition, dev.serial(), &choice.outputs) {
+                Ok(()) => send_json(req, 200, &beq_outputs_json(&dev)),
+                Err(err) => send_error(req, 500, &format!("saving the outputs failed: {err}")),
+            }
+        })?;
+    }
 
     // GET /api/1/version
     server.fn_handler("/api/1/version", Method::Get, |req| {
@@ -1053,23 +1157,10 @@ pub fn register_routes(
     // GET /api/2/devices — device list with ezBEQ state
     {
         let st = device_state.clone();
-        let audio = audio_state.clone();
         let beq = beq_state.clone();
         server.fn_handler("/api/2/devices", Method::Get, move |req| {
-            let req = match reject_hid_during_playback(req, &audio)? {
-                Some(req) => req,
-                None => return Ok(()),
-            };
-            let dev = match get_device(&st) {
-                Some(d) => d,
-                None => return send_json(req, 200, "{}"),
-            };
-            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
-                Some(op) => op,
-                None => return send_error(req, 409, crate::http::DEVICE_BUSY),
-            };
-            let json = device_state_json_rest(&dev, &beq);
-            send_json(req, 200, &json)
+            let status = get_device(&st).and_then(|dev| status_without_waiting(&dev));
+            send_json(req, 200, &device_state_json_rest(status, &beq))
         })?;
     }
 
@@ -1102,7 +1193,6 @@ pub fn register_routes(
         let st = device_state.clone();
         let audio = audio_state.clone();
         let beq = beq_state.clone();
-        let nvs = nvs.clone();
         let path = format!("/api/1/devices/master/filter/{}", slot_idx + 1);
         server.fn_handler(&path, Method::Put, move |mut req| {
             req = match reject_hid_during_playback(req, &audio)? {
@@ -1119,7 +1209,7 @@ pub fn register_routes(
                 Ok(body) => body,
                 Err((status, message)) => return send_beq_error(&beq, req, status, message),
             };
-            let json: serde_json::Value = match serde_json::from_slice(&body) {
+            let json: serde_json::Value = match parse_json(&body) {
                 Ok(v) => v,
                 Err(_) => return send_beq_error(&beq, req, 400, "invalid JSON"),
             };
@@ -1134,26 +1224,21 @@ pub fn register_routes(
             }
             let filter = match prepare_filter(&dev, digest) {
                 Ok(filter) => filter,
-                Err(e) if needs_refresh(&e) => return send_refreshing(req, &nvs, &e),
+                Err(e) if needs_refresh(&e) => return send_refreshing(req, &e),
                 Err(e) => return send_beq_error(&beq, req, 400, &e),
             };
+            let serial = dev.serial();
             let loaded = write_surviving_stall(&st, dev, "BEQ load", |dev| {
-                dev.set_preset(slot_idx as u8)
-                    .map_err(|e| format!("set_preset: {e}"))?;
-                write_filter(dev, &filter)?;
-                dev.persist_peq_shadow();
-                let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-                let slot = &mut beq_guard.slots[slot_idx];
-                set_provenance(slot, filter.optimised);
-                slot.last = filter.title.clone();
-                slot.author = Some(filter.author.clone());
-                beq_guard.activate(slot_idx);
-                drop(beq_guard);
-                Ok(publish(Some(dev), &beq))
+                in_slot(&beq, dev, slot_idx, |watch, slot| {
+                    write_filter(watch, &filter)?;
+                    slot.film = Some(filter.loaded());
+                    Ok(())
+                })?;
+                Ok(publish(dev.get_master_status().ok(), &beq))
             });
             match loaded {
                 Ok((_, body)) => send_json(req, 200, &body),
-                Err(stopped) => send_stopped_slot(&beq, req, slot_idx, stopped),
+                Err(stopped) => send_stopped_slot(&beq, req, serial, slot_idx, stopped),
             }
         })?;
     }
@@ -1173,20 +1258,18 @@ pub fn register_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
+            let serial = dev.serial();
             let cleared = write_surviving_stall(&st, dev, "BEQ clear", |dev| {
-                dev.set_preset(slot_idx as u8)
-                    .map_err(|e| format!("set_preset: {e}"))?;
-                clear_filter(dev)?;
-                dev.persist_peq_shadow();
-                let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-                clear_slot(&mut beq_guard.slots[slot_idx]);
-                beq_guard.activate(slot_idx);
-                drop(beq_guard);
-                Ok(publish(Some(dev), &beq))
+                in_slot(&beq, dev, slot_idx, |watch, slot| {
+                    clear_filter(watch)?;
+                    clear_slot(slot);
+                    Ok(())
+                })?;
+                Ok(publish(dev.get_master_status().ok(), &beq))
             });
             match cleared {
                 Ok((_, body)) => send_json(req, 200, &body),
-                Err(stopped) => send_stopped_slot(&beq, req, slot_idx, stopped),
+                Err(stopped) => send_stopped_slot(&beq, req, serial, slot_idx, stopped),
             }
         })?;
     }
@@ -1196,7 +1279,6 @@ pub fn register_routes(
         let st = device_state.clone();
         let audio = audio_state.clone();
         let beq = beq_state.clone();
-        let nvs = nvs.clone();
         server.fn_handler("/api/3/devices/master", Method::Patch, move |mut req| {
             req = match reject_hid_during_playback(req, &audio)? {
                 Some(req) => req,
@@ -1210,45 +1292,53 @@ pub fn register_routes(
                 Ok(body) => body,
                 Err((status, message)) => return send_beq_error(&beq, req, status, message),
             };
-            let json: serde_json::Value = match serde_json::from_slice(&body) {
+            let json: serde_json::Value = match parse_json(&body) {
                 Ok(v) => v,
                 Err(_) => return send_beq_error(&beq, req, 400, "invalid JSON"),
             };
             if let Err(e) = validate_patch(&dev, &json) {
                 if needs_refresh(&e) {
-                    crate::updater::trigger_background_refresh(
-                        nvs.clone(),
-                        "catalogue entry unavailable",
-                    );
+                    crate::updater::trigger_background_refresh("catalogue entry unavailable");
                 }
                 return send_beq_error(&beq, req, 400, &e);
             }
 
-            // Only the slots start over after a reconnect: someone may have
-            // turned the volume down or muted since.
-            let mut levels_done = false;
+            let slots = json.get("slots").and_then(|v| v.as_array());
+            let slots = slots.map_or(&[][..], Vec::as_slice);
+            let volume = json.get("masterVolume").and_then(|v| v.as_f64());
+            let volume = volume.map(|db| db as f32);
+            let mute = json.get("mute").and_then(|v| v.as_bool());
+            let raises_levels = volume.is_some() || mute == Some(false);
+            let mut lowered = false;
+            let mut has_written = false;
             let mut unfinished = Vec::new();
+            let serial = dev.serial();
+            let failed = |what: &str, e: UsbHidError| {
+                let status = usb_status(&e);
+                let status = if slots.is_empty() {
+                    status
+                } else {
+                    status_after_writes(status)
+                };
+                PatchError::new(status, format!("{what}: {e}"))
+            };
             let patched = write_surviving_stall_if(
                 &st,
                 dev,
                 "ezBEQ change",
-                |error: &PatchError| error.in_slot,
+                |error: &PatchError| error.in_slot && !raises_levels,
                 |dev| {
-                    if !levels_done {
-                        if let Some(db) = json.get("masterVolume").and_then(|v| v.as_f64()) {
-                            dev.set_volume_db(db as f32).map_err(|e| {
-                                PatchError::new(usb_status(&e), format!("set_volume: {e}"))
-                            })?;
+                    if !std::mem::replace(&mut lowered, true) {
+                        if mute == Some(true) {
+                            dev.set_mute(true).map_err(|e| failed("set_mute", e))?;
+                            has_written = true;
+                        } else if let Some(db) = volume.filter(|_| !slots.is_empty()) {
+                            dev.lower_volume_db(db)
+                                .map_err(|e| failed("set_volume", e))?;
+                            has_written = true;
                         }
-                        if let Some(muted) = json.get("mute").and_then(|v| v.as_bool()) {
-                            dev.set_mute(muted).map_err(|e| {
-                                PatchError::new(usb_status(&e), format!("set_mute: {e}"))
-                            })?;
-                        }
-                        levels_done = true;
                     }
-                    let slots = json.get("slots").and_then(|v| v.as_array());
-                    for slot in slots.into_iter().flatten() {
+                    for slot in slots {
                         let slot_idx = slot
                             .get("id")
                             .and_then(|v| v.as_str())
@@ -1259,25 +1349,27 @@ pub fn register_routes(
                         if steps.is_empty() {
                             continue;
                         }
-                        // The WebSocket handlers on the web server's own task need this
-                        // lock, so it isn't held while the MiniDSP is being written.
-                        let mut updated =
-                            beq.lock().unwrap_or_else(|e| e.into_inner()).slots[slot_idx].clone();
-                        unfinished.push(slot_idx);
-                        let applied = apply_slot(dev, slot, &steps, slot_idx, &mut updated);
-                        let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-                        beq_guard.slots[slot_idx] = updated;
-                        beq_guard.activate(slot_idx);
-                        drop(beq_guard);
-                        applied.map_err(|message| PatchError {
+                        let applied = in_slot(&beq, dev, slot_idx, |watch, shown| {
+                            apply_slot(watch, slot, &steps, shown)
+                        });
+                        if !matches!(applied, Err(UsbHidError::Conflict(_))) {
+                            has_written = true;
+                            unfinished.retain(|&failed| failed != slot_idx);
+                            unfinished.extend(applied.is_err().then_some(slot_idx));
+                        }
+                        applied.map_err(|error| PatchError {
                             in_slot: true,
-                            status: 500,
-                            message,
+                            status: if has_written { 500 } else { 409 },
+                            message: error.to_string(),
                         })?;
-                        unfinished.retain(|&failed| failed != slot_idx);
                     }
-                    dev.persist_peq_shadow();
-                    Ok(publish(Some(dev), &beq))
+                    if let Some(db) = volume {
+                        dev.set_volume_db(db).map_err(|e| failed("set_volume", e))?;
+                    }
+                    if mute == Some(false) {
+                        dev.set_mute(false).map_err(|e| failed("set_mute", e))?;
+                    }
+                    Ok(publish(dev.get_master_status().ok(), &beq))
                 },
             );
             match patched {
@@ -1287,7 +1379,7 @@ pub fn register_routes(
                     device: dev, error, ..
                 }) => {
                     if !unfinished.is_empty() {
-                        fail_slots(dev.as_deref(), &beq, &unfinished);
+                        fail_slots(dev.as_deref(), &beq, serial, &unfinished);
                     }
                     send_beq_error(&beq, req, error.status, &error.message)
                 }
@@ -1313,7 +1405,7 @@ pub fn register_routes(
                 Ok(body) => body,
                 Err((status, message)) => return send_beq_error(&beq, req, status, message),
             };
-            let json: serde_json::Value = match serde_json::from_slice(&body) {
+            let json: serde_json::Value = match parse_json(&body) {
                 Ok(v) => v,
                 Err(_) => return send_beq_error(&beq, req, 400, "invalid JSON"),
             };
@@ -1363,38 +1455,38 @@ pub fn register_routes(
             if targets.is_empty() {
                 return send_beq_error(&beq, req, 400, "select at least one input or output channel");
             }
-            let written = write_surviving_stall(&st, dev, "coefficient upload", |dev| {
-                dev.set_preset(slot_idx as u8)
-                    .map_err(|e| format!("set_preset: {e}"))?;
-                for bands in &targets {
-                    for action in command_text::band_actions(&biquads, overwrite, bands.len()) {
-                        match action {
-                            command_text::BandAction::Write { index, coefficients } => dev
-                                .write_biquad(bands[index].addr, &coefficients)
-                                .and_then(|_| dev.bypass_filter(bands[index].addr, false)),
-                            command_text::BandAction::Bypass { index } => {
-                                dev.bypass_filter(bands[index].addr, true)
-                            }
+            let (mut touched, mut new) = (Vec::new(), Vec::new());
+            for bands in &targets {
+                for action in command_text::band_actions(&biquads, overwrite, bands.len()) {
+                    let index = match action {
+                        command_text::BandAction::Write { index, coefficients } => {
+                            new.push((bands[index].addr, Some(coefficients)));
+                            index
                         }
-                        .map_err(|e| format!("write biquad: {e}"))?;
+                        command_text::BandAction::Bypass { index } => index,
+                    };
+                    touched.push(bands[index].addr);
+                }
+            }
+            let serial = dev.serial();
+            let written = write_surviving_stall(&st, dev, "coefficient upload", |dev| {
+                in_slot(&beq, dev, slot_idx, |watch, slot| {
+                    dev.bypass_filters(&touched, true)?;
+                    watch.replace_filters(&new)?;
+                    if has_inputs {
+                        slot.film = Some(LoadedFilm {
+                            title: "CUSTOM".into(),
+                            coefficients: Some("standard".into()),
+                            ..Default::default()
+                        });
                     }
-                }
-                dev.persist_peq_shadow();
-                let mut guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-                guard.activate(slot_idx);
-                if has_inputs {
-                    let slot = &mut guard.slots[slot_idx];
-                    slot.last = "CUSTOM".into();
-                    slot.author = None;
-                    slot.coefficients = Some("standard".into());
-                    slot.profile = None;
-                }
-                drop(guard);
-                Ok(publish(Some(dev), &beq))
+                    Ok(())
+                })?;
+                Ok(publish(dev.get_master_status().ok(), &beq))
             });
             match written {
                 Ok((_, body)) => send_json(req, 200, &body),
-                Err(stopped) => send_stopped_slot(&beq, req, slot_idx, stopped),
+                Err(stopped) => send_stopped_slot(&beq, req, serial, slot_idx, stopped),
             }
         })?;
     }
@@ -1414,18 +1506,19 @@ pub fn register_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
-            let _op = match dev.begin_operation_with_wait(OPERATION_WAIT) {
-                Some(op) => op,
-                None => return send_beq_error(&beq, req, 409, crate::http::DEVICE_BUSY),
+            let changed = change_preset(&st, dev, slot_idx as u8, |dev| {
+                show_known_presets(&beq, dev);
+                Ok(publish(dev.get_master_status().ok(), &beq))
+            });
+            let stopped = match changed {
+                Ok(body) => return send_json(req, 200, &body),
+                Err(stopped) => stopped,
             };
-            if let Err(e) = dev.set_preset(slot_idx as u8) {
-                return send_beq_error(&beq, req, usb_status(&e), &format!("set_preset: {e}"));
-            }
-            let mut beq_guard = beq.lock().unwrap_or_else(|e| e.into_inner());
-            beq_guard.activate(slot_idx);
-            drop(beq_guard);
-            let body = publish(Some(&dev), &beq);
-            send_json(req, 200, &body)
+            let reason = match &stopped {
+                Stopped::Busy => crate::http::DEVICE_BUSY.into(),
+                Stopped::Failed { error, .. } => format!("set_preset: {error}"),
+            };
+            send_beq_error(&beq, req, stopped.status(usb_status), &reason)
         })?;
     }
 
@@ -1438,13 +1531,25 @@ pub fn register_routes(
     Ok(())
 }
 
+/// A page opened during a film load, a restore or playback shows what is known
+/// instead of an error, as ezBEQ does.
+fn status_without_waiting(dev: &DeviceState) -> Option<MasterStatusRaw> {
+    const LEVEL_READS_TAKE: Duration = Duration::from_millis(100);
+    if crate::is_playing() {
+        return dev.last_status();
+    }
+    match dev.begin_operation_with_wait(LEVEL_READS_TAKE) {
+        Some(_op) => dev.get_master_status().ok(),
+        None => dev.last_status(),
+    }
+}
+
 /// Build REST response for GET /api/2/devices (different envelope than WS).
-fn device_state_json_rest(device: &DeviceState, beq_state: &SharedEzBeqState) -> String {
+fn device_state_json_rest(status: Option<MasterStatusRaw>, beq_state: &SharedEzBeqState) -> String {
     #[derive(serde::Serialize)]
     struct Devices<'a> {
         master: DeviceStateBody<'a>,
     }
-    let status = device.get_master_status().ok();
     let beq_state = beq_state.lock().unwrap_or_else(|e| e.into_inner());
     serde_json::to_string(&Devices {
         master: device_state_body(status, &beq_state),

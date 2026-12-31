@@ -3,7 +3,8 @@
 
 use esp_idf_hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use log::warn;
-use std::sync::{mpsc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex};
 
 fn copy_thread_spawn_configuration(conf: &ThreadSpawnConfiguration) -> ThreadSpawnConfiguration {
     ThreadSpawnConfiguration {
@@ -13,6 +14,22 @@ fn copy_thread_spawn_configuration(conf: &ThreadSpawnConfiguration) -> ThreadSpa
         inherit: conf.inherit,
         pin_to_core: conf.pin_to_core,
         stack_alloc_caps: conf.stack_alloc_caps,
+    }
+}
+
+pub struct AtPriority(u32);
+
+impl AtPriority {
+    pub fn new(priority: u32) -> Self {
+        let own = unsafe { esp_idf_svc::sys::uxTaskPriorityGet(core::ptr::null_mut()) };
+        unsafe { esp_idf_svc::sys::vTaskPrioritySet(core::ptr::null_mut(), priority) };
+        Self(own)
+    }
+}
+
+impl Drop for AtPriority {
+    fn drop(&mut self) {
+        unsafe { esp_idf_svc::sys::vTaskPrioritySet(core::ptr::null_mut(), self.0) };
     }
 }
 
@@ -81,7 +98,42 @@ where
     spawn_result.map_err(|err| err.to_string())
 }
 
-type WorkerJob = Box<dyn FnOnce() + Send>;
+pub struct Queue<T> {
+    waiting: Mutex<VecDeque<T>>,
+    arrived: Condvar,
+}
+
+impl<T> Queue<T> {
+    pub const fn new() -> Self {
+        Self {
+            waiting: Mutex::new(VecDeque::new()),
+            arrived: Condvar::new(),
+        }
+    }
+
+    pub fn push(&self, item: T) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(item);
+        self.arrived.notify_one();
+    }
+
+    pub fn pop(&self) -> T {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(item) = waiting.pop_front() {
+                return item;
+            }
+            waiting = self
+                .arrived
+                .wait(waiting)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+pub type WorkerJob = Box<dyn FnOnce() + Send>;
 
 /// A long-lived PSRAM-stack thread that runs submitted jobs in order.
 ///
@@ -95,7 +147,8 @@ pub struct Worker {
     name: &'static std::ffi::CStr,
     label: &'static str,
     stack_size: usize,
-    jobs: Mutex<Option<mpsc::Sender<WorkerJob>>>,
+    started: Mutex<bool>,
+    jobs: Queue<WorkerJob>,
 }
 
 impl Worker {
@@ -108,30 +161,26 @@ impl Worker {
             name,
             label,
             stack_size,
-            jobs: Mutex::new(None),
+            started: Mutex::new(false),
+            jobs: Queue::new(),
         }
     }
 
     /// Queue `job`, starting the thread on first use.
-    pub fn run(&self, job: impl FnOnce() + Send + 'static) -> Result<(), String> {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let job: WorkerJob = Box::new(job);
-        let job = match jobs.as_ref() {
-            Some(tx) => match tx.send(job) {
-                Ok(()) => return Ok(()),
-                Err(mpsc::SendError(job)) => job,
-            },
-            None => job,
-        };
-        let (tx, rx) = mpsc::channel::<WorkerJob>();
-        tx.send(job)
-            .map_err(|_| format!("{} worker queue closed", self.label))?;
-        spawn_psram_thread(self.name, self.label, self.stack_size, move || {
-            for job in rx {
-                job();
-            }
-        })?;
-        *jobs = Some(tx);
+    pub fn run(&'static self, job: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        self.start()?.push(Box::new(job));
         Ok(())
+    }
+
+    /// The jobs of the thread, which runs from now on.
+    pub fn start(&'static self) -> Result<&'static Queue<WorkerJob>, String> {
+        let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
+        if !*started {
+            spawn_psram_thread(self.name, self.label, self.stack_size, || loop {
+                self.jobs.pop()();
+            })?;
+            *started = true;
+        }
+        Ok(&self.jobs)
     }
 }

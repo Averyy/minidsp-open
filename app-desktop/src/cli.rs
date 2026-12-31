@@ -2,19 +2,24 @@
 
 #[cfg(unix)]
 use crate::discover_daemon_unix;
+use crate::filters;
 use crate::output;
 use crate::{
-    BmCommand, ChannelCommand, Cli, CompressorCommand, CrossoverCommand, FirCommand, PeqCommand,
-    apply_force_kind, connect, connect_all_local, discover_daemon_tcp, discover_network_devices,
+    BmCellArgs, BmCommand, ChannelCommand, Cli, CompressorCommand, connect, connect_all_local,
+    discover_daemon_tcp, discover_network_devices, prepare_client,
 };
 use minidsp::client::MiniDspClient;
 use minidsp::transport::tcp::TcpTransport;
 use minidsp::transport::ws::WsTransport;
 use minidsp_daemon::http::json::{DeviceJson, VersionJson};
+use minidsp_protocol::device::dsp::{BmMixer, PeqBand};
+use minidsp_protocol::harmful::refused_value;
 use minidsp_protocol::rattle::{
     RattleCurrentPhase, RattlePlan, RattleRequest, RattleResponse, RattleRunState, RattleStatus,
 };
-use minidsp_protocol::status::DeviceInfo;
+use minidsp_protocol::status::{
+    BmChannelConfig, BmChannelPatch, BmMixerCellConfig, BmMixerCellPatch, DeviceInfo,
+};
 use tokio::io::AsyncWriteExt;
 
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -579,7 +584,7 @@ pub async fn execute_file(path: &str, cli: &Cli) -> Result<(), Box<dyn std::erro
     if cli._all_local_devices {
         let mut clients = connect_all_local(cli).await?;
         for client in &mut clients {
-            apply_force_kind(client, cli).await?;
+            prepare_client(client, cli).await?;
         }
         for (line_num, line) in contents.lines().enumerate() {
             let line = line.trim();
@@ -597,7 +602,7 @@ pub async fn execute_file(path: &str, cli: &Cli) -> Result<(), Box<dyn std::erro
     }
 
     let mut client = connect(cli).await?;
-    apply_force_kind(&mut client, cli).await?;
+    prepare_client(&mut client, cli).await?;
 
     for (line_num, line) in contents.lines().enumerate() {
         let line = line.trim();
@@ -613,7 +618,7 @@ pub async fn execute_file(path: &str, cli: &Cli) -> Result<(), Box<dyn std::erro
 }
 
 /// Execute a single command line (from -f file or interactive).
-async fn execute_line(
+pub(crate) async fn execute_line(
     client: &MiniDspClient,
     line: &str,
     output: Option<&str>,
@@ -638,69 +643,26 @@ async fn execute_line(
     crate::execute_command(client, &parsed).await
 }
 
-type CrossoverFilterArgs = (Vec<usize>, Vec<usize>, PeqCommand);
-
-fn crossover_filter_args(
-    args: &[String],
-) -> Result<CrossoverFilterArgs, Box<dyn std::error::Error>> {
-    use clap::Parser;
-    fn targets(value: &str, count: usize) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
-        if value.eq_ignore_ascii_case("all") {
-            return Ok((0..count).collect());
-        }
-        let value: usize = value.parse()?;
-        if value >= count {
-            return Err("crossover index out of range".into());
-        }
-        Ok(vec![value])
-    }
-    if args.len() < 3 {
-        return Err("expected crossover <group> <index> <set|bypass|clear>".into());
-    }
-    let groups = targets(&args[0], 2)?;
-    let indices = targets(&args[1], 4)?;
-    let parsed = Cli::try_parse_from(
-        ["minidsp", "output", "0", "peq", "0"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(args[2..].iter().cloned()),
-    )?;
-    match parsed.command {
-        Some(crate::Command::Output {
-            cmd: ChannelCommand::Peq { cmd, .. },
-            ..
-        }) => Ok((groups, indices, cmd)),
-        _ => Err("invalid crossover command".into()),
-    }
-}
-
-fn get_peq_addr(
+/// The PEQ bands of a channel.
+fn peq_bands(
     client: &MiniDspClient,
     is_input: bool,
-    ch: u8,
-    band: u8,
-) -> Result<u16, Box<dyn std::error::Error>> {
+    channel: u8,
+) -> Result<&'static [PeqBand], Box<dyn std::error::Error>> {
     let table = client
         .profile()
         .dsp_table
         .ok_or("device does not support PEQ")?;
-    let peq_slice = if is_input {
-        let ch_def = table
-            .inputs
-            .get(ch as usize)
-            .ok_or_else(|| format!("input channel {ch} out of range"))?;
-        ch_def.peq
+    let channel = usize::from(channel);
+    if is_input {
+        table.inputs.get(channel).map(|input| input.peq)
     } else {
-        let ch_def = table
-            .outputs
-            .get(ch as usize)
-            .ok_or_else(|| format!("output channel {ch} out of range"))?;
-        ch_def.peq
-    };
-    let peq = peq_slice
-        .get(band as usize)
-        .ok_or_else(|| format!("PEQ band {band} out of range"))?;
-    Ok(peq.addr)
+        table.outputs.get(channel).map(|output| output.peq)
+    }
+    .ok_or_else(|| {
+        let kind = if is_input { "input" } else { "output" };
+        format!("{kind} channel {channel} out of range").into()
+    })
 }
 
 fn get_channel_gain_addr(
@@ -755,43 +717,76 @@ fn get_channel_mute_addr(
     }
 }
 
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+fn bm_channel_line(channel: &BmChannelConfig) -> String {
+    format!(
+        "input {}: gain={:+.2} dB  mute={}",
+        channel.index,
+        channel.gain_db,
+        on_off(channel.muted)
+    )
+}
+
+fn bm_cell_line(cell: &BmMixerCellConfig) -> String {
+    format!(
+        "{} -> {}: enable={}  gain={:+.2} dB  invert={}",
+        cell.row,
+        cell.col,
+        on_off(cell.enabled),
+        cell.gain_db,
+        on_off(cell.polarity_inverted)
+    )
+}
+
+async fn bm_cell(
+    client: &MiniDspClient,
+    mixer: BmMixer,
+    row: u8,
+    col: u8,
+    cell: BmCellArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let patch = BmMixerCellPatch {
+        enabled: cell.enable,
+        gain_db: cell.gain,
+        polarity_inverted: cell.invert,
+    };
+    if patch == BmMixerCellPatch::default() {
+        let cell = client.read_bm_mixer_cell(mixer, row, col).await?;
+        println!("{}", bm_cell_line(&cell));
+    } else {
+        client.set_bm_mixer_cell(mixer, row, col, patch).await?;
+    }
+    Ok(())
+}
+
 /// Handle `minidsp bm` subcommands.
 pub async fn bm_command(
     client: &MiniDspClient,
     cmd: BmCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !client.supports_bass_management() {
-        return Err("device does not support bass management (HT 113/115 firmware only)".into());
+        return Err("this device has no bass management".into());
     }
     match cmd {
         BmCommand::Status => {
             let state = client.read_bass_management_state().await?;
-            println!("Bass management ({} × {} mixer):", state.rows, state.cols);
-            println!("  Channels (gain block):");
-            for ch in &state.channels {
-                println!(
-                    "    [{}] gain={:+.2} dB  mute={}",
-                    ch.index,
-                    ch.gain_db,
-                    if ch.muted { "on" } else { "off" }
-                );
+            println!("What the inputs add to the bass sum:");
+            for channel in &state.channels {
+                println!("  {}", bm_channel_line(channel));
             }
-            println!("  Mixer cells:");
+            println!(
+                "Mixer in front of Dirac Live (row {} is the bass sum with the LFE channel):",
+                state.rows - 1
+            );
             for cell in &state.mixer {
-                let lfe_marker = if cell.row + 1 == state.rows {
-                    " (LFE)"
-                } else {
-                    ""
-                };
-                println!(
-                    "    R{}{} -> C{}: enable={}  gain={:+.2} dB  invert={}",
-                    cell.row,
-                    lfe_marker,
-                    cell.col,
-                    if cell.enabled { "on" } else { "off" },
-                    cell.gain_db,
-                    if cell.polarity_inverted { "on" } else { "off" }
-                );
+                println!("  {}", bm_cell_line(cell));
+            }
+            println!("Mixer to the outputs:");
+            for cell in &state.output_mixer {
+                println!("  {}", bm_cell_line(cell));
             }
         }
         BmCommand::Channel {
@@ -799,47 +794,22 @@ pub async fn bm_command(
             gain,
             mute,
         } => {
-            if gain.is_none() && mute.is_none() {
-                let cfg = client.read_bm_channel(channel).await?;
-                println!(
-                    "BM channel {}: gain={:+.2} dB  mute={}",
-                    cfg.index,
-                    cfg.gain_db,
-                    if cfg.muted { "on" } else { "off" }
-                );
-                return Ok(());
-            }
-            let patch = minidsp_protocol::status::BmChannelPatch {
+            let patch = BmChannelPatch {
                 muted: mute,
                 gain_db: gain,
             };
-            client.set_bm_channel(channel, patch).await?;
-        }
-        BmCommand::Mixer {
-            row,
-            col,
-            enable,
-            gain,
-            invert,
-        } => {
-            if enable.is_none() && gain.is_none() && invert.is_none() {
-                let cell = client.read_bm_mixer_cell(row, col).await?;
-                println!(
-                    "BM mixer R{} -> C{}: enable={}  gain={:+.2} dB  invert={}",
-                    cell.row,
-                    cell.col,
-                    if cell.enabled { "on" } else { "off" },
-                    cell.gain_db,
-                    if cell.polarity_inverted { "on" } else { "off" }
-                );
-                return Ok(());
+            if patch == BmChannelPatch::default() {
+                let channel = client.read_bm_channel(channel).await?;
+                println!("{}", bm_channel_line(&channel));
+            } else {
+                client.set_bm_channel(channel, patch).await?;
             }
-            let patch = minidsp_protocol::status::BmMixerCellPatch {
-                enabled: enable,
-                gain_db: gain,
-                polarity_inverted: invert,
-            };
-            client.set_bm_mixer_cell(row, col, patch).await?;
+        }
+        BmCommand::Mixer { row, col, cell } => {
+            bm_cell(client, BmMixer::Bass, row, col, cell).await?;
+        }
+        BmCommand::OutputMixer { row, col, cell } => {
+            bm_cell(client, BmMixer::Output, row, col, cell).await?;
         }
     }
     Ok(())
@@ -855,7 +825,7 @@ pub async fn channel_command(
     match cmd {
         ChannelCommand::Gain { db } => {
             let addr = get_channel_gain_addr(client, is_input, channel)?;
-            client.set_channel_gain(addr, db).await?;
+            client.set_channel_gain(addr, db, true).await?;
         }
         ChannelCommand::Mute { state } => {
             let addr = get_channel_mute_addr(client, is_input, channel)?;
@@ -877,9 +847,11 @@ pub async fn channel_command(
             let delay_addr = ch_def
                 .delay
                 .ok_or("output channel does not have delay control")?;
-            let samples = client.profile().delay_ms_to_samples(ms);
+            let delay = std::time::Duration::try_from_secs_f32(ms / 1000.0)
+                .map_err(|_| "a delay must be 0 ms or longer")?;
+            let samples = client.profile().delay_samples(delay)?;
             client
-                .set_channel_delay_samples(delay_addr, samples)
+                .set_channel_delay_samples(delay_addr, samples, true)
                 .await?;
         }
         ChannelCommand::Invert { state } => {
@@ -901,65 +873,8 @@ pub async fn channel_command(
             client.set_invert(polarity, state).await?;
         }
         ChannelCommand::Peq { ref index, ref cmd } => {
-            if index == "all" {
-                // Apply to all PEQ bands on this channel
-                let table = client
-                    .profile()
-                    .dsp_table
-                    .ok_or("device does not support PEQ")?;
-                let bands = if is_input {
-                    table
-                        .inputs
-                        .get(channel as usize)
-                        .map(|ch| ch.peq)
-                        .ok_or_else(|| format!("input channel {channel} out of range"))?
-                } else {
-                    table
-                        .outputs
-                        .get(channel as usize)
-                        .map(|ch| ch.peq)
-                        .ok_or_else(|| format!("output channel {channel} out of range"))?
-                };
-                for band in bands {
-                    match cmd {
-                        PeqCommand::Set { b0, b1, b2, a1, a2 } => {
-                            client
-                                .write_biquad(band.addr, &[*b0, *b1, *b2, *a1, *a2])
-                                .await?;
-                        }
-                        PeqCommand::Bypass { state } => {
-                            client.bypass_filter(band.addr, *state).await?;
-                        }
-                        PeqCommand::Clear => {
-                            client
-                                .write_biquad(band.addr, &[1.0, 0.0, 0.0, 0.0, 0.0])
-                                .await?;
-                            client.bypass_filter(band.addr, false).await?;
-                        }
-                    }
-                }
-            } else {
-                let band_idx: u8 = index.parse().map_err(|_| {
-                    format!("invalid PEQ index '{index}' (expected number or 'all')")
-                })?;
-                let addr = get_peq_addr(client, is_input, channel, band_idx)?;
-                match cmd {
-                    PeqCommand::Set { b0, b1, b2, a1, a2 } => {
-                        client
-                            .write_biquad(addr, &[*b0, *b1, *b2, *a1, *a2])
-                            .await?;
-                    }
-                    PeqCommand::Bypass { state } => {
-                        client.bypass_filter(addr, *state).await?;
-                    }
-                    PeqCommand::Clear => {
-                        client
-                            .write_biquad(addr, &[1.0, 0.0, 0.0, 0.0, 0.0])
-                            .await?;
-                        client.bypass_filter(addr, false).await?;
-                    }
-                }
-            }
+            let bands = peq_bands(client, is_input, channel)?;
+            filters::peq(client, bands, index, cmd).await?;
         }
         ChannelCommand::Crossover { ref cmd } => {
             if is_input {
@@ -973,74 +888,10 @@ pub async fn channel_command(
                 .outputs
                 .get(channel as usize)
                 .ok_or_else(|| format!("output channel {channel} out of range"))?;
-            let xover = ch_def
-                .crossover
-                .ok_or("output channel does not have crossover")?;
-            match cmd {
-                CrossoverCommand::Compatibility(args) => {
-                    let (groups, indices, command) = crossover_filter_args(args)?;
-                    for group in groups {
-                        let base = [xover.lpf_addr, xover.hpf_addr][group];
-                        match command {
-                            PeqCommand::Set { b0, b1, b2, a1, a2 } => {
-                                for index in &indices {
-                                    client
-                                        .write_biquad(
-                                            base + *index as u16 * 5,
-                                            &[b0, b1, b2, a1, a2],
-                                        )
-                                        .await?;
-                                }
-                            }
-                            PeqCommand::Bypass { state } => {
-                                client.bypass_filter(base, state).await?
-                            }
-                            PeqCommand::Clear => {
-                                for index in 0..4 {
-                                    client
-                                        .write_biquad(base + index * 5, &[1.0, 0.0, 0.0, 0.0, 0.0])
-                                        .await?;
-                                }
-                            }
-                        }
-                    }
-                }
-                CrossoverCommand::Set {
-                    group,
-                    coefficients,
-                } => {
-                    // Group 0 = LPF, Group 1 = HPF. Each group has 4 biquads (20 coefficients).
-                    let base_addr = match *group {
-                        0 => xover.lpf_addr,
-                        1 => xover.hpf_addr,
-                        n => {
-                            return Err(format!(
-                                "crossover group must be 0 (LPF) or 1 (HPF), got {n}"
-                            )
-                            .into());
-                        }
-                    };
-                    if coefficients.len() != 20 {
-                        return Err(format!(
-                            "crossover needs exactly 20 coefficients (4 biquads x 5), got {}",
-                            coefficients.len()
-                        )
-                        .into());
-                    }
-                    for (i, chunk) in coefficients.chunks(5).enumerate() {
-                        let addr = base_addr + (i * 5) as u16;
-                        client
-                            .write_biquad(addr, &[chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]])
-                            .await?;
-                    }
-                }
-                CrossoverCommand::Bypass { state } => {
-                    // Crossover bypass is group-level; write the group base only.
-                    for base in [xover.lpf_addr, xover.hpf_addr] {
-                        client.bypass_filter(base, *state).await?;
-                    }
-                }
+            if ch_def.crossover.is_empty() {
+                return Err("output channel does not have crossover".into());
             }
+            filters::crossover(client, ch_def.crossover, cmd).await?;
         }
         ChannelCommand::Compressor {
             ref cmd,
@@ -1064,18 +915,26 @@ pub async fn channel_command(
             let comp = ch_def
                 .compressor
                 .ok_or("output channel does not have compressor")?;
-            if let Some(bypass) = bypass {
-                client.set_status_bypass(comp.bypass, bypass).await?;
-            }
-            for (value, addr) in [
+            let values = [
                 (threshold, comp.threshold),
                 (ratio, comp.ratio),
                 (attack, comp.attack),
                 (release, comp.release),
-            ] {
-                if let Some(value) = value {
-                    client.write_dsp(addr, value, true).await?;
-                }
+            ];
+            let values = || {
+                let given = values.into_iter();
+                given.filter_map(|(value, addr)| Some((addr, value?)))
+            };
+            let mut refused =
+                values().filter_map(|(addr, value)| refused_value(client.profile(), addr, value));
+            if let Some(reason) = refused.next() {
+                return Err(reason.into());
+            }
+            if let Some(bypass) = bypass {
+                client.set_status_bypass(comp.bypass, bypass).await?;
+            }
+            for (addr, value) in values() {
+                client.set_compressor_value(addr, value).await?;
             }
             match cmd {
                 None => {}
@@ -1094,25 +953,14 @@ pub async fn channel_command(
                     if *ratio < 1.0 {
                         return Err("ratio must be >= 1.0".into());
                     }
-                    // Verify the suspect scalar fields first so a 2x4 HD no-op
-                    // fails before we partially apply threshold.
-                    client
-                        .write_dsp_verified(comp.ratio, *ratio, true, "set compressor ratio")
-                        .await?;
-                    client
-                        .write_dsp_verified(comp.attack, *attack, true, "set compressor attack")
-                        .await?;
-                    client
-                        .write_dsp_verified(comp.release, *release, true, "set compressor release")
-                        .await?;
-                    client
-                        .write_dsp_verified(
-                            comp.threshold,
-                            *threshold,
-                            true,
-                            "set compressor threshold",
-                        )
-                        .await?;
+                    for (addr, value) in [
+                        (comp.ratio, *ratio),
+                        (comp.attack, *attack),
+                        (comp.release, *release),
+                        (comp.threshold, *threshold),
+                    ] {
+                        client.set_compressor_value(addr, value).await?;
+                    }
                 }
             }
         }
@@ -1136,20 +984,7 @@ pub async fn channel_command(
                     .fir
                     .ok_or("output channel does not have FIR filter")?
             };
-            match cmd {
-                FirCommand::Bypass { state } => {
-                    client.set_status_bypass(fir.bypass, *state).await?;
-                }
-                FirCommand::Load { file } => {
-                    let contents = std::fs::read_to_string(file)?;
-                    let coeffs: Vec<f32> = contents
-                        .lines()
-                        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-                        .map(|l| l.trim().parse::<f32>())
-                        .collect::<Result<Vec<_>, _>>()?;
-                    client.load_fir_coefficients(fir, &coeffs).await?;
-                }
-            }
+            filters::fir(client, fir, cmd).await?;
         }
         ChannelCommand::Routing {
             output,
@@ -1161,6 +996,7 @@ pub async fn channel_command(
             if !is_input {
                 return Err("routing only available on input channels".into());
             }
+            let mut enable = false;
             match gain_db.as_str() {
                 "gain" => {
                     client
@@ -1168,28 +1004,37 @@ pub async fn channel_command(
                             channel,
                             output,
                             value.ok_or("missing routing gain")?.parse()?,
-                            false,
+                            true,
                         )
                         .await?
                 }
                 "enable" => {
-                    client
-                        .set_routing_enabled(
-                            channel,
-                            output,
-                            crate::parse_on_off(&value.ok_or("missing routing state")?)?,
-                        )
-                        .await?
+                    enable = crate::parse_on_off(&value.ok_or("missing routing state")?)?;
+                    if !enable {
+                        client
+                            .set_routing_enabled(channel, output, false, true)
+                            .await?;
+                    }
                 }
                 _ => {
-                    client
-                        .set_routing(channel, output, !off, gain_db.parse()?)
-                        .await?
+                    let gain = gain_db.parse()?;
+                    enable = !off;
+                    if off {
+                        client
+                            .set_routing_enabled(channel, output, false, true)
+                            .await?;
+                    }
+                    client.set_routing_gain(channel, output, gain, true).await?;
                 }
             }
             if let Some(inverted) = invert {
                 client
                     .set_routing_polarity(channel, output, inverted)
+                    .await?;
+            }
+            if enable {
+                client
+                    .set_routing_enabled(channel, output, true, true)
                     .await?;
             }
         }
@@ -1202,118 +1047,8 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    // minidsp-rs 8e987f9, minidsp/src/bin/minidsp/handlers.rs:240-243:
-    // PEQ clear writes identity and removes bypass. Exercise the command-file path.
-    #[tokio::test]
-    async fn command_file_clear_enables_identity_filter_and_accepts_crossover() {
-        use minidsp::transport::{Transport, TransportError};
-        use std::{
-            collections::VecDeque,
-            future::Future,
-            pin::Pin,
-            sync::{Arc, Mutex},
-        };
-        struct ScriptTransport {
-            responses: Mutex<VecDeque<Vec<u8>>>,
-            sent: Arc<Mutex<Vec<Vec<u8>>>>,
-        }
-        impl Transport for ScriptTransport {
-            fn send_frame(
-                &self,
-                payload: &[u8],
-            ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
-                self.sent.lock().unwrap().push(payload.to_vec());
-                Box::pin(async { Ok(()) })
-            }
-            fn recv_frame(
-                &self,
-                _: u64,
-            ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + '_>>
-            {
-                Box::pin(async {
-                    Ok(self
-                        .responses
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or_else(|| vec![1]))
-                })
-            }
-            fn is_connected(&self) -> bool {
-                true
-            }
-            fn close(
-                &self,
-            ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn url(&self) -> String {
-                "usb:compatibility-test".into()
-            }
-        }
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let client = MiniDspClient::connect(Box::new(ScriptTransport {
-            responses: Mutex::new(VecDeque::from([
-                vec![0x31, 1, 13, 10],
-                vec![5, 100],
-                vec![5, 0x30, 0x39],
-                vec![5, 0, 0, 40, 0],
-            ])),
-            sent: sent.clone(),
-        }))
-        .await
-        .unwrap();
-        execute_line(&client, "input 0 peq 0 clear", None)
-            .await
-            .unwrap();
-        assert_eq!(sent.lock().unwrap().last().unwrap()[..2], [0x19, 0x00]);
-        execute_line(&client, "output 0 crossover 1 2 set -- 1 0 0 0 0", None)
-            .await
-            .unwrap();
-        assert_eq!(sent.lock().unwrap().last().unwrap()[0], 0x30);
-        execute_line(&client, "output 0 crossover 1 2 bypass off", None)
-            .await
-            .unwrap();
-        assert_eq!(sent.lock().unwrap().last().unwrap()[..2], [0x19, 0x00]);
-    }
-
-    // ezBEQ bd981bf, ezbeq/minidsp.py:1185-1198 emits this crossover syntax;
-    // minidsp-rs 8e987f9, minidsp/src/bin/minidsp/main.rs:353-384.
     #[test]
-    fn upstream_crossover_and_compressor_arguments() {
-        let cli = Cli::try_parse_from([
-            "minidsp",
-            "output",
-            "0",
-            "crossover",
-            "1",
-            "2",
-            "set",
-            "--",
-            "1",
-            "0",
-            "0",
-            "0",
-            "0",
-        ])
-        .unwrap();
-        let Some(crate::Command::Output {
-            cmd:
-                ChannelCommand::Crossover {
-                    cmd: CrossoverCommand::Compatibility(args),
-                },
-            ..
-        }) = cli.command
-        else {
-            panic!("expected crossover");
-        };
-        let (groups, indices, command) = crossover_filter_args(&args).unwrap();
-        assert_eq!(groups, vec![1]);
-        assert_eq!(indices, vec![2]);
-        assert!(matches!(command, PeqCommand::Set { b0: 1.0, .. }));
-        let (_, indices, _) =
-            crossover_filter_args(&["all", "all", "bypass", "off"].map(str::to_owned)).unwrap();
-        assert_eq!(indices, vec![0, 1, 2, 3]);
+    fn upstream_compressor_and_routing_arguments() {
         let cli = Cli::try_parse_from([
             "minidsp",
             "output",

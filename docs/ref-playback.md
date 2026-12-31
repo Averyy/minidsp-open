@@ -1,87 +1,60 @@
-# Playback & Sync Endpoints
+# Playback and rattle finder
 
-Canonical reference for the additive measurement-playback surface:
+The routes that play measurement signals through a MiniDSP's USB audio: `/play`, `/sync` and `/rattle`, with their fields, limits, timing and errors. Read it to write a client that measures. Both servers have the same routes and generate the same signals. minidsp-rs has none of them.
 
-- `POST /devices/{id}/play`
-- `POST /devices/{id}/play/stop`
-- `GET /devices/{id}/play`
-- `POST /sync`
+What passed on hardware is in [PROGRESS.md](../PROGRESS.md#checked-on-a-2x4-hd), what is open on the board in [TODO1-esp32-usb-audio.md](TODO1-esp32-usb-audio.md).
 
-This file defines the stable endpoint contract and the current verified baseline.
-Temporary validation state belongs in:
+## Playing a sweep
 
-- `PROGRESS.md`
-- `docs/ref-live-validation.md`
+`POST /devices/{id}/play` plays, in this order: 2 s of noise at -60 dBFS, a marker, a gap, the sweep, a gap, a marker, silence. Both channels carry the same signal, at the current master volume. The noise is always there: a MiniDSP needs it to lock on to the stream.
 
-Implementation history is in [CHANGELOG.md](../CHANGELOG.md). Remaining ESP32
-audio checks are in [TODO1-esp32-usb-audio.md](TODO1-esp32-usb-audio.md).
+The body is optional. Every field has a default, and any other field gets 400, also the older `sweep`, `toneBurst`, `tailToneBurst`, `preambleSec` and `gapSec`.
 
-## Goal
+| Field | Default | Limits and meaning |
+|---|---|---|
+| `sweepDurationSec` | 5.46 | above 0, at most 600 |
+| `sweepStartHz` | 5 | above 0 |
+| `sweepEndHz` | 400 | above `sweepStartHz`; at most half the sample rate is played |
+| `sweepFadeSec` | 0.02 | 0 to 600: length of the fade-out and shortest fade-in. 0 turns both off |
+| `markerBefore`, `markerAfter` | `true` | |
+| `markerFrequencyHz` | 80 | above 0 |
+| `markerCycles` | 1 | 0 or more, and the marker at most 600 s long. 0 leaves out both markers and their gaps |
+| `markerGapMs` | 50 | 0 to 2000 |
+| `decaySec` | 2 | 0 to 600: silence at the end |
+| `sampleRate` | 48000 | at most 384000. A 2x4 HD takes 44100 and 48000 over USB; the board answers 400 for others |
+| `bitDepth` | `"16"` | `"16"` or `"24"`, as strings |
+| `levelDbfs` | 0 | 0 or less: peak level of the sweep and the markers, not of the noise. `level_dbfs` works too. Versions up to 0.2.1 answer 400 |
 
-The playback surface lets a caller trigger a deterministic measurement signal
-through the MiniDSP USB-audio path and receive enough timing information to
-align a recording on the caller side.
+For a sweep without markers, send `{"markerBefore":false,"markerAfter":false}`. `?test=marker` plays one marker and the silence after it, nothing else.
 
-These endpoints are additive. They extend the existing HTTP API without changing
-the compatibility semantics documented in `docs/ref-compatibility.md`.
+The signal:
 
-## Endpoints
+- The sweep is logarithmic. If it starts below 10 Hz and ends above, it is linear up to 10 Hz, as in REW. That part takes `a / (a + log2(sweepEndHz / 10))` of the time, with `a = (10 - sweepStartHz) / 10`.
+- It ends at its last zero crossing, up to half a cycle early.
+- It fades in over at least one cycle of the start frequency, 200 ms at 5 Hz. A 20 ms fade-in there puts a burst at -22 dB (relative to a 50 Hz tone at full scale) into the range from 20 to 120 Hz, which a subwoofer plays as a thump. One cycle brings it to -58 dB.
+- Fades lie inside the sweep and don't move any offset. They are raised cosines.
+- A marker is a sine that fades out over its last 5 ms.
 
-### `POST /devices/{id}/play`
+### Answer
 
-Starts playback of a generated measurement signal on the target device.
+200 means that the sound has started, not that it played to the end:
 
-The shared request and response DTOs live in the protocol crate. The public
-request surface is the canonical marker-aware form:
+| Field | Meaning |
+|---|---|
+| `startedAtUs` | when the first sample goes out, on the clock of [`/sync`](#clock) |
+| `toneBurstOffsetSamples`, `sweepOffsetSamples` | start of the first marker and of the sweep, in samples from `startedAtUs` |
+| `tailToneBurstOffsetSamples` | start of the second marker; missing without one |
+| `totalSamples`, `sampleRate` | |
+| `sourceChanged` | whether the source was [switched to USB](#source) |
+| `previousSource` | the source before, such as `"Toslink"`; missing if it wasn't changed |
 
-- `sweepDurationSec`
-- `sweepStartHz`
-- `sweepEndHz`
-- `sweepFadeSec`
-- `markerBefore`
-- `markerAfter`
-- `markerGapMs`
-- `markerFrequencyHz`
-- `markerCycles`
-- `decaySec`
-- `sampleRate`
-- `bitDepth`
-- `levelDbfs`
+On the board, `startedAtUs` is the moment on the USB cable, exact to about 0.02 ms. On desktop it is when the sound system asks for the first sample. The time the MiniDSP takes comes on top. On a 2x4 HD with the board that is the same in every run, because the board makes the MiniDSP empty its USB buffer first. Without that, 11 of 40 runs sounded 1 ms late; with it, 35 of 35 were exact (2026-12-28, with a microphone).
 
-`levelDbfs` is the peak level of the sweep and its markers: a finite number at
-or below `0`, default `0`. It changes neither the timing nor the master volume.
-`level_dbfs` is accepted too. Versions up to 0.2.1 refuse unknown fields with
-`400`, so a client can tell when it isn't supported.
+If there is no real start time, `/play` answers 500 instead of guessing one.
 
-Legacy nested request fields such as `sweep`, `toneBurst`, `tailToneBurst`,
-`preambleSec`, and `gapSec` are intentionally rejected.
+### How it ended
 
-Limits: every duration (`sweepDurationSec`, `sweepFadeSec`, `decaySec`, and
-the marker length `markerCycles / markerFrequencyHz`) must be finite and at most
-`600 s`, and `sampleRate` at most `384000`. These keep sample offsets
-representable on the 32-bit ESP32; anything outside them is a `400`.
-
-Representative response fields:
-
-- `startedAtUs`
-- `toneBurstOffsetSamples`
-- `sweepOffsetSamples`
-- `tailToneBurstOffsetSamples`
-- `totalSamples`
-- `sampleRate`
-- `sourceChanged`
-- `previousSource`
-
-`200` means the stream started, not that the signal finished playing. The
-first written sample goes out about 9 ms after `startedAtUs` on ESP32 (the
-driver's initial URBs carry silence), plus the MiniDSP's own output latency.
-If the stream cannot report a real start time, `/play` fails with `500`
-rather than substituting the current clock.
-
-### `GET /devices/{id}/play`
-
-Playback status, so a caller can learn whether the rest of the signal played
-after `/play` returned `200`:
+`GET /devices/{id}/play`:
 
 ```json
 {
@@ -90,238 +63,120 @@ after `/play` returned `200`:
     "startedAtUs": 123456789,
     "totalSamples": 456000,
     "sampleRate": 48000,
-    "state": "completed",
-    "error": "...",
-    "sourceRestoreError": "..."
+    "state": "completed"
   }
 }
 ```
 
-- `playing` is true from `POST /play` until the run is fully finished,
-  including any source restore. A new `/play` gets `409` while it is true.
-- `last` is the most recent run that returned `200`, identified by its
-  `startedAtUs`. A run that fails before starting answers `/play` with an
-  error and leaves `last` unchanged.
-- `state` is `playing`, `completed`, `stopped`, or `failed`. `failed` carries `error`
-  (a write failure, unplug, or driver stream error cut the signal short).
-- `sourceRestoreError` is set when the source switched for playback could not
-  be restored, including when the restore was skipped after an interrupted run.
+- `playing` is `true` from the request until everything is finished, including the way back to the old source. It is `true` during a rattle session too.
+- `last` is the last run that got 200. A run that never started leaves it as it was.
+- `state` is `playing`, `completed`, `stopped` or `failed`.
+- `error` comes with `failed`: the MiniDSP was unplugged, the audio driver or the sound system reported an error, or the signal had a gap. The board notices a gap when it ran out of audio or was too busy to send it in time. Repeat the measurement then.
+- `sourceRestoreError` says that the old source couldn't be set again. The board does it when the MiniDSP comes back.
 
-Poll until `playing` is false and `last.startedAtUs` matches the run's
-`/play` response.
+Poll until `playing` is `false` and `last.startedAtUs` is that of your run.
 
-### `POST /devices/{id}/play/stop`
+### Stopping
 
-Fades the signal out over about 30 ms, stops, and restores the source as at a
-normal end. Returns `200` with the same body as `GET /play`, or `409` if nothing
-is playing. Poll `GET /play` until `playing` is false; `last.state` is then
-`stopped`.
+`POST /devices/{id}/play/stop` fades out within 30 ms, stops, and sets the old source again. It answers 200 with the body of `GET /play`, or 409 if nothing plays. `last.state` is `stopped` once `playing` is `false`. If the stop arrives before the sound has started, `/play` answers 409 on the board.
 
-### `POST /sync`
+## Clock
 
-Returns the server-side microsecond clock used to interpret `play.startedAtUs`.
-The body is `{"clientTimeUs": <client clock in µs>}`; the response echoes it
-as `clientTimeUs` alongside `serverTimeUs`. A client maps the two clocks from
-the lowest-round-trip sample of a few calls.
-
-The important contract is platform-local clock consistency, not matching a
-single absolute wall-clock implementation across desktop and ESP32. On a given
-host, `/sync.serverTimeUs` and `/play.startedAtUs` share the same clock basis.
-
-## Default Signal Contract
-
-The current shared default is the REW/MSO-style baseline, not the retired
-older measurement bundle:
-
-- `5-400 Hz` hybrid sweep
-- `5.46 s` sweep duration
-- `16-bit`
-- `2 s` low-level dither pre-silence
-- `2 s` post-silence
-- raised-cosine fade-in over at least one cycle of the start frequency
-  (`200 ms` at the `5 Hz` default), and a `20 ms` fade-out
-- marker-enabled by default
-
-`sweepFadeSec` (default `20 ms`) sets the fade-out and the shortest fade-in;
-the fade-in is stretched to one cycle of `sweepStartHz` when that is longer,
-and `0` disables both. A 20 ms fade is a tenth of a 5 Hz cycle: that onset
-put a burst into the 20-120 Hz band at -22 dB relative to a full-scale 50 Hz
-tone, which a subwoofer plays as a thump before the sweep becomes audible.
-One full cycle brings it to -58 dB. Sample offsets are unchanged, since the
-fade is inside the sweep.
-
-The sweep follows the REW-style hybrid behavior when the start frequency is
-below `10 Hz`: linear from `5 Hz` to `10 Hz`, then logarithmic from `10 Hz`
-to the sweep end.
-
-Default request semantics:
-
-- `{}` plays the canonical default bundle with both markers enabled.
-- Sweep-only playback is explicit via `{"markerBefore":false,"markerAfter":false}`.
-- `markerCycles: 0` disables both marker sections entirely and removes their gaps
-  even if `markerBefore` / `markerAfter` remain `true`.
+`POST /sync` with `{"clientTimeUs": 1}` answers `{"clientTimeUs": 1, "serverTimeUs": 2}`. `serverTimeUs` and `startedAtUs` come from the same clock: microseconds since the board started, or on desktop since 1970. To translate between that and your own clock, call it a few times and use the answer with the shortest round trip.
 
 ## Rattle finder
 
-The shared `protocol::rattle` DTOs and generator schedule steady tones on both
-ESP32 and desktop. Desktop playback (including `/play`) requires one local USB
-controller and one matching miniDSP audio output. CPAL names cannot safely map
-multiple miniDSPs or a network control transport; these requests fail with `503`
-before any source or volume change. `MINIDSP_PLAY_DEVICE` only narrows this match.
+`POST /devices/{id}/rattle` plays steady tones, one after another, at one or more volumes. It sets the master volume itself and puts it back afterwards.
 
-- `POST /devices/{id}/rattle` accepts a `RattleRequest` body and returns `200`
-  with `RattleResponse` once streaming starts: `startedAtUs`, `schedule`,
-  optional `previousVolumeDb`, `sourceChanged`, and optional `previousSource`.
-  Invalid requests get `400`; an active `/play` or rattle run gets `409`
-  (both share the playback-busy flag); no device or no USB audio gets `503`.
-- `GET /devices/{id}/rattle` returns `RattleStatus`: `playing`, optional
-  `current`, and optional `last`. `playing` stays true until streaming and
-  volume/source restoration finish. `last` is the most recent run that
-  returned `200`; a failure before startup leaves it unchanged.
-- `POST /devices/{id}/rattle/stop` fades the current tone out and ends the
-  session (silence ends immediately). Returns `200` with `RattleStatus`, or
-  `409` if nothing is playing. Poll GET until `playing` is false and
-  `last.startedAtUs` matches the start response.
+| Field | Default | Limits and meaning |
+|---|---|---|
+| `frequenciesHz` | 20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200 | 1 to 64 tones, each 5 to 2000 Hz and below half the sample rate |
+| `startHz`, `endHz`, `count` | none | instead of `frequenciesHz`, all three together: `count` tones (1 to 64) with equal ratios, rounded to 0.1 Hz. Tones that round to the same number get 400. One tone is `startHz` |
+| `toneSec` | 4 | 0.5 to 600 |
+| `gapSec` | 1 | 0 to 600 |
+| `cycles` | 1 | 1 or more |
+| `volumesDb` | `[-35]` | -127 to 0 in steps of 0.5, at most the [volume ceiling](ref-compatibility.md#maximum-master-volume) |
+| `sampleRate`, `bitDepth` | as in `/play` | |
 
-Request defaults and limits:
+Unknown fields get 400. A session has at most 4096 steps (tones × volumes × cycles) and one hour, including 250 ms of silence at the start and the last gap.
 
-- `frequenciesHz` defaults to `[20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200]`.
-  Alternatively, supply all of `startHz`, `endHz`, `count` for logarithmic
-  spacing (`count >= 1`, `endHz >= startHz`; one tone uses `startHz`). The two
-  forms cannot be combined. Generated frequencies are rounded to 0.1 Hz;
-  requests whose generated tones collide after rounding are rejected. Either form is capped at `64` tones. Unknown fields
-  are rejected.
-- `toneSec` defaults to `4`, `gapSec` to `1`, `cycles` to `1`, and `volumesDb`
-  to `[-35]`. `sampleRate` and `bitDepth` have the `/play` defaults and limits.
-- Frequencies must be finite, `5–2000 Hz`, and below Nyquist. Durations must be
-  finite and at most `600 s`; tones must be at least `0.5 s` and span at least
-  two samples, gaps nonnegative, and cycles at least one. Volumes must be a
-  nonempty list of finite values within `-127..=0 dB`, in multiples of `0.5 dB`
-  (other values are rejected with `400`). The schedule is capped
-  at `4096` steps (`tones × volumes × cycles`) before allocation. The entire
-  session, including the `250 ms` silent lead-in and final gap, is capped at one hour
-  before and after rounding to samples.
+200 means that the sound has started. The answer has `startedAtUs`, `schedule`, `previousVolumeDb`, `sourceChanged` and, if the source was changed, `previousSource`.
 
-Responses carry a compact `RattleSchedule`, never a per-step list:
-`sampleRate`, `leadInSamples`, `toneSamples`, `gapSamples`, `totalSamples`,
-`frequenciesHz` in list order, `volumesDb` quietest first, `cycles`, and
-`masterVolumeDb`. Steps run cycle first, then volume, then frequency. Clients
-derive the step count as `frequenciesHz.length × volumesDb.length × cycles`
-and step `k`'s start as `leadInSamples + k × (toneSamples + gapSamples)`.
-Offsets count stereo frames, not bytes; tone and gap ends are exclusive.
+`schedule` has `sampleRate`, `leadInSamples`, `toneSamples`, `gapSamples`, `totalSamples`, `frequenciesHz`, `volumesDb` (sorted, quietest first), `cycles` and `masterVolumeDb`. It doesn't list the steps:
 
-`current` contains zero-based `step` and `cycle`, counts `steps` and `cycles`,
-`label` (e.g. `31.5 Hz @ -40 dB`), `frequencyHz`, `volumeDb`, `phase`
-(`leadIn`, `tone`, or `gap`), `remainingSec` in that phase, `elapsedSec`, and
-`totalSec`. Lead-in labels the upcoming first tone; a gap labels its preceding
-tone. Remaining time includes the current sample. `current` is omitted once
-audio ends and is only filled while this run is playing.
+- All tones play at the first volume, then at the next one, then the next cycle begins.
+- Step `k`, counted from 0, starts at `leadInSamples + k × (toneSamples + gapSamples)`.
+- Offsets count stereo frames, not bytes.
+- In Rust, `RattleSchedule::step(k)` and `current_at(sample)` in [`protocol/src/rattle.rs`](../protocol/src/rattle.rs) do this.
 
-`last` contains `startedAtUs`, `schedule`, and `state` (`playing`, `completed`,
-`stopped`, or `failed`). Optional `error` explains a stream failure;
-`volumeRestoreError` and `sourceRestoreError` report restore failures without
-changing the stream's outcome. Absent optional fields are omitted from JSON.
+The master volume stays at `masterVolumeDb`, the loudest one asked for. Quieter steps are made in the signal, by `10^((volumeDb - masterVolumeDb) / 20)`, so the MiniDSP gets no commands while a session plays. Both channels carry the same sine, at `masterVolumeDb` as loud as a sweep at `levelDbfs` 0. Tones start at phase 0 and fade in and out over two cycles or 100 ms, whichever is longer, but at most half the tone. Gaps are silent.
 
-The platform sets the master to `masterVolumeDb` (the loudest requested volume)
-before the first tone and restores `previousVolumeDb` after completion, stop,
-or failure, once audio is confirmed stopped or its interface closed/device gone.
-If teardown cannot be confirmed, the session volume is left in place and
-`volumeRestoreError` is `skipped: stream may still be running`. Teardown failure
-also fails the run. A failed restore goes in `volumeRestoreError`. Source switch and
-restore follow `/play`, including PascalCase `previousSource` and a restore
-attempt on startup failure. Requests that need the MiniDSP's control interface
-answer `409` while a session streams. The ESP32 does the same during `/play`; on
-desktop, status reads and the master controls keep working during `/play`, and
-only config writes, snapshots and resets are refused.
+### Status and stop
 
-Quieter steps scale PCM by `10^((volumeDb - masterVolumeDb) / 20)`, so no HID
-traffic is needed while streaming. Both channels carry the same sine at the
-sweep's digital peak. Tones start at phase zero and fade in/out over the greater
-of two cycles or `100 ms`, clamped to half their length. Gaps are exact silence;
-a stop fades from the last emitted envelope gain.
+`GET /devices/{id}/rattle` answers with `playing` and, if there is something to say, `current` and `last`:
 
-`RattlePlan::schedule()` exposes the compact schedule; `RattleSchedule::step(k)`
-derives any step. `current_at(sample)` on either type derives the status and
-returns none at/past the end. Platforms use
-`current_at(elapsed_samples(started_at_us, now_us, sample_rate, output_latency_us))`
-to label clock-mapped output. `RattlePlan::step_at(sample)` still reports no step
-during lead-in. `RattleGenerator` streams complete 16- or 24-bit little-endian
-frames and reports its cursor, completion, and whether stopped.
+| Part | Fields |
+|---|---|
+| `current`, only while the session plays | `step` and `cycle` counted from 0, `steps`, `cycles`, `label` (`31.5 Hz @ -40 dB`), `frequencyHz`, `volumeDb`, `phase` (`leadIn`, `tone` or `gap`), `remainingSec` in this phase, `elapsedSec`, `totalSec` |
+| `last`, the last session that got 200 | `startedAtUs`, `schedule`, `state` (`playing`, `completed`, `stopped`, `failed`), and if they apply `error`, `volumeRestoreError`, `sourceRestoreError` |
 
-## Source-Switch Behavior
+- `leadIn` has the label of the first tone, a gap that of the tone before it.
+- `playing` stays `true` until volume and source are back. On the board it is `false` until the sound starts; `GET /play` says `true` from the request on.
+- A failed restore doesn't change `state`.
 
-If the active source is not `Usb` and the target device supports USB audio, the
-implementation may temporarily switch to `Usb` before playback and restore the
-previous source afterward.
+`POST /devices/{id}/rattle/stop` fades the tone out, or ends a gap at once. It answers 200 with the status, or 409 if no session plays.
 
-Required behavior:
+### Volume and source afterwards
 
-- return whether a source change was required
-- report the previous source using PascalCase JSON naming
-- attempt restore after playback
-- attempt restore on early playback-startup failure as well
+Volume and source come back after the end, a stop or a failure, in an order that never plays the old source at the louder of the two volumes:
 
-## Platform Notes
+- If the old volume is the quieter one, it is set first. If the MiniDSP doesn't take it, the source stays on `Usb`, which is silent then, and `sourceRestoreError` is `skipped: the volume is still the session's`.
+- If the old volume is the louder one, the board sets it only when the sound has certainly ended: the stream is stopped, its interface closed, or the MiniDSP gone. Otherwise it stays, and `volumeRestoreError` is `skipped: stream may still be running`.
+- If the MiniDSP is gone, the board sets both when it comes back.
 
-### ESP32
+### From the command line
 
-- Uses the UAC2 host path to stream generated PCM to the MiniDSP.
-- Timing and glitch validation should be done with a release firmware build, not
-  a debug build.
-- The HTTP surface matches the shared request/response contract, but ESP32 keeps
-  an explicit allocation ceiling for generated playback buffers.
-- If the board resets while a stream runs and VBUS stays up (crash, watchdog,
-  restart, reset button or flashing), the 2x4 HD can keep accepting USB audio
-  but output nothing until it reboots. It's intermittent. In controlled tests
-  on 2026-10-30, measured with a UMIK-1 and with the recovery below disabled, 2
-  of 8 EN resets mid-stream went silent (cuts 15 s and 25 s into a stream);
-  cuts 2-5 s in, EN resets while idle, and resets where another host booted
-  next stayed audible. The host can't detect it: enumeration, stream start and
-  the feedback endpoint are normal, the UAC2 feature unit reads unmuted at
-  0 dB, and HID memory `0xF000`-`0xFFFF` matches a healthy unit. Switching
-  format, source, mute or preset doesn't clear it; the MiniDSP's own reboot
-  does. A cable unplug doesn't cause it, because the MiniDSP sees VBUS drop.
-  The firmware sets a flag while streaming, in RTC memory (which survives
-  panics, watchdogs and software resets) and in NVS (which the main task
-  writes, and which also survives EN-pin resets). A boot that finds the flag
-  sends the MiniDSP its reboot command before opening audio, which adds about
-  28 s. `POST /devices/0/reboot` clears the state by hand.
+```bash
+minidsp --daemon-url http://HOST:5380 rattle --tones 31.5,40,50 --hold 4 --gap 1 --cycles 2 --volume -40,-35
+```
 
-### Desktop
+It plays through a server or a board (`--daemon-url`, `MINIDSPD_URL` or `--daemon-sock`), not over USB or TCP. `--start-hz`, `--end-hz` and `--count` replace `--tones`, `--device-index` picks the device. It prints each step, with `-o json` or `-o jsonline` the whole status every 200 ms. Ctrl-C stops the session and waits up to 120 s until volume and source are back.
 
-- Uses the same shared playback DTOs and sweep generator.
-- Uses a platform audio backend instead of the ESP32 UAC2 transport.
-- `/sync.serverTimeUs` and `startedAtUs` intentionally share the same local
-  `SystemTime`-derived basis on desktop.
+## Errors
 
-## Verified Baseline
+| Status | When |
+|---|---|
+| 400 | A field is wrong. The model has no USB audio (`/play`). A volume is above the ceiling (`/rattle`). On the board: the MiniDSP doesn't offer this sample rate or bit depth |
+| 404 | No such device; `POST /rattle` on desktop answers 503 instead |
+| 409 | A run or session is going on, or something else that needs the MiniDSP alone, such as a snapshot or a program on a bridge that writes a preset. On the board also a firmware update |
+| 500 | The sound didn't start. On the board `/rattle` adds `volumeRestoreError` and `sourceRestoreError` if they apply; on desktop it answers 503 instead |
+| 503 | On the board: no MiniDSP, or its USB audio isn't there. On desktop: [no output that fits](#on-desktop). A model without USB audio (`/rattle`) |
 
-Shared public-contract verification now covers the real MiniDSP 2x4 HD path:
+While a sweep or session plays, the board answers 409 to every request that needs the MiniDSP. The desktop server does that during a rattle session. During `/play` it refuses only config writes, snapshots and resets; status and master controls work.
 
-- sweep-only playback
-- marker-only playback
-- combined marker + sweep playback
-- deterministic sample offsets
-- invalid/legacy request rejection with `400`
-- `markerCycles: 0` collapse to sweep-only timing
-- non-USB-source auto-switch + restore
+## Source
 
-Desktop live verification has confirmed the canonical contract on the physical
-2x4 HD, including `/sync` bracketing and default marker-aware playback.
+If the MiniDSP isn't on its `Usb` source, it is switched there first and back afterwards, also when the sound didn't start. `previousSource` names the old one as `GET /devices/{id}` does.
 
-ESP32 live verification has confirmed the same outcome on the physical 2x4 HD
-for the current shared default playback path after the sweep-quality and
-source-switch fixes landed.
+## On the board
 
-## Remaining Validation
+- The signal is made while it plays, so its length has no other limit than the ones above. That takes about 5% of one core at 48 kHz.
+- Judge timing and sound quality with a release build only, never a debug build.
+- Jobs in the background that write flash wait while audio plays, because they would leave a [gap](bug-usb-audio-stall.md).
+- The source and volume that a run changes are saved first. After a power cut, crash or reset during the run, the next start puts them back, unless they were changed again meanwhile.
 
-The remaining playback work is no longer endpoint-design work. It is runtime
-signoff and edge-case coverage tracked in `PROGRESS.md`, including:
+### No sound after a reset of the board
 
-- non-default playback formats
-- cold-boot non-USB playback
-- unplug-mid-play / replug recovery
-- sample-rate switches between plays
+If the board resets while it plays and the MiniDSP keeps its USB power (crash, watchdog, restart, reset button, flashing), a 2x4 HD can go on taking USB audio but play nothing until it restarts.
 
-Keep those items in `PROGRESS.md` instead of re-expanding this file into another
-running investigation log.
+- It doesn't happen every time. With the recovery below turned off, 2 of 8 resets with the EN pin did it (2026-10-30, with a microphone), 15 and 25 s into a stream. Resets after 2 to 5 s, resets without a stream, and resets after which another USB host started first did no harm. Neither does unplugging the cable, because the MiniDSP loses its USB power.
+- The board can't see it: detection, start and feedback of the stream are normal, the USB volume control reads 0 dB and not muted, and the MiniDSP's memory from `0xF000` to `0xFFFF` is the same as in a healthy one.
+- Another format, source, mute state or preset doesn't cure it. Restarting the MiniDSP does: `POST /devices/0/reboot`.
+
+So the board remembers that it was playing, and after such a reset it restarts the MiniDSP before it opens the audio, which takes about 18 s longer. The mark is in RTC memory, which crashes, watchdogs and restarts leave alone, and for resets with the EN pin also in flash (NVS). It is saved there before a stream starts and removed a minute after the last sound, never while playing.
+
+## On desktop
+
+- The sound goes to the computer's audio output for the MiniDSP. Outputs are only known by name, so exactly one MiniDSP with USB audio may be connected by USB, and exactly one output may have `minidsp` and the model in its name. Anything else gets 503 before a source or volume is changed, also a MiniDSP on the network. `MINIDSP_PLAY_DEVICE` narrows the choice to names that contain its text.
+- The output must offer the sample rate in stereo. Otherwise the sound doesn't start.
+- A run fails if the sound doesn't start within 2 s or the system asks for no samples for 3 s.

@@ -10,7 +10,7 @@ const scenarios = {
   normal:'status', playing:'status', disconnected:'status', unreachable:'status',
   'password-set':'status', 'update-available':'update', writing:'update', rebooting:'update',
   'rolled-back':'update', 'setup-with-networks':'setup', 'setup-without-networks':'setup',
-  muted:'status', audio:'status', finishing:'status', completed:'status', 'test-error':'status',
+  'no-input-filters':'status', 'few-input-filters':'status', muted:'status', audio:'status', finishing:'status', completed:'status', 'test-error':'status',
   'update-failed':'update'
 };
 const aliases = {
@@ -72,7 +72,10 @@ function initial(scenario) {
     scenario,boot:now - 93784000,maxVolumeDb:-10,password:scenario === 'password-set' ? 'studio' : '',
     signedIn:true,version:'0.2.1',build:'5bccea9',latest:hasUpdate ? release : '0.2.1',
     checked:93000,lastInvalidSlot:scenario === 'rolled-back',failed:scenario === 'update-failed',
-    setup:scenario.startsWith('setup-')
+    setup:scenario.startsWith('setup-'),
+    device:{'no-input-filters':'DDRC24','few-input-filters':'4x10HD'}[scenario] ?? '2x4HD',
+    beq:{inputBands:{'no-input-filters':0,'few-input-filters':5}[scenario] ?? 10,
+      outputCount:scenario === 'few-input-filters' ? 8 : 4,outputs:[]}
   };
   if (scenario === 'writing') board.update = now - 4000;
   if (scenario === 'rebooting') board.update = now - 10000;
@@ -173,7 +176,7 @@ export function createBoard() {
         case 'GET /debug/info':
           return send({firmware:board.version,uptime_secs:fw.uptimeSec,
             wifi:{connected:true,ssid:board.ssid || networks[0][0],rssi:-58,ip:'192.168.1.40'},
-            usb:connected ? {connected,device:'2x4HD',serial:912345} : {connected}});
+            usb:connected ? {connected,device:board.device,serial:912345} : {connected}});
         case 'GET /devices/0':
           if (playing || !connected) return fail(playing ? 'Audio is playing' : 'USB disconnected',playing ? 409 : 503);
           return send({master:{preset:0,source:'Toslink',volume:-32.5,mute:scenario === 'muted'}});
@@ -182,6 +185,12 @@ export function createBoard() {
         case 'POST /settings':
           board.maxVolumeDb = data.maxVolumeDb;
           return send({maxVolumeDb:board.maxVolumeDb});
+        case 'GET /settings/beq-outputs':
+          return send({...board.beq, serial:912345});
+        case 'POST /settings/beq-outputs':
+          if (scenario === 'few-input-filters' && board.beq.outputs.some(n => !data.outputs.includes(n))) return fail('Clear the loaded films first. Their filters would stay on the outputs you remove.',409);
+          board.beq.outputs = data.outputs;
+          return send({...board.beq, serial:912345});
         case 'GET /settings/password':
           return send({passwordSet:!!board.password});
         case 'POST /settings/password':

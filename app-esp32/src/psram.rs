@@ -6,8 +6,10 @@
 //! a snapshot restore (about a thousand, held twice) left 16 bytes and hung
 //! USB, and measurement mode starved the WiFi PHY into an abort. The HTTP
 //! server task and its worker register at startup, so every handler allocates in
-//! PSRAM, and the playback worker registers itself for its per-write statistics.
-//! The main task builds each connected device's state inside [`external`].
+//! PSRAM. The main task builds each connected device's state inside [`external`].
+//! The TCP bridge, which remembers what its clients write, runs inside it, the
+//! bundle updater uses it for its file lists, and the firmware check and install
+//! for GitHub's 10 KB of headers.
 //! Buffers handed to the flash driver use [`internal`]: it writes a PSRAM
 //! source 32 bytes at a time (reads go through its internal bounce buffer).
 
@@ -19,7 +21,7 @@ use esp_idf_svc::sys;
 use std::alloc::System;
 
 /// Tasks whose allocations go to PSRAM; null slots are free.
-static PSRAM_TASKS: [AtomicPtr<c_void>; 5] = [const { AtomicPtr::new(ptr::null_mut()) }; 5];
+static PSRAM_TASKS: [AtomicPtr<c_void>; 8] = [const { AtomicPtr::new(ptr::null_mut()) }; 8];
 /// A registered task inside [`internal`], whose allocations stay internal.
 static INTERNAL_TASK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 

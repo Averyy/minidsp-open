@@ -11,9 +11,10 @@
 use crate::updater::Sha256;
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection};
 use esp_idf_svc::http::Method;
-use esp_idf_svc::ota::EspOta;
+use esp_idf_svc::ota::{EspOta, EspOtaUpdate};
 use esp_idf_svc::sys;
 use log::{error, info, warn};
+use minidsp_protocol::programs::FIRMWARE_IS_UNFINISHED;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -27,16 +28,24 @@ const RELEASE_MANIFEST_URL: &str =
 const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/Averyy/minidsp-open/releases/download";
 const MAX_MANIFEST_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 4096;
+/// The largest piece the flash chip erases at once, in about 0.2 s.
+const ERASE_BYTES: usize = 64 * 1024;
+const ERASE_PAUSE: Duration = Duration::from_millis(50);
+const MANIFEST_RECEIVE_BYTES: usize = 1024;
 /// Request-line buffer: room for twice a signed GitHub release-assets URL.
 const RELEASE_REQUEST_BYTES: usize = 2048;
 /// `esp_image_header_t.chip_id` for the ESP32-S3.
 const ESP32S3_CHIP_ID: u16 = 9;
 const ESP_IMAGE_MAGIC: u8 = 0xE9;
-/// Enough of the image to check its header before writing anything.
-const IMAGE_HEADER_BYTES: usize = 24;
+/// Behind the headers of the image and its first segment. A bootloader, with which
+/// a merged image starts, has none.
+const APP_DESCRIPTOR_AT: usize = 32;
+/// Enough of the image to check it before writing anything.
+const IMAGE_HEADER_BYTES: usize = APP_DESCRIPTOR_AT + 4;
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(120);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const BUNDLE_UPDATE_POLL: Duration = Duration::from_secs(5);
 /// A healthy boot must last this long before the image is confirmed.
 const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
 /// Give up on an unconfirmed image after this long and roll back.
@@ -123,6 +132,10 @@ struct ReleaseAsset {
 pub enum OtaError {
     /// Another update is already writing the inactive slot.
     Busy,
+    /// Writing flash would interrupt the sound.
+    Playing,
+    /// The restart afterwards would cut off a firmware on its way to the MiniDSP.
+    DeviceUpdating,
     /// The image or request is unacceptable (wrong chip, size, hash, ...).
     Rejected(String),
     /// Network, flash, or driver failure.
@@ -133,6 +146,8 @@ impl std::fmt::Display for OtaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Busy => write!(f, "a firmware update is already in progress"),
+            Self::Playing => write!(f, "playback in progress; retry when it finishes"),
+            Self::DeviceUpdating => write!(f, "{FIRMWARE_IS_UNFINISHED}"),
             Self::Rejected(msg) | Self::Failed(msg) => write!(f, "{msg}"),
         }
     }
@@ -214,11 +229,20 @@ pub fn mark_http_ready() {
 struct BusyGuard;
 
 impl BusyGuard {
+    /// Playback does the same the other way round, so of two at the same moment
+    /// at most one goes on.
     fn claim() -> Result<Self, OtaError> {
-        UPDATE_BUSY
+        let claimed = UPDATE_BUSY
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map(|_| Self)
-            .map_err(|_| OtaError::Busy)
+            .map_err(|_| OtaError::Busy)?;
+        if crate::is_playing() {
+            return Err(OtaError::Playing);
+        }
+        if crate::device::unfinished().is_updating(Instant::now()) {
+            return Err(OtaError::DeviceUpdating);
+        }
+        Ok(claimed)
     }
 }
 
@@ -232,19 +256,38 @@ fn set_progress(progress: Option<Progress>) {
     STATUS.lock().unwrap_or_else(|e| e.into_inner()).progress = progress;
 }
 
-/// Size of the slot the next update will be written to.
-fn update_slot_size() -> Result<usize, OtaError> {
+/// The slot the next update will be written to.
+fn update_slot() -> Result<&'static sys::esp_partition_t, OtaError> {
     // SAFETY: returns a pointer into the static partition table, or null.
-    let partition = unsafe { sys::esp_ota_get_next_update_partition(std::ptr::null()).as_ref() };
-    partition
-        .map(|partition| partition.size as usize)
+    unsafe { sys::esp_ota_get_next_update_partition(std::ptr::null()).as_ref() }
         .ok_or_else(|| OtaError::Failed("no OTA slot available (old partition table?)".into()))
 }
 
+/// Nothing else on the board runs while flash is erased, and ESP-IDF would erase the
+/// whole slot with pauses of 10 ms at most. So it erases only one sector, after its
+/// check that no rollback needs the slot, and the rest follows here with longer pauses.
+fn begin_update<'a>(
+    ota: &'a mut EspOta,
+    slot: &sys::esp_partition_t,
+    bytes: usize,
+) -> Result<EspOtaUpdate<'a>, sys::EspError> {
+    let update = ota.initiate_update_with_known_size(1)?;
+    for start in (0..bytes).step_by(ERASE_BYTES) {
+        let size = ERASE_BYTES.min(slot.size as usize - start);
+        // SAFETY: `slot` is in the partition table, and the driver checks the range.
+        sys::esp!(unsafe { sys::esp_partition_erase_range(slot, start, size) })?;
+        std::thread::sleep(ERASE_PAUSE);
+    }
+    Ok(update)
+}
+
 fn check_image_header(header: &[u8]) -> Result<(), OtaError> {
-    if header.len() < IMAGE_HEADER_BYTES || header[0] != ESP_IMAGE_MAGIC {
+    let is_app = header.len() >= IMAGE_HEADER_BYTES
+        && header[0] == ESP_IMAGE_MAGIC
+        && header[APP_DESCRIPTOR_AT..].starts_with(&sys::ESP_APP_DESC_MAGIC_WORD.to_le_bytes());
+    if !is_app {
         return Err(OtaError::Rejected(
-            "not an ESP-IDF app image (expected the elf2image .bin, not the ELF or a merged image)"
+            "not an app image. Use minidsp-open-esp32-VERSION.bin, not the -full.bin or an ELF file"
                 .into(),
         ));
     }
@@ -304,10 +347,11 @@ fn write_image_claimed(
     if total_bytes < IMAGE_HEADER_BYTES {
         return Err(OtaError::Rejected("image is empty or truncated".into()));
     }
-    let slot_size = update_slot_size()?;
-    if total_bytes > slot_size {
+    let slot = update_slot()?;
+    if total_bytes > slot.size as usize {
         return Err(OtaError::Rejected(format!(
-            "image is {total_bytes} bytes; the OTA slot holds {slot_size}"
+            "image is {total_bytes} bytes; the OTA slot holds {}",
+            slot.size
         )));
     }
     let expected_sha256 = expected_sha256
@@ -335,10 +379,19 @@ fn write_image_claimed(
     check_image_header(&buf[..buffered])?;
 
     info!("firmware update from {source}: writing {total_bytes} bytes to the inactive slot");
+    let report = |state, bytes_written| {
+        set_progress(Some(Progress {
+            source,
+            state,
+            bytes_written,
+            total_bytes,
+            error: None,
+        }));
+    };
+    report("writing", 0);
     let _led = crate::led::begin_background_update();
     let mut ota = ota()?;
-    let mut update = ota
-        .initiate_update_with_known_size(total_bytes)
+    let mut update = begin_update(&mut ota, slot, total_bytes)
         .map_err(|e| OtaError::Failed(format!("start OTA write: {e}")))?;
     let mut hasher = Sha256::new();
     let mut written = 0usize;
@@ -357,13 +410,7 @@ fn write_image_claimed(
             written += buffered;
             if written - last_reported >= 64 * 1024 || written == total_bytes {
                 last_reported = written;
-                set_progress(Some(Progress {
-                    source,
-                    state: "writing",
-                    bytes_written: written,
-                    total_bytes,
-                    error: None,
-                }));
+                report("writing", written);
             }
         }
         if written == total_bytes {
@@ -389,15 +436,9 @@ fn write_image_claimed(
     // esp_ota_end validates the whole image before the boot slot switches.
     update
         .complete()
-        .map_err(|e| OtaError::Rejected(format!("image failed ESP-IDF validation: {e}")))?;
+        .map_err(|e| OtaError::Rejected(format!("the image is damaged or incomplete ({e})")))?;
     info!("firmware update from {source} verified (sha256 {digest}); boot slot switched");
-    set_progress(Some(Progress {
-        source,
-        state: "rebooting",
-        bytes_written: written,
-        total_bytes,
-        error: None,
-    }));
+    report("rebooting", written);
     Ok(())
 }
 
@@ -406,7 +447,7 @@ fn write_image_claimed(
 pub fn schedule_reboot() {
     let spawned = std::thread::Builder::new()
         .name("ota_reboot".into())
-        .stack_size(4096)
+        .stack_size(8192)
         .spawn(|| {
             std::thread::sleep(REBOOT_DELAY);
             info!("rebooting");
@@ -422,14 +463,17 @@ fn uptime_sec() -> u64 {
     (unsafe { sys::esp_timer_get_time() } / 1_000_000) as u64
 }
 
-fn http_get(url: &str, timeout: Duration) -> Result<EspHttpConnection, String> {
+fn http_get(
+    url: &str,
+    receive_bytes: usize,
+    timeout: Duration,
+) -> Result<EspHttpConnection, String> {
     let config = Configuration {
         // GitHub release downloads redirect twice, ending at a signed
-        // release-assets URL of about 900 bytes. That URL arrives as a
-        // Location header and goes out as the next request line; both are
-        // longer than ESP-IDF's 512-byte default buffers. A short TX buffer
-        // fails the redirected request with "Out of buffer" (ESP_FAIL).
-        buffer_size: Some(CHUNK_BYTES),
+        // release-assets URL of about 900 bytes, which goes out as the next
+        // request line. A TX buffer of ESP-IDF's default 512 bytes fails that
+        // request with "Out of buffer" (ESP_FAIL).
+        buffer_size: Some(receive_bytes),
         buffer_size_tx: Some(RELEASE_REQUEST_BYTES),
         timeout: Some(timeout),
         crt_bundle_attach: Some(sys::esp_crt_bundle_attach),
@@ -448,7 +492,11 @@ fn http_get(url: &str, timeout: Duration) -> Result<EspHttpConnection, String> {
 }
 
 fn fetch_release_manifest() -> Result<ReleaseManifest, String> {
-    let mut conn = http_get(RELEASE_MANIFEST_URL, Duration::from_secs(20))?;
+    let mut conn = http_get(
+        RELEASE_MANIFEST_URL,
+        MANIFEST_RECEIVE_BYTES,
+        Duration::from_secs(20),
+    )?;
     let mut body = Vec::new();
     let mut buf = [0u8; 512];
     loop {
@@ -517,7 +565,7 @@ pub fn spawn_release_install(stack_size: usize) -> Result<(), OtaError> {
         .name("fw_install".into())
         .stack_size(stack_size)
         .spawn(move || {
-            let result = install_latest_release_claimed();
+            let result = crate::psram::external(install_latest_release_claimed);
             let total_bytes = STATUS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -564,7 +612,8 @@ fn install_latest_release_claimed() -> Result<String, OtaError> {
         "{RELEASE_DOWNLOAD_BASE}/v{}/{}",
         manifest.version, manifest.app.name
     );
-    let mut conn = http_get(&url, Duration::from_secs(60)).map_err(OtaError::Failed)?;
+    let mut conn =
+        http_get(&url, CHUNK_BYTES, Duration::from_secs(60)).map_err(OtaError::Failed)?;
     write_image_claimed(
         "release",
         manifest.app.size,
@@ -619,8 +668,10 @@ pub fn start_background_checker() -> Result<(), String> {
         let mut next_check = Instant::now() + FIRST_CHECK_DELAY;
         loop {
             let mut state = CHECK_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            while !state.pending && Instant::now() < next_check {
-                let wait = next_check.saturating_duration_since(Instant::now());
+            while !state.pending && (Instant::now() < next_check || crate::updater::is_updating()) {
+                let wait = next_check
+                    .saturating_duration_since(Instant::now())
+                    .max(BUNDLE_UPDATE_POLL);
                 state = CHECK_WAKE
                     .wait_timeout(state, wait)
                     .unwrap_or_else(|e| e.into_inner())
@@ -628,7 +679,7 @@ pub fn start_background_checker() -> Result<(), String> {
             }
             state.pending = true;
             drop(state);
-            check_for_update();
+            crate::psram::external(check_for_update);
             let mut state = CHECK_STATE.lock().unwrap_or_else(|e| e.into_inner());
             state.pending = false;
             state.last_finished = Some(Instant::now());
@@ -661,6 +712,7 @@ pub fn start_health_check(has_wifi_credentials: bool) -> Result<(), std::io::Err
                 let network_up = crate::wifi::is_connected() || !has_wifi_credentials;
                 let reachable = network_up && HTTP_READY.load(Ordering::SeqCst);
                 if reachable && booted.elapsed() >= HEALTHY_UPTIME {
+                    crate::wait_until_silent();
                     match ota().map(|mut ota| ota.mark_running_slot_valid()) {
                         Ok(Ok(())) => info!("firmware {FIRMWARE_VERSION} confirmed"),
                         Ok(Err(e)) => error!("failed to confirm firmware: {e}"),
@@ -731,9 +783,11 @@ mod tests {
 
     #[test]
     fn image_header_must_be_an_esp32s3_app() {
-        let mut header = [0u8; 24];
+        let mut header = [0u8; 36];
         header[0] = 0xE9;
         header[12] = 9;
+        assert!(check_image_header(&header).is_err()); // the bootloader
+        header[32..].copy_from_slice(&[0x32, 0x54, 0xCD, 0xAB]);
         assert!(check_image_header(&header).is_ok());
         header[12] = 0; // ESP32
         assert!(check_image_header(&header).is_err());

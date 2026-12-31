@@ -1,8 +1,8 @@
 # Live Validation Harness
 
-[`tools/run-live-validation.py`](../tools/run-live-validation.py) is the shared
-entry point for desktop-daemon and ESP32 compatibility and destructive checks.
-Run Python through `uv`.
+How to run [`tools/run-live-validation.py`](../tools/run-live-validation.py), which
+checks the desktop daemon or a board with a real MiniDSP, and which checks are done by
+hand. Read this before a run and before you change the script. Run Python through `uv`.
 
 ## Offline
 
@@ -25,9 +25,9 @@ run against a fake device and don't show that hardware works.
 - The suite expects the current API. Don't run it against v0.2.1 or older:
   its measurement-mode step could leave guessed filters on a tuned unit.
 - Back up the MiniDSP's configuration, and turn the amplifiers off or the volume to
-  -60 dB ([first session](TODO1-hardware-session.md#before-anything-else)).
+  -60 dB ([hardware checks](TODO1-hardware-session.md#before-anything-else)).
 - Leave out `--manual-device-console` until the unit may be updated: Device Console
-  1.2.5 and newer can require new DSP firmware before it opens a unit.
+  1.2.5 and newer asks for new firmware before it opens a unit.
 - Keep the unit idle, stop other clients and close Device Console except at its
   checkpoint. Leave measurement mode first if it is on.
 - Clear the ESP32 password. The suite sends no credentials, any `401` is a hard
@@ -58,30 +58,44 @@ target:
 3. HTTP: settings, device list, status (with `dsp`), `/config` (with
    `write_options`), `/openapi.json`, volume, mute, preset, source, gains,
    refused writes, measurement mode, `/sync`, bass management, then with
-   `--allow-destructive` a persisted gain over a preset change and preset copy;
+   `--allow-destructive` a saved and a temporary gain over a preset change, and
+   preset copy;
    on the board also bad-request answers (400, 404, 413).
-4. WebSockets, TCP bridge, then the CLI. A failed TCP error-frame check doesn't
-   stop the run.
+4. WebSockets, TCP bridge, `Connection: close` and an answer beside 20 idle
+   connections, then the CLI. A failed TCP error-frame, close or idle-connection
+   check doesn't stop the run.
 5. Playback, with `--allow-audio`.
-6. Board only: embedded ezBEQ, firmware, updater and hosted bundle. Then
+6. Board only: embedded ezBEQ, an open ezBEQ page following a volume changed
+   elsewhere, firmware, updater and hosted bundle. Then
    upstream ezBEQ with `--run-upstream-ezbeq` (runs it through `uvx`).
+   Loading and clearing a film, through the board or upstream ezBEQ, needs
+   `--allow-destructive`: it replaces the filters of the `--ezbeq-slot` preset,
+   sets its input gains to 0 dB and unmutes its inputs. The final restore puts
+   them back.
 7. Full profile or `--manual-reconnect`: recovery. Then the Device Console
    checkpoint.
-8. Final restore from the baseline, when one was captured.
+8. Final restore from the baseline, when one was captured. The active preset must
+   then play the gains and delays it had before.
 
 A run without audio or destructive flags is not read-only: it changes controls
-and puts them back. Its gain check restores what `GET /config` reported, which is
-a `default` value on a controller that hasn't written or imported that gain;
-change preset and back to reload the saved one.
+and puts them back. Its gain check writes with `"persist": false`, so if a run is cut
+short, changing preset and back brings the saved gains back.
+
+The board's film check reads the slot's input and output PEQ before and after
+the load. After the clear, every band the load changed must be bypassed or flat.
+
+Checks that change volume, mute, preset, source, gains or measurement mode put
+the old value back even when they fail.
 
 Measurement mode reports SKIP when the server refuses it because it doesn't know
 the bypass switches. Refused writes must name the field and leave `GET /config`
 unchanged: unknown output, band and preset, a delay over
 `dsp.max_output_delay_ms` (400), and route polarity on a model without it (501).
 
-The persisted-gain check writes output 0 0.5 dB quieter with `persist`, changes
-preset and back, reads it and writes the old value. The read can come from the
-controller's record, so only a power cycle proves the value was stored.
+The saved-gain check writes output 0 0.5 dB quieter, changes preset and back, and
+must read the new value. It then writes 1 dB less with `"persist": false`, which must
+be gone after the same change. A backup must show the saved change in the active
+preset only, and be the old one again at the end.
 
 ### Desktop daemon
 
@@ -132,8 +146,9 @@ writes:
   get 409 too.
 - ESP32: 0.5 s after the snapshot starts, a second snapshot request and both
   writes must get 409, and `GET /firmware` 200, all before the snapshot answers.
-  A status read may be 200 or 409. An export answered from the board's cache
-  before these are sent reports SKIP; the restore still has to pass.
+  A status read may be 200 or 409. An export that answers before all of these
+  are sent, as one from the board's cache does, reports SKIP; the restore still
+  has to pass.
 
 A window that isn't observed fails as unproven.
 
@@ -144,8 +159,7 @@ announced. The passes are sweep, marker, combined, legacy-field rejection, a
 expected state with no `error`, `sourceRestoreError` or `volumeRestoreError`.
 The previous volume returns only once playback is idle. A ceiling below -35 dB,
 or a current volume above the ceiling, stops audio; the suite never changes the
-ceiling. A stop sent before the sound starts is a
-[manual check](TODO1-hardware-session.md#4-sound).
+ceiling. It doesn't send a stop before the sound starts.
 
 Recovery: baseline restore, then reset of the active preset, of another preset,
 reset-all (reboots) and reboot of the MiniDSP. After each, two consecutive status
@@ -154,7 +168,8 @@ baseline restored. After reboot the snapshot must also match before the restore.
 
 Hard stops: baseline export or restore failure, identity mismatch (nothing more
 is written to the replacement), unsafe volume, a settings value that can't be
-restored, `401`, failed recovery, or failed snapshot concurrency. A restore that
+restored, a volume, mute, preset or source that can't be put back, measurement
+mode that can't be left, `401`, failed recovery, or failed snapshot concurrency. A restore that
 fails partway leaves the MiniDSP muted; see `restore-result.json`.
 Cleanup runs after failures and interrupts, not after a killed process or power
 loss.
@@ -175,7 +190,7 @@ rejection can't play louder than -35 dB.
 
 | Flag | Effect |
 |------|--------|
-| `--allow-destructive` | Settings round trip, persisted gain, preset copy, ezBEQ overwrite; implies the snapshot guard |
+| `--allow-destructive` | Settings round trip, persisted gain, preset copy, ezBEQ film load/clear and overwrite; implies the snapshot guard |
 | `--allow-audio` | Playback. No snapshot guard by itself |
 | `--manual-audio` | Audio, three approvals and the `/play/stop` check |
 | `--restore-on-exit`, `--require-strict-snapshot` | Snapshot guard without audio, reset or reboot |
@@ -217,14 +232,16 @@ A `fail` or malformed answer fails the run. A skip is not approval.
 
 ## Hardware status
 
-The ESP32 full profile and the daemon lane last passed on a 2x4 HD with an
-earlier version of this suite ([PROGRESS.md](../PROGRESS.md)). The checks as
-they are now haven't run on hardware, and fake-device tests don't verify it.
+Passed on a 2x4 HD on 2026-12-30, with `--allow-destructive` and without the
+steps that play sound: the ESP32 lane, and the desktop lane with the server
+connected through the board's bridge. The steps that play sound last passed on
+2026-12-28 with an earlier build. Never run: the desktop lane with the MiniDSP
+on the computer's USB.
 
 ## Manual hardware checks
 
-The first session follows [TODO1-hardware-session.md](TODO1-hardware-session.md);
-these are the checks it leaves over. Audio and playback checks are listed in
+[TODO1-hardware-session.md](TODO1-hardware-session.md) lists the next checks in
+order; these come on top. Audio and playback checks are listed in
 [TODO1-esp32-usb-audio.md](TODO1-esp32-usb-audio.md).
 
 Suite runs that need the bench:
@@ -248,14 +265,16 @@ Network discovery:
 
 2x4 HD:
 
-- [ ] Compressor on loud material with a threshold that triggers it.
-- [ ] On the ESP32, `/config` with the minidsp-rs shapes: routing `index`/`mute`/`gain` and flat indexed crossover `coeff` arrays.
+- [ ] Converted to 48 kHz (DSP version 99): recognised by itself, a film from the board, delays up to 160 ms, a snapshot and its restore.
 
 Other hardware:
 
 - [ ] Two USB MiniDSPs on one computer: indexing matches between CLI and daemon and survives replugging, `--all-local-devices` writes reach both, and two `[[tcp_server]]` listeners on distinct addresses each serve their own device.
 - [ ] Other device/DSP families: staged snapshot, limited destructive and full profile, including FIR/Dirac completeness and reset/reboot.
-- [ ] A unit with bass management or routing polarity: those `/config` fields.
+- [ ] A Flex HT/HTx or DDRC-88BM: both matrices, the bass sum's gains and mutes, routing polarity, the Dirac switch, and which input carries the LFE for each source.
+- [ ] A DDRC-24, SHD or other model without input filters on the board: choose outputs on `/status`, then load and clear a film.
+- [ ] Whether the older fixed-point models answer parameter reads (`GET /config` says `unavailable` or shows an error if not).
+- [ ] A miniSHARC 4x8: its DSP ID (66 or 67), and whether a delay lasts as long as set. minidsp-open calculates with 48 kHz, or 96 for 67 ([why](ref-legacy-devices.md#sample-rates)).
 
 ## Upstream sources
 
@@ -275,6 +294,3 @@ trees.
 | TCP | `minidsp/src/transport/net/codec.rs` L10-L12; `daemon/src/tcp/mod.rs` L143-L177 | |
 | UDP | `minidsp/src/transport/net/discovery/mod.rs` L51-L74; `daemon/src/tcp/mod.rs` L98-L127 | |
 | TOML | `daemon/src/config.rs` L5-L84 | |
-
-Upstream closes the raw WebSocket on a non-binary message; minidsp-open ignores
-text frames there.

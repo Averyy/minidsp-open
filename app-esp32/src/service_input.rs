@@ -37,6 +37,14 @@ pub struct Network {
     pub rssi: i8,
 }
 
+/// Why the board couldn't join the saved network when it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotJoined {
+    NotFound,
+    Refused,
+    Failed,
+}
+
 const MAX_NETWORKS: usize = 16;
 
 pub fn network_list(mut found: Vec<Network>) -> Vec<Network> {
@@ -67,7 +75,12 @@ fn without_comments(html: &str) -> String {
     out
 }
 
-pub fn setup_page(template: &str, networks: &[Network], log_in_first: bool) -> String {
+pub fn setup_page(
+    template: &str,
+    networks: &[Network],
+    not_joined: Option<&(String, NotJoined)>,
+    log_in_first: bool,
+) -> String {
     let entries: String = networks
         .iter()
         .map(|network| {
@@ -82,19 +95,43 @@ pub fn setup_page(template: &str, networks: &[Network], log_in_first: bool) -> S
                 -70.. => ("fair", "Fair signal"),
                 _ => ("weak", "Weak signal"),
             };
+            let checked = match not_joined {
+                Some((saved, _)) if *saved == network.name => " checked",
+                _ => "",
+            };
             format!(
-                r##"<label><input type="radio" name="ssid" form="known" value="{name}" required><span>{name}</span><svg viewBox="0 0 24 24" role="img" aria-label="{security}"><use href="#{lock}"/></svg><svg viewBox="0 0 24 24" role="img" aria-label="{signal}"><use href="#{icon}"/></svg></label>"##
+                r##"<label><input type="radio" name="ssid" form="known" value="{name}" required{checked}><span>{name}</span><svg viewBox="0 0 24 24" role="img" aria-label="{security}"><use href="#{lock}"/></svg><svg viewBox="0 0 24 24" role="img" aria-label="{signal}"><use href="#{icon}"/></svg></label>"##
             )
         })
         .collect();
-    let mut page = without_comments(template);
+    let mut page = without_comments(template).replace("{{networks}}", &entries);
     if log_in_first {
         page = page.replace(
             r#"<div id="nets">"#,
             r#"<p><a href="/login?next=/">Log in</a> before saving WiFi settings.</p><div id="nets">"#,
         );
     }
-    page.replace("{{networks}}", &entries)
+    if let Some((saved, why)) = not_joined {
+        let name = escape_html(saved);
+        let message = match why {
+            NotJoined::Refused => {
+                format!("Couldn’t join “{name}”. Check the password and try again.")
+            }
+            NotJoined::NotFound => format!(
+                "Couldn’t find “{name}”. The board tries again every 5 minutes while no one is connected to the setup network."
+            ),
+            NotJoined::Failed => {
+                format!("Couldn’t connect to “{name}”. Check your router and try again.")
+            }
+        };
+        page = page
+            .replace("<title>", "<title>WiFi connection failed · ")
+            .replace(
+                r#"<p id="choose">"#,
+                &format!(r#"<p class="why">{message}</p><p id="choose">"#),
+            );
+    }
+    page
 }
 
 pub fn setup_saved_page(template: &str, serial: Option<u32>) -> String {
@@ -125,6 +162,27 @@ pub fn captive_dns_reply(query: &[u8], ip: [u8; 4]) -> Option<Vec<u8>> {
         reply.extend_from_slice(&ip);
     }
     Some(reply)
+}
+
+const MAX_JSON_DEPTH: usize = 16;
+
+pub fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, serde_json::Error> {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for byte in body {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > MAX_JSON_DEPTH {
+            return Err(serde::de::Error::custom("nested too deeply"));
+        }
+    }
+    serde_json::from_slice(body)
 }
 
 pub fn read_body<E>(
@@ -187,6 +245,16 @@ mod tests {
         let text = format!("{}é", "a".repeat(255));
         assert_eq!(truncate_utf8(&text, 256), &text[..255]);
         assert_eq!(truncate_utf8("€é", 3), "€");
+    }
+
+    #[test]
+    fn json_nesting_is_limited_and_brackets_inside_text_do_not_count() {
+        let parse = |body: String| parse_json::<serde_json::Value>(body.as_bytes());
+        let nested = |depth: usize| "[".repeat(depth) + &"]".repeat(depth);
+        assert!(parse(nested(120)).is_err());
+        assert!(parse(nested(17)).is_err());
+        assert!(parse(nested(16)).is_ok());
+        assert!(parse(format!(r#"["{}\"{}"]"#, "[".repeat(40), "{".repeat(40))).is_ok());
     }
 
     #[test]

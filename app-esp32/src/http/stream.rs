@@ -1,4 +1,7 @@
 use super::*;
+use crate::threads::AtPriority;
+
+const FEED_PRIORITY: u32 = 19;
 
 pub(super) const STOPPED_BEFORE_START: &str = "stopped before it started";
 
@@ -8,10 +11,9 @@ pub(super) const PLAYBACK_PROGRESS_LOG_EVERY_WRITES: usize = 500;
 
 pub(super) static PLAYBACK_STREAM_BUF: Mutex<[u8; 2880]> = Mutex::new([0u8; 2880]);
 
-// /play retains exact percentiles. Long rattle sessions use constant space:
-// 100-us histogram bins through 25.5 ms, with overflow represented by max.
+// Constant space however long the signal is: 100-us histogram bins through
+// 25.5 ms, with overflow represented by max.
 pub(super) struct WriteLatencyStats {
-    pub(super) exact: Option<Vec<i64>>,
     pub(super) bins: [u32; 256],
     pub(super) count: usize,
     pub(super) sum: i64,
@@ -20,9 +22,8 @@ pub(super) struct WriteLatencyStats {
 }
 
 impl WriteLatencyStats {
-    pub(super) fn new(bounded: bool, first: i64) -> Self {
+    pub(super) fn new(first: i64) -> Self {
         let mut stats = Self {
-            exact: (!bounded).then(Vec::new),
             bins: [0; 256],
             count: 0,
             sum: 0,
@@ -33,9 +34,6 @@ impl WriteLatencyStats {
         stats
     }
     pub(super) fn push(&mut self, value: i64) {
-        if let Some(exact) = self.exact.as_mut() {
-            exact.push(value);
-        }
         self.bins[(value.max(0) as usize / 100).min(255)] += 1;
         self.count += 1;
         self.sum += value;
@@ -46,9 +44,6 @@ impl WriteLatencyStats {
         self.count
     }
     pub(super) fn summary(&self) -> (i64, i64, i64, i64, i64, i64) {
-        if let Some(exact) = &self.exact {
-            return summarize_write_latencies(exact);
-        }
         let percentile = |percent: usize| {
             let index = (self.count - 1) * percent / 100;
             let mut count = 0;
@@ -76,7 +71,7 @@ impl WriteLatencyStats {
 }
 
 // Shared write, drain, error detection, stop/recovery and timing path for
-// pre-generated /play and streaming rattle PCM. No per-chunk PCM allocation.
+// /play and rattle. No per-chunk PCM allocation.
 pub(super) struct StreamPlaybackOutcome {
     pub(super) error: Option<String>,
     pub(super) stopped: bool,
@@ -85,7 +80,6 @@ pub(super) struct StreamPlaybackOutcome {
 pub(super) struct StreamPlaybackConfig {
     pub(super) format: StreamFormat,
     pub(super) total_bytes: u64,
-    pub(super) gen_elapsed_ms: i64,
     pub(super) rattle: bool,
 }
 
@@ -101,37 +95,35 @@ pub(super) fn stream_playback(
     let StreamPlaybackConfig {
         format,
         total_bytes,
-        gen_elapsed_ms,
         rattle,
     } = config;
     let device = audio_device.clone().expect("started stream has a device");
     let playback_started_us = usb_audio::server_time_us();
     let mut write_time_us = start.first_write_time_us;
-    let mut gen_time_us = gen_elapsed_ms * 1000;
+    let mut gen_time_us = 0;
     let mut total_bytes_written = start.first_write_bytes as u64;
     let mut last_write_bytes = start.first_write_bytes;
     let mut last_write_return_us = start.first_write_return_us;
-    let mut write_latencies_us = WriteLatencyStats::new(rattle, start.first_write_time_us);
+    let mut write_latencies_us = WriteLatencyStats::new(start.first_write_time_us);
 
     let chunk_bytes = start.chunk_bytes;
-    // /play copies from PSRAM; rattle generates directly into SRAM.
-    // xRingbufferSend holds a critical section during memcpy, so PSRAM
-    // latency there can block the USB host task. Keep the scratch buffer
-    // off the worker's PSRAM stack and reuse it without allocating.
+    // The signal is generated directly into SRAM. xRingbufferSend holds a
+    // critical section during memcpy, so PSRAM latency there can block the
+    // USB host task. Keep the scratch buffer off the worker's PSRAM stack
+    // and reuse it without allocating.
     let mut sram_buf = PLAYBACK_STREAM_BUF
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut stream_error = None;
+    let feeding = AtPriority::new(FEED_PRIORITY);
     loop {
-        let gen_started_us = rattle.then(usb_audio::server_time_us);
+        let gen_started_us = usb_audio::server_time_us();
         let len = fill(&mut sram_buf[..chunk_bytes]);
-        if let Some(started) = gen_started_us {
-            gen_time_us += usb_audio::server_time_us() - started;
-        }
         if len == 0 {
             break;
         }
         let write_started_us = usb_audio::server_time_us();
+        gen_time_us += write_started_us - gen_started_us;
         if let Err(err) = device.write(&sram_buf[..len], 250) {
             warn!("playback stream failed: {err}");
             stream_error = Some(err.to_string());
@@ -156,12 +148,14 @@ pub(super) fn stream_playback(
             );
         }
     }
+    drop(feeding);
     drop(sram_buf);
-    let underrun_bytes = device.underrun_bytes().unwrap_or(0);
+    let underrun_bytes = device.underrun_bytes();
 
     if stream_error.is_none() {
         wait_for_queued_audio_to_play(&device, format.sample_rate as usize * format.frame_bytes);
     }
+    let missed_ms = device.missed_ms();
     let stream_connected = device.is_connected();
     let (stream_errors, transfer_errors) = device.error_counts();
     let mut run_error = match stream_error {
@@ -183,11 +177,15 @@ pub(super) fn stream_playback(
         None if underrun_bytes > 0 => Some(format!(
             "playback ran out of audio: {underrun_bytes} bytes of silence were inserted"
         )),
+        None if missed_ms > 0 => Some(format!(
+            "playback has a gap: the board was too busy to send up to {missed_ms} ms of audio in time"
+        )),
         None => None,
     };
     log_audio_feedback_if_connected(&device, "playback");
     let stop_started_us = usb_audio::server_time_us();
-    let mut stopped = stop_audio_stream_if_connected(&device, "playback");
+    let stop_result = stop_audio_stream_if_connected(&device, "playback");
+    let mut stopped = stop_result.is_ok();
     let stop_finished_us = usb_audio::server_time_us();
     drop(device);
     if rattle {
@@ -195,16 +193,20 @@ pub(super) fn stream_playback(
         // restoration keeps the overall session busy for longer.
         audio_state.mark_rattle_audio_ended();
     }
-    if !stopped {
+    if let Err(first_step) = stop_result {
         // A stream left running makes the next start fail with
         // "stream already active"; close and reopen the interface
         // (close stops the stream) before releasing playback.
-        let recovered = refresh_audio_device_for_playback(
-            audio_state,
-            audio_device,
-            "playback stop failure recovery",
-        )
-        .or_else(|err| {
+        let reopened = if first_step == AudioRecoveryStep::RecycleRootPort {
+            Err("the USB controller lost the audio channel".to_string())
+        } else {
+            refresh_audio_device_for_playback(
+                audio_state,
+                audio_device,
+                "playback stop failure recovery",
+            )
+        };
+        let recovered = reopened.or_else(|err| {
             // A close stuck behind a hung device blocks every later
             // open; only a disconnect clears it.
             warn!("{err}; recycling the USB root port");
@@ -259,71 +261,6 @@ pub(super) fn stream_playback(
     }
 }
 
-/// Pre-generate the whole /play signal in PSRAM; returns PCM and generation ms.
-pub(super) fn pregenerate_playback_pcm(
-    plan: &PlaybackPlan,
-    total_bytes: usize,
-    audio_state: &usb_audio::SharedAudioState,
-) -> Result<(Vec<u8>, i64), String> {
-    // ESP32 float math (sin/cos/ln) is too slow to keep up with real-time
-    // 48 kHz playback, so we generate everything upfront into PSRAM
-    // (~1.8 MB for a 9.5 s sweep) and then just blast bytes to the ring
-    // buffer during playback.
-    info!(
-        "pre-generating {} samples ({} bytes) at {} Hz {}-bit",
-        plan.offsets().total_samples,
-        total_bytes,
-        plan.request.sample_rate,
-        plan.request.bit_depth.bits()
-    );
-    let gen_started_us = usb_audio::server_time_us();
-    // The size cap does not guarantee a contiguous block on a fragmented
-    // PSRAM heap; an infallible allocation would abort the firmware.
-    let mut pcm_data = Vec::new();
-    pcm_data
-        .try_reserve_exact(total_bytes)
-        .map_err(|_| format!("not enough memory for {total_bytes} bytes of playback audio"))?;
-    pcm_data.resize(total_bytes, 0u8);
-    let mut generator = Box::new(plan.generator());
-    let mut offset = 0;
-    // Generate in 10ms slices so fill_pcm_bytes returns after each chunk
-    // instead of consuming the entire remaining buffer in one call.
-    // Without this, IDLE starves for the full pre-gen duration (~11s),
-    // triggering the task watchdog. yield_now() only yields to equal/
-    // higher priority tasks so IDLE never runs — sleep(10ms) crosses a
-    // FreeRTOS tick boundary and calls vTaskDelay, letting IDLE reset
-    // the watchdog.
-    const PREGEN_YIELD_INTERVAL_CHUNKS: u32 = 10;
-    const PREGEN_YIELD_DURATION_MS: u64 = 10;
-    let gen_chunk_bytes = (plan.request.sample_rate as usize / 100) * plan.layout().frame_bytes();
-    let mut yield_counter = 0u32;
-    while !generator.is_finished() && offset < pcm_data.len() {
-        let end = (offset + gen_chunk_bytes).min(pcm_data.len());
-        let written = generator.fill_pcm_bytes(&mut pcm_data[offset..end]);
-        if written == 0 {
-            break;
-        }
-        offset += written;
-        yield_counter += 1;
-        if yield_counter.is_multiple_of(PREGEN_YIELD_INTERVAL_CHUNKS) {
-            if audio_state.playback_stop_requested() {
-                return Err(STOPPED_BEFORE_START.into());
-            }
-            // 10ms minimum to cross one FreeRTOS tick boundary and
-            // actually call vTaskDelay — sub-tick sleeps busy-wait.
-            std::thread::sleep(std::time::Duration::from_millis(PREGEN_YIELD_DURATION_MS));
-        }
-    }
-    pcm_data.truncate(offset);
-    let gen_elapsed_ms = (usb_audio::server_time_us() - gen_started_us) / 1000;
-    info!(
-        "pre-generation complete: {} bytes in {} ms",
-        pcm_data.len(),
-        gen_elapsed_ms
-    );
-    Ok((pcm_data, gen_elapsed_ms))
-}
-
 /// Recovery for a failed stream start, from least to most disruptive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum AudioRecoveryStep {
@@ -334,6 +271,9 @@ pub(super) enum AudioRecoveryStep {
 
 impl AudioRecoveryStep {
     pub(super) fn for_error(err: &usb_audio::UsbAudioError) -> &'static [Self] {
+        if matches!(err, usb_audio::UsbAudioError::NoStartTime) {
+            return &[Self::RecycleRootPort];
+        }
         match err.esp_code() {
             // The driver could not allocate stream resources; a fresh
             // interface or driver usually frees them.
@@ -361,7 +301,7 @@ impl AudioRecoveryStep {
                 if code == esp_idf_sys::ESP_ERR_INVALID_STATE as esp_idf_sys::esp_err_t
                     && err.driver_call() == Some("uac2_host_device_start") =>
             {
-                &[Self::ReopenInterface]
+                &[Self::ReopenInterface, Self::RecycleRootPort]
             }
             _ => &[],
         }
@@ -399,7 +339,7 @@ pub(super) fn start_playback_with_recovery(
             "playback start needs USB audio",
         )?);
     }
-    let mut result = start_playback_pregenerated(
+    let mut result = start_playback(
         audio_device
             .as_ref()
             .expect("playback thread should hold an audio device"),
@@ -445,7 +385,7 @@ pub(super) fn start_playback_with_recovery(
                     *audio_device = Some(device);
                     return Err(STOPPED_BEFORE_START.into());
                 }
-                let start = start_playback_pregenerated(&device, format, prefill);
+                let start = start_playback(&device, format, prefill);
                 if let Err(retry_err) = &start {
                     history.push(format!("after {}: {retry_err}", step.reason()));
                 }
@@ -470,7 +410,8 @@ pub(super) fn wait_for_queued_audio_to_play(
     byte_rate: usize,
 ) {
     const POLL: Duration = Duration::from_millis(20);
-    let deadline = Instant::now() + usb_audio::tx_drain_time(byte_rate);
+    let deadline =
+        Instant::now() + usb_audio::tx_drain_time(byte_rate) + usb_audio::GAP_REPORT_DELAY;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || !audio_device.is_connected() {
@@ -480,17 +421,19 @@ pub(super) fn wait_for_queued_audio_to_play(
     }
 }
 
-/// Poll for the driver's first-URB timestamp. Returns 0 if the stream
-/// stopped or the device went away before one was reported.
-pub(super) fn wait_for_stream_start_time(audio_device: &usb_audio::Uac2Device) -> i64 {
-    for _ in 0..20 {
-        let started_at_us = audio_device.start_time_us();
-        if started_at_us != 0 || !audio_device.is_connected() {
-            return started_at_us;
+pub(super) fn wait_for_audio_start_time(audio_device: &usb_audio::Uac2Device) -> i64 {
+    const LIMIT: Duration = Duration::from_millis(200);
+    const POLL: Duration = Duration::from_millis(10);
+    const SETTLE: Duration = Duration::from_millis(20);
+    let deadline = Instant::now() + LIMIT;
+    while audio_device.audio_start_time_us() == 0 {
+        if !audio_device.is_connected() || Instant::now() >= deadline {
+            return 0;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(POLL);
     }
-    audio_device.start_time_us()
+    std::thread::sleep(SETTLE);
+    audio_device.audio_start_time_us()
 }
 
 pub(super) fn log_audio_feedback_if_connected(audio_device: &usb_audio::Uac2Device, context: &str) {
@@ -513,24 +456,24 @@ pub(super) fn log_audio_feedback_if_connected(audio_device: &usb_audio::Uac2Devi
 pub(super) fn stop_audio_stream_if_connected(
     audio_device: &usb_audio::Uac2Device,
     context: &str,
-) -> bool {
+) -> Result<(), AudioRecoveryStep> {
     if audio_device.is_closed_or_gone() {
-        return true;
+        return Ok(());
     }
     if !audio_device.is_connected() {
         // A queued/failed close also clears is_connected. Wait for actual
         // close completion instead of treating that as a physical unplug.
         warn!("{context}: UAC2 close is pending; stream stop is unconfirmed");
-        return false;
+        return Err(AudioRecoveryStep::ReopenInterface);
     }
 
-    match audio_device.stop_stream() {
-        Ok(()) => true,
-        Err(err) => {
-            warn!("UAC2 stop failed after {context}: {err}");
-            false
-        }
-    }
+    audio_device.stop_stream().map_err(|err| {
+        warn!("UAC2 stop failed after {context}: {err}");
+        AudioRecoveryStep::for_error(&err)
+            .first()
+            .copied()
+            .unwrap_or(AudioRecoveryStep::ReopenInterface)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -548,7 +491,7 @@ pub(super) struct PlaybackStart {
     pub(super) first_write_return_us: i64,
 }
 
-pub(super) fn start_playback_pregenerated(
+pub(super) fn start_playback(
     audio_device: &usb_audio::Uac2Device,
     format: StreamFormat,
     prefill: &mut impl FnMut(usize, &mut [u8]) -> usize,
@@ -557,6 +500,7 @@ pub(super) fn start_playback_pregenerated(
 
     usb_audio::reset_tx_need_data_count();
     audio_device.start_stream(format.sample_rate, format.bit_depth)?;
+    let _feeding = AtPriority::new(FEED_PRIORITY);
 
     // Stream in ~2 ms chunks (96 frames at 48 kHz), matching the cadence
     // used by the standalone UAC2 playback harness when it sounds clean.
@@ -601,11 +545,14 @@ pub(super) fn start_playback_pregenerated(
 
     // startedAtUs is the client's alignment anchor; a substitute clock
     // reading would silently misalign the whole capture.
-    let started_at_us = wait_for_stream_start_time(audio_device);
+    let started_at_us = wait_for_audio_start_time(audio_device);
     if started_at_us == 0 {
-        // A stream left running here is picked up by the next start, which
-        // fails with INVALID_STATE and reopens the interface.
-        stop_audio_stream_if_connected(audio_device, "playback start without start time");
+        if !audio_device.is_connected() {
+            return Err(usb_audio::UsbAudioError::Open(
+                "USB audio device disconnected during playback start".to_string(),
+            ));
+        }
+        let _ = stop_audio_stream_if_connected(audio_device, "playback start without start time");
         return Err(usb_audio::UsbAudioError::NoStartTime);
     }
 
@@ -620,27 +567,4 @@ pub(super) fn start_playback_pregenerated(
 
 pub(super) fn playback_stream_chunk_frames(sample_rate: u32) -> usize {
     ((sample_rate as usize) * PLAYBACK_STREAM_TARGET_CHUNK_MS / 1000).max(1)
-}
-
-pub(super) fn summarize_write_latencies(samples: &[i64]) -> (i64, i64, i64, i64, i64, i64) {
-    if samples.is_empty() {
-        return (0, 0, 0, 0, 0, 0);
-    }
-
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let sum: i64 = sorted.iter().sum();
-    let percentile = |n: usize| -> i64 {
-        let idx = ((sorted.len() - 1) * n) / 100;
-        sorted[idx]
-    };
-
-    (
-        sorted[0],
-        *sorted.last().unwrap_or(&0),
-        sum / sorted.len() as i64,
-        percentile(50),
-        percentile(95),
-        percentile(99),
-    )
 }

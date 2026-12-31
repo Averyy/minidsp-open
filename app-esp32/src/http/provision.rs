@@ -14,6 +14,7 @@ pub(super) fn register_setup_routes(
         let page = setup_page(
             SETUP_HTML,
             &crate::wifi::networks(),
+            crate::wifi::not_joined().as_ref(),
             crate::auth::protected(),
         );
         send_html(req, &page)

@@ -2,7 +2,7 @@ app/
 .DS_Store
 .playwright-mcp/
 target/
-# ESP32 heap-tracing profile build (see app-esp32/sdkconfig.heaptrace.defaults)
+# ESP32 debug builds (app-esp32/sdkconfig.heaptrace.defaults, sdkconfig.heapguard.defaults)
 target-heaptrace/
 .scratch/
 __pycache__/

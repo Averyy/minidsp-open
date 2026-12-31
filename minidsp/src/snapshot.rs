@@ -1,16 +1,17 @@
-use crate::client::{ClientError, MiniDspClient};
-use minidsp_protocol::commands;
+use crate::client::{ClientError, MiniDspClient, PresetWatch};
+use crate::queue::Priority;
+use minidsp_protocol::commands::{self, READ_WORDS_MAX};
 use minidsp_protocol::device::DeviceProfile;
 use minidsp_protocol::device::dsp::FirFilter;
-use minidsp_protocol::status::DeviceConfig;
-use std::collections::{HashMap, HashSet};
+use minidsp_protocol::reading;
+use minidsp_protocol::status::ConfigReadback;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use minidsp_protocol::snapshot::*;
 
 const CAPTURE_ATTEMPTS: u32 = 2;
-const FIR_READ_CHUNK: usize = 14;
 
 impl MiniDspClient {
     /// Read a snapshot of every preset. Fails if the preset changed or the
@@ -32,7 +33,9 @@ impl MiniDspClient {
 
     async fn capture_snapshot_once(&self) -> Result<DeviceSnapshot, ClientError> {
         self.refresh_modification_tokens().await?;
-        let active_config = self.read_device_config().await?;
+        let mut stored = self.stored_presets().await?;
+        let are_stored = !stored.is_empty();
+        let (active_config, contents) = self.read_device(reading::preset_settings).await?;
         let profile = self.profile();
         let info = self.device_info();
         let shadow_state = self.export_shadow_state().await;
@@ -59,7 +62,11 @@ impl MiniDspClient {
         let mut presets = Vec::with_capacity(profile.presets as usize);
         for slot in 0..profile.presets {
             let token = token_map.get(&slot).copied();
-            let source = if invalidated.contains(&slot) {
+            let source = if self.unfinished().is_in_pieces(slot) {
+                PresetSource::unavailable("a program hasn't finished writing this preset")
+            } else if let Some(contents) = stored.remove(&slot) {
+                PresetSource::from_live(profile, contents, Vec::new())
+            } else if invalidated.contains(&slot) {
                 PresetSource::unavailable(
                     "preset contents changed or reload outcome is uncertain; cached/token-derived source is not trusted",
                 )
@@ -81,14 +88,14 @@ impl MiniDspClient {
                         "preset {slot} is marked trusted but no controller snapshot is cached"
                     )),
                 }
-            } else if token == Some(RECOVERY_MODIFICATION_TOKEN) {
+            } else if token.is_some_and(is_reset_token) {
                 PresetSource::from_default_image(profile)
             } else if let Some(shadow) = official.remove(&slot) {
                 PresetSource::from_official_xml(profile, shadow)
             } else if slot == active_preset {
-                let (shadow, issues) = self
-                    .live_preset_shadow(&active_config, &shadow_state.selector)
-                    .await?;
+                let shadow = self.with_live_firs(contents.clone()).await?;
+                let issues = active_config.readback.as_ref();
+                let issues = issues.map_or_else(Vec::new, ConfigReadback::issues);
                 PresetSource::from_live(profile, shadow, issues)
             } else {
                 PresetSource::unavailable(
@@ -105,15 +112,14 @@ impl MiniDspClient {
                     .to_string(),
             );
         }
-        if !trusted.is_empty() {
+        if are_stored {
+            notes.push("The presets were read from the device's own memory.".to_string());
+        } else if !trusted.is_empty() {
             notes.push(
                 "Trusted preset snapshots came from prior snapshot learn/import/restore on this controller.".to_string(),
             );
         }
-        if token_map
-            .values()
-            .any(|token| *token == RECOVERY_MODIFICATION_TOKEN)
-        {
+        if !are_stored && token_map.values().any(|&token| is_reset_token(token)) {
             notes.push(
                 "Presets carrying the recovery token were exported from the bundled default preset image."
                     .to_string(),
@@ -123,7 +129,6 @@ impl MiniDspClient {
         self.get_master_status().await?;
 
         Ok(DeviceSnapshot::assemble(
-            profile,
             SnapshotTool {
                 name: "minidsp-open".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -152,40 +157,31 @@ impl MiniDspClient {
         ))
     }
 
-    /// The active preset as the device reports it, and what couldn't be read.
-    async fn live_preset_shadow(
-        &self,
-        config: &DeviceConfig,
-        known_selectors: &HashMap<u16, u16>,
-    ) -> Result<(PresetShadowState, Vec<String>), ClientError> {
-        let profile = self.profile();
-        let mut issues = match &config.readback {
-            Some(report) => report.issues(),
-            None => vec!["config readback provenance missing".into()],
-        };
-        let mut shadow = shadow_from_device_config(profile, config);
-        for (path, addr) in selectors_missing_from_config(profile) {
-            if profile.has_unreliable_selector_readback
-                && let Some(&value) = known_selectors.get(&addr)
-            {
-                shadow.selector.insert(addr, value);
-                continue;
-            }
-            match self.read_param_words(addr, 1).await {
-                Ok(words) if !words.is_empty() => {
-                    let value = u16::try_from(words[0]).unwrap_or(u16::MAX);
-                    shadow.selector.insert(addr, value);
-                }
-                Ok(_) => issues.push(format!("{path}: empty read")),
-                Err(err) => issues.push(format!("{path}: {err}")),
-            }
+    /// The presets as the device has them stored; none if they can't be read.
+    async fn stored_presets(&self) -> Result<HashMap<u8, PresetShadowState>, ClientError> {
+        let mut presets = HashMap::new();
+        for slot in 0..self.profile().presets {
+            let _transition = self.state_transition_lock.lock().await;
+            presets.extend(
+                self.read_stored_preset(slot, true)
+                    .await?
+                    .map(|preset| (slot, preset)),
+            );
         }
-        for fir in snapshot_addresses(profile).fir {
+        Ok(presets)
+    }
+
+    /// `shadow` with the coefficients of its FIR filters, read from the device.
+    async fn with_live_firs(
+        &self,
+        mut shadow: PresetShadowState,
+    ) -> Result<PresetShadowState, ClientError> {
+        for fir in snapshot_addresses(self.profile()).fir {
             if let Some(coefficients) = self.read_live_fir(&shadow, fir).await? {
                 shadow.fir_blocks.insert(fir.data_start, coefficients);
             }
         }
-        Ok((shadow, issues))
+        Ok(shadow)
     }
 
     async fn read_live_fir(
@@ -201,7 +197,7 @@ impl MiniDspClient {
         let mut coefficients = Vec::with_capacity(taps);
         while coefficients.len() < taps {
             let addr = fir.data_start + coefficients.len() as u16;
-            let chunk = (taps - coefficients.len()).min(FIR_READ_CHUNK);
+            let chunk = (taps - coefficients.len()).min(usize::from(READ_WORDS_MAX));
             let values = self.read_floats(addr, chunk as u8).await?;
             if values.len() != chunk {
                 return Err(ClientError::Protocol(format!(
@@ -214,24 +210,34 @@ impl MiniDspClient {
         Ok(Some(coefficients))
     }
 
-    /// Visit every preset and keep what the device reports. Only a complete
-    /// read from a device with reliable readback becomes trusted, and an
-    /// unreliable one never replaces a trusted preset.
+    /// Load every preset and keep what the device reports, unless its stored
+    /// presets can be read. Only a complete read becomes trusted, and an incomplete
+    /// one never replaces a trusted preset.
     pub async fn learn_device_snapshot(&self) -> Result<DeviceSnapshot, ClientError> {
         self.refuse_while_measuring(|_| true).await?;
+        if self.reads_stored_presets().await? {
+            return self.capture_device_snapshot().await;
+        }
         let original_preset = self.get_master_status().await?.preset;
         self.refresh_modification_tokens().await?;
+        for slot in 0..self.profile().presets {
+            self.refuse_to_load(slot).await?;
+        }
 
         let learn_result = async {
             for slot in 0..self.profile().presets {
-                self.set_config(slot).await?;
-                let config = self.read_device_config().await?;
+                self.set_config_with_mode(slot, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)
+                    .await?;
+                let watch = self.watch_reads(slot).await?;
+                let (config, contents) = self.read_device(reading::preset_settings).await?;
                 let state = self.export_shadow_state().await;
-                let (shadow, issues) = self.live_preset_shadow(&config, &state.selector).await?;
+                let shadow = self.with_live_firs(contents).await?;
+                watch.unbroken().await?;
+                watch.confirm().await?;
+                let issues = config.readback.unwrap_or_default().issues();
                 let source = PresetSource::from_live(self.profile(), shadow.clone(), issues);
-                let trust_live = state.preset_tokens.contains_key(&slot)
-                    && !self.profile().has_unreliable_selector_readback
-                    && source.issues.is_empty();
+                let trust_live =
+                    state.preset_tokens.contains_key(&slot) && source.issues.is_empty();
                 if trust_live {
                     self.store_preset_shadow_snapshot(slot, shadow).await;
                     self.mark_snapshot_trusted(slot).await;
@@ -258,12 +264,10 @@ impl MiniDspClient {
     /// stays muted.
     ///
     /// Checked against the device afterwards: preset, source, volume, mute,
-    /// the Dirac switch, the modification tokens, and on profiles with
-    /// reliable readback the active preset's values. Not checked: filter
-    /// bypass switches and FIR coefficients, the presets that aren't active,
-    /// and on a 2x4 HD (and other profiles with
-    /// `has_unreliable_selector_readback`) any preset value. There only the
-    /// acknowledgement of each write vouches for it.
+    /// the Dirac switch, the modification tokens, and every setting of every
+    /// preset. On a model whose stored presets can't be read, only what the
+    /// device reports of the active one; see [`minidsp_protocol::reading`].
+    /// There only the acknowledgement of each write vouches for the rest.
     pub async fn restore_device_snapshot(
         &self,
         snapshot: &DeviceSnapshot,
@@ -274,17 +278,43 @@ impl MiniDspClient {
             dsp_version: self.dsp_version(),
         };
         validate(self.profile(), &target, snapshot)?;
+        let master = MasterSettings::of(self.profile(), &snapshot.master)?;
+        let mut presets = snapshot.presets.clone();
+        presets.sort_by_key(|preset| preset.slot);
+        let slots: Vec<u8> = presets.iter().map(|preset| preset.slot).collect();
+        self.refuse_while_program_sends()?;
+        self.prepare_presets(&slots).await?;
+        self.write_presets(&presets, &master, "snapshot restore")
+            .await
+    }
 
+    /// Copy the active preset to all others, setting by setting.
+    pub(crate) async fn copy_active_preset(&self) -> Result<(), ClientError> {
+        self.refuse_while_measuring(|_| true).await?;
+        let active = self.get_master_status().await?.preset;
+        let others: Vec<u8> = (0..self.profile().presets)
+            .filter(|&preset| preset != active)
+            .collect();
+        self.prepare_presets(&others).await?;
+        let backup = self.capture_device_snapshot().await?;
+        let (copies, master) = backup.copies_of_active_preset()?;
+        self.write_presets(&copies, &master, "preset copy").await
+    }
+
+    async fn write_presets(
+        &self,
+        presets: &[PresetSnapshot],
+        master: &MasterSettings,
+        what: &str,
+    ) -> Result<(), ClientError> {
         self.set_mute(true).await?;
         let result = async {
-            let mut presets: Vec<&PresetSnapshot> = snapshot.presets.iter().collect();
-            presets.sort_by_key(|preset| preset.slot);
             for preset in presets {
                 self.restore_preset_snapshot(preset).await?;
             }
-            self.restore_master_state(&snapshot.master).await?;
-            self.verify_restore(snapshot).await?;
-            if !snapshot.master.mute {
+            self.restore_master_state(master).await?;
+            self.verify_restore(presets, master).await?;
+            if !master.mute {
                 self.set_mute(false).await?;
             }
             Ok::<(), ClientError>(())
@@ -294,12 +324,13 @@ impl MiniDspClient {
         match result {
             Ok(()) => Ok(()),
             Err(err) => {
-                if let Err(mute_err) = self.set_mute(true).await {
-                    tracing::warn!("failed to mute after a failed restore: {mute_err}");
-                }
-                Err(ClientError::Protocol(format!(
-                    "snapshot restore failed, the device stays muted: {err}"
-                )))
+                let outcome = match self.set_mute(true).await {
+                    Ok(()) => format!("{what} failed, the device stays muted"),
+                    Err(mute) => {
+                        format!("{what} failed, and the device could not be muted ({mute})")
+                    }
+                };
+                Err(ClientError::Stopped(outcome, err.into()))
             }
         }
     }
@@ -309,7 +340,7 @@ impl MiniDspClient {
         preset: &PresetSnapshot,
     ) -> Result<(), ClientError> {
         let _state_transition_guard = self.state_transition_lock.lock().await;
-        let shadow = preset.shadow.as_ref().ok_or_else(|| {
+        let shadow = restored_shadow(self.profile(), preset).ok_or_else(|| {
             ClientError::Protocol(format!(
                 "preset {} has no restorable shadow payload",
                 preset.slot
@@ -322,152 +353,133 @@ impl MiniDspClient {
         self.queue().invalidate_snapshot_context();
         self.set_config_with_mode_locked(preset.slot, commands::PRESET_CHANGE_WITHOUT_RESET)
             .await?;
+        self.renew_token_of(preset.slot).await?;
         self.revoke_snapshot_trust(preset.slot).await;
         if let Err(err) = self.write_preset_contents(preset).await {
-            // The last writes may have reached any preset.
-            self.revoke_all_snapshot_trust().await;
+            if !matches!(err, ClientError::Protocol(_)) {
+                self.revoke_all_snapshot_trust().await;
+            }
             return Err(err);
         }
         self.end_measurement_if(|slot| slot == preset.slot).await;
-        if let Some(token) = preset.token.as_deref() {
-            self.write_preset_token_exact(preset.slot, parse_hex_token(token)?)
-                .await?;
+        if let Some(token) = restored_token(self.profile(), preset)? {
+            self.write_preset_token_exact(preset.slot, token).await?;
         }
-        let mut stored_shadow = shadow.clone();
-        stored_shadow.fir_blocks = preset
-            .fir_blocks
-            .iter()
-            .map(|block| (block.data_start, block.coefficients.clone()))
-            .collect();
-        self.store_preset_shadow_snapshot(preset.slot, stored_shadow)
-            .await;
+        self.store_preset_shadow_snapshot(preset.slot, shadow).await;
         self.mark_snapshot_trusted(preset.slot).await;
         Ok(())
     }
 
-    /// Fails if the device leaves the preset meanwhile, as it does when
-    /// someone uses its remote.
     async fn write_preset_contents(&self, preset: &PresetSnapshot) -> Result<(), ClientError> {
-        let left = || {
-            ClientError::Protocol(format!(
-                "the device left preset {} while it was being restored",
-                preset.slot
-            ))
-        };
-        let epoch = self.queue().volatile_epoch();
-        for op in restore_plan(self.profile(), preset) {
-            self.apply_restore_op(op).await?;
-            if self.queue().volatile_epoch() != epoch {
-                return Err(left());
+        let mut watch = self.watch_preset_locked(Some(preset.slot)).await?;
+        let stored = self.read_stored_preset(preset.slot, true).await?;
+        for op in restore_plan(self.profile(), preset, stored.as_ref()) {
+            if let Err(err) = self.apply_restore_op(&mut watch, op).await {
+                return Err(watch.reason_for(err).await);
             }
+            watch.unbroken().await?;
         }
-        let active = self.get_master_status().await?.preset;
-        if active != preset.slot || self.queue().volatile_epoch() != epoch {
-            return Err(left());
-        }
-        Ok(())
+        watch.confirm().await
     }
 
-    async fn apply_restore_op(&self, op: RestoreOp<'_>) -> Result<(), ClientError> {
+    async fn apply_restore_op(
+        &self,
+        watch: &mut PresetWatch<'_>,
+        op: RestoreOp<'_>,
+    ) -> Result<(), ClientError> {
         match op {
-            RestoreOp::Gain { addr, db } => self.set_channel_gain_persisted(addr, db).await,
+            RestoreOp::Gain { addr, db } => self.set_channel_gain(addr, db, true).await,
             RestoreOp::Delay { addr, samples } => {
-                self.set_channel_delay_samples_persisted(addr, samples)
-                    .await
+                self.set_channel_delay_samples(addr, samples, true).await
             }
             RestoreOp::Polarity { addr, inverted } => self.set_invert(addr, inverted).await,
             RestoreOp::Biquad { addr, coeffs } => self.write_biquad(addr, &coeffs).await,
             RestoreOp::FilterBypass { addr, bypass } => self.bypass_filter(addr, bypass).await,
-            RestoreOp::FirLoad { fir, coeffs } => {
-                self.load_fir_coefficients_locked(fir, coeffs).await
-            }
-            RestoreOp::FirClear { addr } => {
-                if self.profile().has_unreliable_selector_readback {
-                    self.write_dsp_int(addr, 0, "set fir tap count").await
-                } else {
-                    self.write_dsp_int_verified(addr, 0, "set fir tap count")
-                        .await
-                }
-            }
+            RestoreOp::FirLoad { fir, coeffs } => watch.load_fir_coefficients(fir, coeffs).await,
             RestoreOp::StatusBypass { addr, bypass } => self.set_status_bypass(addr, bypass).await,
-            RestoreOp::Param { addr, value } => {
-                self.write_dsp_verified(addr, value, true, "compressor")
-                    .await
-            }
-            RestoreOp::Route {
-                input,
-                output,
-                enabled,
-                ..
-            } => self.set_routing_enabled(input, output, enabled).await,
+            RestoreOp::Param { addr, value } => self.set_compressor_value(addr, value).await,
+            RestoreOp::Route { addr, enabled } => self.set_route_enabled(addr, enabled, true).await,
             RestoreOp::Mute { addr, muted } => self.set_channel_mute(addr, muted).await,
         }
     }
 
-    async fn restore_master_state(&self, master: &SnapshotMasterState) -> Result<(), ClientError> {
-        self.set_config_with_mode(master.active_preset, commands::PRESET_CHANGE_WITHOUT_RESET)
+    async fn restore_master_state(&self, master: &MasterSettings) -> Result<(), ClientError> {
+        self.set_config_with_mode(master.preset, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)
             .await?;
-        self.set_source(source_index(self.profile(), &master.source)?)
-            .await?;
-        self.set_volume_db(master.volume).await?;
+        if let Some(source) = master.source {
+            self.set_source(source).await?;
+        }
+        if let Some(volume) = master.volume {
+            self.set_volume_db(volume).await?;
+        }
         if let Some(dirac) = master.dirac {
             self.set_dirac_bypass(!dirac).await?;
         }
         Ok(())
     }
 
-    /// Compare what the device reports with `snapshot`, with the master mute
+    /// Compare what the device reports with what was written, with the master mute
     /// still on.
-    async fn verify_restore(&self, snapshot: &DeviceSnapshot) -> Result<(), ClientError> {
-        let wanted = &snapshot.master;
+    async fn verify_restore(
+        &self,
+        presets: &[PresetSnapshot],
+        wanted: &MasterSettings,
+    ) -> Result<(), ClientError> {
         let mut mismatches = Vec::new();
         let master = self.get_master_status().await?;
-        if master.preset != wanted.active_preset {
+        if master.preset != wanted.preset {
             mismatches.push("active preset".to_string());
         }
-        if master.source != source_index(self.profile(), &wanted.source)? {
+        if wanted.source.is_some_and(|source| source != master.source) {
             mismatches.push("source".to_string());
         }
         // The maximum volume, here or behind a bridge, may make it quieter.
-        let volume = minidsp_protocol::settings::volume_to_raw(wanted.volume).unwrap_or(u8::MAX);
-        let volume = self.volume_settings().read().await.clamp_raw(volume);
-        let bridged = !self.transport_url().starts_with("usb:");
-        if master.volume != volume && !(bridged && master.volume > volume) {
-            mismatches.push("volume".to_string());
+        if let Some(volume) = wanted.volume {
+            let volume = minidsp_protocol::settings::volume_to_raw(volume).unwrap_or(u8::MAX);
+            let volume = self.volume_settings().read().await.clamp_raw(volume);
+            let bridged = !self.transport_url().starts_with("usb:");
+            if master.volume != volume && !(bridged && master.volume > volume) {
+                mismatches.push("volume".to_string());
+            }
         }
         if !master.is_muted() {
             mismatches.push("master mute".to_string());
         }
-        if let Some(dirac) = wanted.dirac {
-            let bypass = self.read_flash_full_addr(0xFFE0, 1).await?;
-            if bypass.first().map(|&value| value == 0) != Some(dirac) {
-                mismatches.push("dirac".to_string());
-            }
+        if self.is_silent().await? {
+            mismatches.push("the signal processor doesn't run".to_string());
+        }
+        if wanted.dirac.is_some() && self.dirac_enabled(Priority::Normal).await? != wanted.dirac {
+            mismatches.push("dirac".to_string());
         }
         self.refresh_modification_tokens().await?;
         let tokens = self.export_shadow_state().await.preset_tokens;
-        for preset in &snapshot.presets {
-            let token = tokens.get(&preset.slot).map(|&token| hex_token(token));
-            if token != preset.token.as_ref().map(|t| t.to_ascii_lowercase()) {
-                mismatches.push(format!("preset {} token", preset.slot));
+        for preset in presets {
+            let slot = preset.slot;
+            if let Some(token) = restored_token(self.profile(), preset)?
+                && tokens.get(&slot) != Some(&token)
+            {
+                mismatches.push(format!("preset {slot} token"));
+            }
+            if let Some(found) = self.read_stored_preset(slot, true).await?
+                && let Some(wanted) = restored_shadow(self.profile(), preset)
+            {
+                let differences = reading::differences(self.profile(), &wanted, &found);
+                mismatches.extend(
+                    differences
+                        .iter()
+                        .map(|path| format!("preset {slot} {path}")),
+                );
             }
         }
-        if !self.profile().has_unreliable_selector_readback
-            && let Some(preset) = snapshot.preset_by_slot(wanted.active_preset)
-        {
-            for op in restore_plan(self.profile(), preset) {
-                if let Some((addr, count)) = op.readback()
-                    && !op.matches(&self.read_param_words(addr, count).await?)
-                {
-                    mismatches.push(format!("value at {addr}"));
-                }
-            }
-        }
+        let reading = self
+            .read_settings(reading::preset_settings(self.profile()), false)
+            .await;
+        mismatches.extend(reading.differences());
         if mismatches.is_empty() {
             Ok(())
         } else {
             Err(ClientError::Protocol(format!(
-                "post-restore verification failed: {}",
+                "verification failed: {}",
                 mismatches.join("; ")
             )))
         }
@@ -507,7 +519,7 @@ pub fn load_official_presets(
         return HashMap::new();
     };
 
-    let (selector_addrs, scalar_addrs) = official_xml_shadow_addrs(profile);
+    let addresses = snapshot_addresses(profile);
     let mut xml_files = Vec::new();
     collect_setting_xml_files(&root, &mut xml_files);
 
@@ -530,7 +542,7 @@ pub fn load_official_presets(
             continue;
         };
         let Some((timestamp, parsed)) =
-            parse_official_setting_xml(&path, &selector_addrs, &scalar_addrs, profile.dsp_version)
+            parse_official_setting_xml(&path, &addresses, profile.dsp_version)
         else {
             continue;
         };
@@ -623,69 +635,9 @@ fn official_setting_slot(path: &Path) -> Option<u8> {
     digits.checked_sub(1)
 }
 
-fn official_xml_shadow_addrs(profile: &DeviceProfile) -> (HashSet<u16>, HashSet<u16>) {
-    let mut selector = HashSet::new();
-    let mut scalar = HashSet::new();
-    let Some(table) = profile.dsp_table else {
-        return (selector, scalar);
-    };
-
-    for input in table.inputs {
-        if let Some(mute) = input.mute {
-            selector.insert(mute);
-        }
-        if let Some(gain) = input.gain {
-            scalar.insert(gain);
-        }
-        if let Some(polarity) = input.polarity {
-            selector.insert(polarity);
-        }
-        if let Some(fir) = input.fir {
-            selector.insert(fir.bypass);
-            selector.insert(fir.taps_count);
-        }
-    }
-
-    for output in table.outputs {
-        selector.insert(output.mute);
-        scalar.insert(output.gain);
-        if let Some(delay) = output.delay {
-            scalar.insert(delay);
-        }
-        if let Some(polarity) = output.polarity {
-            selector.insert(polarity);
-        }
-        if let Some(fir) = output.fir {
-            selector.insert(fir.bypass);
-            selector.insert(fir.taps_count);
-        }
-        if let Some(comp) = output.compressor {
-            selector.insert(comp.bypass);
-            scalar.insert(comp.threshold);
-            scalar.insert(comp.gain);
-            scalar.insert(comp.ratio);
-            scalar.insert(comp.knee);
-            scalar.insert(comp.attack);
-            scalar.insert(comp.release);
-        }
-    }
-
-    let routing_cells = table.routing.rows as u16 * table.routing.cols as u16;
-    for offset in 0..routing_cells {
-        selector.insert(table.routing.status_base + offset);
-        scalar.insert(table.routing.gain_base + offset);
-        if let Some(polarity_base) = table.routing.polarity_base {
-            selector.insert(polarity_base + offset);
-        }
-    }
-
-    (selector, scalar)
-}
-
 fn parse_official_setting_xml(
     path: &Path,
-    selector_addrs: &HashSet<u16>,
-    scalar_addrs: &HashSet<u16>,
+    addresses: &SnapshotAddresses,
     expected_dsp_version: u8,
 ) -> Option<(u32, PresetShadowState)> {
     let content = fs::read_to_string(path).ok()?;
@@ -723,9 +675,9 @@ fn parse_official_setting_xml(
         if line.starts_with("<item ") {
             let addr = extract_item_addr(line)?;
             current_addr = Some(addr);
-            current_bucket = if selector_addrs.contains(&addr) {
+            current_bucket = if addresses.selector.contains(&addr) {
                 Bucket::Selector
-            } else if scalar_addrs.contains(&addr) {
+            } else if addresses.scalar.contains(&addr) {
                 Bucket::Scalar
             } else {
                 Bucket::Ignore
@@ -876,10 +828,9 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/official-setting-2x4hd-factory-reset.xml");
         let profile = probe::identify(10, 100);
-        let (selector_addrs, scalar_addrs) = official_xml_shadow_addrs(&profile);
+        let addresses = snapshot_addresses(&profile);
         let (timestamp, parsed) =
-            parse_official_setting_xml(&path, &selector_addrs, &scalar_addrs, 100)
-                .expect("parse xml");
+            parse_official_setting_xml(&path, &addresses, 100).expect("parse xml");
 
         assert_eq!(timestamp, 0xfacc_93dd);
         assert_eq!(parsed.selector.get(&6), Some(&2));

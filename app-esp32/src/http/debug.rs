@@ -33,14 +33,37 @@ pub(super) fn register_debug_routes(
     // POST /debug/usb/reset-bus — power-cycle the root port as a stalled
     // HID write does, to check the recovery without waiting for a stall
     {
+        let st = state.clone();
         let audio = audio_state.clone();
         server.fn_handler("/debug/usb/reset-bus", Method::Post, move |req| {
             let req = match reject_hid_during_playback(req, &audio)? {
                 Some(req) => req,
                 None => return Ok(()),
             };
+            let dev = get_device(&st);
+            let operation = dev.as_deref().map(try_begin_operation_or_busy);
+            if let Some(Err(message)) = &operation {
+                return send_error(req, 409, message);
+            }
             match crate::usb_hid::reset_bus_global("debug request") {
                 Ok(()) => send_json(req, 200, r#"{"status":"reset"}"#),
+                Err(e) => send_usb_error(req, &e),
+            }
+        })?;
+    }
+
+    {
+        let st = state.clone();
+        server.fn_handler("/debug/usb/restart-minidsp", Method::Post, move |req| {
+            if get_device(&st).is_some() {
+                return send_error(
+                    req,
+                    409,
+                    "the MiniDSP answers; use POST /devices/0/reboot to restart it",
+                );
+            }
+            match crate::usb_hid::request_device_restart() {
+                Ok(()) => send_json(req, 202, r#"{"status":"restarting"}"#),
                 Err(e) => send_usb_error(req, &e),
             }
         })?;
@@ -54,7 +77,7 @@ pub(super) fn register_debug_routes(
             Ok(body) => body,
             Err(_) => return send_error(req, 400, "failed to read request body"),
         };
-        let after = serde_json::from_slice::<serde_json::Value>(&body)
+        let after = parse_json::<serde_json::Value>(&body)
             .ok()
             .and_then(|json| json.get("afterCommands").and_then(|n| n.as_u64()))
             .and_then(|n| u32::try_from(n).ok());
@@ -126,7 +149,7 @@ pub(super) fn register_debug_routes(
             let _op = try_device_operation_or_409!(req, dev);
 
             let body = match format {
-                Some("words") => match dev.read_dsp_words(addr, count) {
+                Some("words") => match dev.read_param_words(addr, count) {
                     Ok(values) => serde_json::to_string(&json!({
                         "addr": addr,
                         "count": count,
@@ -136,7 +159,7 @@ pub(super) fn register_debug_routes(
                     .unwrap_or_default(),
                     Err(e) => return send_usb_error(req, &e),
                 },
-                Some("floats") => match dev.read_dsp_floats(addr, count) {
+                Some("floats") => match dev.read_floats(addr, count) {
                     Ok(values) => serde_json::to_string(&json!({
                         "addr": addr,
                         "count": count,
@@ -151,7 +174,7 @@ pub(super) fn register_debug_routes(
                     // doesn't look like a plausible DSP parameter (EEPROM pages,
                     // unused addresses, etc.). Try floats first, then fall back to
                     // words so /debug/dsp can inspect any address.
-                    match dev.read_dsp_floats(addr, count) {
+                    match dev.read_floats(addr, count) {
                         Ok(values) => serde_json::to_string(&json!({
                             "addr": addr,
                             "count": count,
@@ -159,7 +182,7 @@ pub(super) fn register_debug_routes(
                             "values": values,
                         }))
                         .unwrap_or_default(),
-                        Err(_) => match dev.read_dsp_words(addr, count) {
+                        Err(_) => match dev.read_param_words(addr, count) {
                             Ok(values) => serde_json::to_string(&json!({
                                 "addr": addr,
                                 "count": count,
@@ -185,7 +208,7 @@ pub(super) fn register_debug_routes(
             Err((status, message)) => return send_error(req, status, message),
         };
 
-        let level_str = if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+        let level_str = if let Ok(json) = parse_json::<serde_json::Value>(&body) {
             json.get("level")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -260,7 +283,7 @@ pub(super) fn register_debug_routes(
                 Ok(b) => b,
                 Err((status, message)) => return send_error(req, status, message),
             };
-            let json: serde_json::Value = match serde_json::from_slice(&body) {
+            let json: serde_json::Value = match parse_json(&body) {
                 Ok(v) => v,
                 Err(_) => return send_error(req, 400, "invalid JSON"),
             };

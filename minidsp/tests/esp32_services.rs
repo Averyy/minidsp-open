@@ -5,8 +5,257 @@ mod ezbeq_contract;
 #[path = "../../app-esp32/src/service_input.rs"]
 #[allow(dead_code)]
 mod input;
+#[path = "../../app-esp32/src/known_presets.rs"]
+mod known_presets;
+#[path = "../../app-esp32/src/operation.rs"]
+mod operation;
+#[path = "../../app-esp32/src/restores.rs"]
+mod restores;
 #[path = "../../app-esp32/src/resume.rs"]
 mod resume;
+#[cfg(unix)]
+#[path = "../../app-esp32/src/tcp_bridge.rs"]
+mod tcp_bridge;
+#[path = "../../app-esp32/src/usb_schedule.rs"]
+mod usb_schedule;
+
+#[test]
+fn audio_whose_frames_have_passed_goes_out_in_the_next_frame() {
+    use usb_schedule::{Descriptor, LAST_PACKET, LIST_LEN, start_slot};
+    let transfer = |first: usize| {
+        let mut list = [Descriptor::default(); LIST_LEN];
+        for packet in 0..3 {
+            list[(first + packet) % LIST_LEN] = Descriptor {
+                status: 1 << 31 | if packet == 2 { LAST_PACKET } else { 0 } | 192,
+                buffer: packet as u32,
+            };
+        }
+        list
+    };
+    for (first, next_frame) in [(63, 64 + 63), (13, 74), (11, 12), (11, 13)] {
+        let mut list = transfer(first);
+        assert_eq!(start_slot(&mut list, first, next_frame), first);
+        assert_eq!(list, transfer(first), "{first} {next_frame}");
+    }
+    for late in 1..=40 {
+        let (mut list, next_frame) = (transfer(62), 64 + late);
+        assert_eq!(start_slot(&mut list, 62, next_frame), late % LIST_LEN);
+        assert_eq!(list[late % LIST_LEN], transfer(62)[0]);
+        assert_eq!(list[0].status, 0);
+    }
+}
+
+#[test]
+fn the_minidsp_goes_from_one_request_to_the_next() {
+    use std::time::Duration;
+
+    let lock = operation::OperationLock::default();
+    let first = lock.try_begin();
+    assert!(first.is_some() && lock.try_begin().is_none());
+    assert!(lock.begin_within(Duration::from_millis(1)).is_none());
+    std::thread::scope(|threads| {
+        let waiting: Vec<_> = (0..4)
+            .map(|_| threads.spawn(|| lock.begin_within(Duration::from_secs(3600)).is_some()))
+            .collect();
+        drop(first);
+        assert!(waiting.into_iter().all(|thread| thread.join().unwrap()));
+    });
+    assert!(lock.try_begin().is_some());
+}
+
+#[test]
+fn a_program_that_sends_a_fir_filter_gets_the_minidsp_next() {
+    use minidsp_protocol::commands::{CMD_FIR_LOAD_DATA, CMD_FIR_LOAD_START};
+    use std::time::Duration;
+
+    let (long, sender, other) = (Duration::from_secs(3600), 1, 2);
+    let lock = operation::OperationLock::default();
+    let send_packet = |quiet_for| {
+        let packet = lock.begin_for(sender, long).unwrap();
+        packet.end_awaiting(Some(sender), quiet_for);
+    };
+    send_packet(long);
+    assert!(lock.begin_within(long).is_none() && lock.begin_for(other, long).is_none());
+    let is_misplaced = |payload: &[u8]| {
+        let packet = lock.begin_for(sender, long).unwrap();
+        packet.is_misplaced(sender, payload)
+    };
+    assert!(!is_misplaced(&[CMD_FIR_LOAD_DATA]));
+    send_packet(Duration::ZERO);
+    assert!(lock.begin_for(other, long).is_some());
+    assert!(is_misplaced(&[CMD_FIR_LOAD_DATA]) && !is_misplaced(&[CMD_FIR_LOAD_START]));
+    assert!(!is_misplaced(&[CMD_FIR_LOAD_DATA]));
+    send_packet(long);
+    drop(lock.begin_for(sender, long));
+    assert!(lock.try_begin().is_some());
+    send_packet(Duration::from_millis(20));
+    assert!(lock.begin_after_programs(long).is_some());
+    send_packet(long);
+    lock.note_gone(other);
+    assert!(lock.try_begin().is_none());
+    lock.note_gone(sender);
+    assert!(lock.try_begin().is_some());
+    lock.try_begin().unwrap().end_awaiting(None, long);
+    lock.note_gone(sender);
+    assert!(lock.try_begin().is_none() && lock.begin_for(sender, long).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_quiet_bridge_client_keeps_its_place() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StopAtTheEnd<'a>(&'a AtomicBool);
+    impl Drop for StopAtTheEnd<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn ask(client: &mut TcpStream, requests: &[u8]) -> Vec<u8> {
+        for &value in requests {
+            client.write_all(&[2, value, value + 2]).unwrap();
+        }
+        let mut answers = vec![0; requests.len()];
+        client.read_exact(&mut answers).unwrap();
+        answers
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = AtomicBool::new(false);
+    let ended = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let stopped = || stop.load(Ordering::Relaxed);
+            let answer = |sent: &mut Vec<u8>, request: &[u8]| {
+                sent.push(request[0]);
+                vec![request[0] + 1]
+            };
+            let ended = |sent: &Vec<u8>| ended.lock().unwrap().push(sent.clone());
+            tcp_bridge::serve(&listener, stopped, |_| {}, answer, ended);
+        });
+        let _stop = StopAtTheEnd(&stop);
+        let connect = || TcpStream::connect(address).unwrap();
+        let mut clients: Vec<_> = (0..tcp_bridge::MAX_CLIENTS).map(|_| connect()).collect();
+        for client in &mut clients {
+            assert_eq!(ask(client, &[5]), [6]);
+        }
+        let many: Vec<u8> = (0..200).collect();
+        assert_eq!(ask(&mut clients[1], &many)[199], 200);
+        assert_eq!(ask(&mut clients[0], &[7]), [8]);
+
+        assert!(matches!(connect().read(&mut [0]), Ok(0) | Err(_)));
+        for client in &mut clients {
+            assert_eq!(ask(client, &[1]), [2]);
+        }
+        clients.pop();
+        assert_eq!(ask(&mut connect(), &[9]), [10]);
+        assert_eq!(ended.lock().unwrap()[0], [5, 1]);
+    });
+    assert_eq!(
+        ended.into_inner().unwrap().len(),
+        tcp_bridge::MAX_CLIENTS + 1
+    );
+}
+
+#[test]
+fn a_run_that_was_cut_off_puts_back_only_what_nobody_changed_since() {
+    use minidsp_protocol::eeprom::MasterStatusRaw;
+    use restores::{Restore, VolumeRestore};
+    const USB: u8 = 2;
+    let restore = Restore {
+        volume: Some(VolumeRestore {
+            session_db: -60.0,
+            previous_db: -10.0,
+        }),
+        source: Some(1),
+        mute: None,
+    };
+    let now = |volume, source| {
+        let status = MasterStatusRaw {
+            volume,
+            mute: 0,
+            preset: 0,
+            source,
+        };
+        let restore = restore.unless_changed_since(&status, Some(USB));
+        (restore.volume.is_some(), restore.source.is_some())
+    };
+    assert_eq!(now(120, USB), (true, true));
+    assert_eq!(now(90, USB), (false, true));
+    assert_eq!(now(120, 0), (true, false));
+}
+
+#[test]
+fn a_stored_preset_counts_while_its_token_does() {
+    use known_presets::{KnownPreset, forget, load, mark_unknown, save};
+    use minidsp_protocol::snapshot::RECOVERY_MODIFICATION_TOKEN as DEFAULT;
+    let root = std::env::temp_dir().join(format!("esp-presets-test-{}", std::process::id()));
+    let profile = minidsp_protocol::device::probe::identify(10, 100);
+    let tokens = |first| [(0, first), (1, DEFAULT)].into();
+    let default = load(&root, &profile, 7, &tokens([1; 4]))
+        .remove(&1)
+        .unwrap();
+    assert!(default.complete && !default.contents.selector.is_empty());
+
+    let mut changed = KnownPreset {
+        token: [1; 4],
+        ..default.clone()
+    };
+    changed.contents.scalar.insert(28, 0.1f32.to_bits());
+    save(&root, 7, 0, &changed).unwrap();
+    let known = |tokens| load(&root, &profile, 7, &tokens).remove(&0);
+    assert_eq!(known(tokens([1; 4])), Some(changed.clone()));
+    assert_eq!(known(tokens([2; 4])), None);
+    assert_eq!(known(tokens(DEFAULT)), Some(default));
+    assert_eq!(load(&root, &profile, 8, &tokens([1; 4])).get(&0), None);
+
+    changed.unconfirmed_token = Some([2; 4]);
+    save(&root, 7, 0, &changed).unwrap();
+    for either in [[1; 4], [2; 4]] {
+        assert_eq!(known(tokens(either)), Some(changed.clone()));
+    }
+    assert_eq!(known(tokens([3; 4])), None);
+
+    changed.token = DEFAULT;
+    save(&root, 7, 0, &changed).unwrap();
+    assert_eq!(known(tokens(DEFAULT)), Some(changed));
+
+    mark_unknown(&root, 7, &tokens(DEFAULT)).unwrap();
+    let after = load(&root, &profile, 7, &tokens(DEFAULT));
+    assert!(
+        after
+            .values()
+            .all(|preset| !preset.complete && preset.contents.peq.is_empty())
+    );
+    forget(&root, 7, profile.presets).unwrap();
+    let after = load(&root, &profile, 7, &tokens(DEFAULT));
+    assert!(after.len() == 2 && after.values().all(|preset| preset.complete));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn loaded_films_are_remembered_for_each_minidsp() {
+    use known_presets::{LoadedFilm, LoadedFilms, load_films, save_films};
+    let root = std::env::temp_dir().join(format!("esp-films-test-{}", std::process::id()));
+    let nothing = LoadedFilms::default();
+    assert_eq!(load_films(&root, 7), nothing);
+    let film = LoadedFilm {
+        title: "Blade Runner 2049".into(),
+        author: Some("mobe1969".into()),
+        ..Default::default()
+    };
+    let films = [None, Some(film), None, None];
+    save_films(&root, 7, &films).unwrap();
+    assert_eq!(load_films(&root, 7), films);
+    assert_eq!(load_films(&root, 8), nothing);
+    std::fs::remove_dir_all(root).unwrap();
+}
 
 #[test]
 fn ezbeq_patch_commands_apply_controls_before_entry_and_activate_last() {
@@ -48,6 +297,32 @@ fn ezbeq_patch_active_false_also_activates_but_absent_active_does_not() {
     ] {
         assert!(ezbeq_contract::slot_steps(&serde_json::json!({"active": active})).is_err());
     }
+}
+
+#[test]
+fn ezbeq_filters_use_the_inputs_and_then_the_chosen_outputs() {
+    let bands = |hw_id, dsp_version, outputs: &[usize]| {
+        let table = minidsp_protocol::device::probe::identify(hw_id, dsp_version).dsp_table;
+        let table = table.unwrap();
+        let used = ezbeq_contract::beq_bands(table, outputs);
+        for (index, channels) in used.iter().enumerate() {
+            let held = table.inputs[0].peq.len();
+            let wanted: Vec<u16> = if index < held {
+                table.inputs.iter().map(|ch| ch.peq[index].addr).collect()
+            } else {
+                let band = |&output: &usize| table.outputs[output].peq[index - held].addr;
+                outputs.iter().map(band).collect()
+            };
+            assert_eq!(*channels, wanted, "({hw_id}, {dsp_version}) band {index}");
+        }
+        used.iter().map(Vec::len).collect::<Vec<_>>()
+    };
+    assert_eq!(bands(10, 100, &[2, 3]), [2; 10]);
+    assert_eq!(bands(32, 115, &[]), [8; 10]);
+    assert_eq!(bands(10, 101, &[2, 3]), [2; 10]);
+    assert!(bands(10, 101, &[]).is_empty());
+    assert_eq!(bands(1, 50, &[1]), [4, 4, 4, 4, 4, 1, 1, 1, 1, 1]);
+    assert_eq!(bands(1, 51, &[1]), [10, 10, 10, 10, 10, 10, 1, 1, 1, 1]);
 }
 
 #[test]
@@ -229,11 +504,30 @@ fn setup_page_escapes_broadcast_network_names() {
         network("Home", -50),
         network("", -40),
     ]);
-    let page = input::setup_page(template, &found, false);
+    let page = input::setup_page(template, &found, None, false);
     assert!(!page.contains("<script>") && !page.contains("Example"));
     assert!(page.contains("value=\"&quot;&gt;&lt;script&gt;x()&lt;/script&gt;\""));
     assert_eq!(page.matches("value=\"Home\"").count(), 1);
     assert!(page.find("value=\"Home\"") < page.find("value=\"&quot;"));
+}
+
+#[test]
+fn setup_page_names_the_network_that_the_board_could_not_join() {
+    let found = ["Home", "Guest"].map(|name| input::Network {
+        name: name.into(),
+        secured: true,
+        rssi: -50,
+    });
+    let not_joined = ("Home".to_string(), input::NotJoined::Refused);
+    let page = input::setup_page(
+        r#"<p id="choose"></p>{{networks}}"#,
+        &found,
+        Some(&not_joined),
+        false,
+    );
+    assert!(page.contains("Couldn’t join “Home”. Check the password"));
+    assert!(page.contains(r#"value="Home" required checked>"#));
+    assert!(page.contains(r#"value="Guest" required>"#));
 }
 
 #[test]

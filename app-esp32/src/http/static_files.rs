@@ -1,8 +1,9 @@
 use super::*;
+use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) fn register_asset_routes(
     server: &mut EspHttpServer<'static>,
-    nvs: &EspDefaultNvsPartition,
 ) -> Result<(), esp_idf_svc::sys::EspError> {
     server.fn_handler("/ezbeq-shim.js", Method::Get, |req| {
         let prefix = if crate::auth::protected() {
@@ -20,39 +21,21 @@ pub(super) fn register_asset_routes(
         }
     })?;
 
-    // GET /database.json — same-origin browser catalogue for the hosted ezBEQ UI.
-    // Newer bundles store a gzipped metadata snapshot locally so fresh browsers
-    // do not depend on the upstream site being reachable. Older bundles fall
-    // back to the proxy path below.
-    {
-        let nvs_catalogue = nvs.clone();
-        server.fn_handler("/database.json", Method::Get, move |req| {
-            let local_catalogue = crate::storage::full_path("database.json.gz");
-            if std::path::Path::new(&local_catalogue).exists() {
-                send_catalogue(req, &local_catalogue)
-            } else {
-                proxy_catalogue_file(req, &nvs_catalogue, "database.json", "application/json")
-            }
-        })?;
-    }
+    #[allow(clippy::redundant_closure)]
+    server.fn_handler("/database.json", Method::Get, |req| send_catalogue(req))?;
     Ok(())
 }
 
 pub(super) fn register_ui_root(
     server: &mut EspHttpServer<'static>,
-    nvs: &EspDefaultNvsPartition,
 ) -> Result<(), esp_idf_svc::sys::EspError> {
-    let nvs_root = nvs.clone();
-    server.fn_handler("/", Method::Get, move |req| {
+    server.fn_handler("/", Method::Get, |req| {
         // Serve ezBEQ UI index.html if available, otherwise redirect to API
         let index = crate::storage::full_path("ui/index.html");
         if std::path::Path::new(&index).exists() {
             send_static_file(req, &index)
         } else {
-            let started = crate::updater::trigger_background_refresh(
-                nvs_root.clone(),
-                "ui/index.html missing",
-            );
+            let started = crate::updater::trigger_background_refresh("ui/index.html missing");
             let body = if started {
                 r#"{"status":"initializing","error":"ui not ready; refresh started"}"#
             } else {
@@ -66,42 +49,23 @@ pub(super) fn register_ui_root(
 
 pub(super) fn register_ui_fallback(
     server: &mut EspHttpServer<'static>,
-    nvs: &EspDefaultNvsPartition,
 ) -> Result<(), esp_idf_svc::sys::EspError> {
-    let nvs_static = nvs.clone();
-    server.fn_handler("/*", Method::Get, move |req| {
+    server.fn_handler("/*", Method::Get, |req| {
         let uri = req.uri();
         // Strip query string for file path lookup
         let path = uri.split('?').next().unwrap_or(uri);
-        let relative = path.trim_start_matches('/');
 
         // Never serve HTML for API paths — return 404 JSON instead
         if path.starts_with("/api/") || path.starts_with("/devices") || path.starts_with("/debug") {
             return send_json(req, 404, r#"{"error":"not found"}"#);
         }
-
-        // Path traversal protection: reject ".." in any encoding
-        if path.contains("..")
-            || path.contains("%2e")
-            || path.contains("%2E")
-            || path.contains('\0')
-            || path.contains("%00")
-        {
+        if escapes_storage(path) {
             return send_json(req, 400, r#"{"error":"bad path"}"#);
         }
 
-        if !relative.is_empty() {
-            let storage_path = crate::storage::full_path(relative);
-            if std::path::Path::new(&storage_path).is_file() {
-                return send_static_file(req, &storage_path);
-            }
-        }
-
-        let file_path = crate::storage::full_path(&format!("ui{path}"));
-
-        if std::path::Path::new(&file_path).is_file() {
+        if let Some(file_path) = stored_file(path) {
             send_static_file(req, &file_path)
-        } else if relative.contains('.') {
+        } else if path.trim_start_matches('/').contains('.') {
             send_json(req, 404, r#"{"error":"not found"}"#)
         } else {
             // SPA fallback: serve index.html for client-side routing
@@ -109,10 +73,7 @@ pub(super) fn register_ui_fallback(
             if std::path::Path::new(&index).exists() {
                 send_static_file(req, &index)
             } else {
-                let started = crate::updater::trigger_background_refresh(
-                    nvs_static.clone(),
-                    "ui asset missing",
-                );
+                let started = crate::updater::trigger_background_refresh("ui asset missing");
                 let body = if started {
                     r#"{"status":"initializing","error":"ui assets missing; refresh started"}"#
                 } else {
@@ -125,6 +86,23 @@ pub(super) fn register_ui_fallback(
     Ok(())
 }
 
+fn escapes_storage(path: &str) -> bool {
+    ["..", "%2e", "%2E", "\0", "%00"]
+        .iter()
+        .any(|part| path.contains(part))
+}
+
+fn stored_file(path: &str) -> Option<String> {
+    let relative = path.trim_start_matches('/');
+    if relative.is_empty() || escapes_storage(path) {
+        return None;
+    }
+    [relative.to_string(), format!("ui{path}")]
+        .iter()
+        .map(|name| crate::storage::full_path(name))
+        .find(|file| std::path::Path::new(file).is_file())
+}
+
 pub(super) const FILE_CHUNK_BYTES: usize = 8 * 1024;
 
 pub(super) const EZBEQ_SHIM_JS: &str = include_str!("../../static/ezbeq-shim.js");
@@ -132,24 +110,27 @@ pub(super) const EZBEQ_SHIM_JS: &str = include_str!("../../static/ezbeq-shim.js"
 /// Prepended to the board UI shim while password protection is on.
 pub(super) const AUTH_UI_JS: &str = include_str!("../../static/auth-ui.js");
 
-pub(super) fn send_catalogue(
-    req: Request<&mut ServerConnection<'_>>,
-    path: &str,
-) -> Result<(), EspIOError> {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return send_json(req, 404, r#"{"error":"not found"}"#);
-    };
-    // A gzip file ends with the CRC and length of its content.
+fn catalogue_etag(file: &mut std::fs::File) -> std::io::Result<String> {
     let mut trailer = [0u8; 8];
-    let read = file
-        .seek(std::io::SeekFrom::End(-8))
-        .and_then(|_| file.read_exact(&mut trailer))
-        .and_then(|()| file.rewind());
-    if let Err(e) = read {
-        warn!("catalogue read failed for {path}: {e}");
-        return send_error(req, 500, "catalogue unreadable");
-    }
-    let etag = format!("\"{:016x}\"", u64::from_le_bytes(trailer));
+    file.seek(std::io::SeekFrom::End(-8))?;
+    file.read_exact(&mut trailer)?;
+    file.rewind()?;
+    Ok(format!("\"{:016x}\"", u64::from_le_bytes(trailer)))
+}
+
+pub(super) fn send_catalogue(req: Request<&mut ServerConnection<'_>>) -> Result<(), EspIOError> {
+    let path = crate::storage::full_path("database.json.gz");
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        crate::updater::trigger_background_refresh("film list missing");
+        return send_error(req, 503, "the film list is being updated");
+    };
+    let etag = match catalogue_etag(&mut file) {
+        Ok(etag) => etag,
+        Err(e) => {
+            warn!("catalogue read failed for {path}: {e}");
+            return send_error(req, 500, "catalogue unreadable");
+        }
+    };
     if req.header("If-None-Match") == Some(etag.as_str()) {
         let headers = [("ETag", etag.as_str()), ("Cache-Control", "no-cache")];
         req.into_response(304, Some("Not Modified"), &headers)?;
@@ -162,7 +143,115 @@ pub(super) fn send_catalogue(
         ("Cache-Control", "no-cache"),
         ("ETag", etag.as_str()),
     ];
-    send_file(req, file, path, &headers, b"")
+    send_file(req, file, &path, &headers, b"")
+}
+
+static SENDER: Worker = Worker::new(c"http_send", "http_send", 6 * 1024);
+const APART_FROM_BYTES: usize = 64 * 1024;
+const APART_MAX_BYTES: usize = 4 * 1024 * 1024;
+static APART_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+struct Download {
+    request: *mut esp_idf_svc::sys::httpd_req_t,
+    body: Vec<u8>,
+    content_type: &'static CStr,
+    cache_control: &'static CStr,
+    etag: Option<CString>,
+    _headers_httpd_points_to: [Option<CString>; 2],
+}
+
+unsafe impl Send for Download {}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        APART_BYTES.fetch_sub(self.body.len(), Ordering::Relaxed);
+    }
+}
+
+impl Download {
+    unsafe fn send(self) {
+        use esp_idf_svc::sys::*;
+        let req = self.request;
+        let is_last = asked_to_close(req);
+        httpd_resp_set_type(req, self.content_type.as_ptr());
+        httpd_resp_set_hdr(req, c"Server".as_ptr(), c"miniDSP-Open".as_ptr());
+        httpd_resp_set_hdr(req, c"Cache-Control".as_ptr(), self.cache_control.as_ptr());
+        if let Some(etag) = &self.etag {
+            httpd_resp_set_hdr(req, c"Content-Encoding".as_ptr(), c"gzip".as_ptr());
+            httpd_resp_set_hdr(req, c"ETag".as_ptr(), etag.as_ptr());
+        }
+        let cut_off =
+            httpd_resp_send(req, self.body.as_ptr().cast(), self.body.len() as isize) != ESP_OK;
+        if cut_off {
+            warn!("a download of {} bytes was cut off", self.body.len());
+        }
+        let is_read = !cut_off && read_rest(req, DRAIN_DEADLINE);
+        hand_back(req, is_last || !is_read);
+    }
+}
+
+pub(super) unsafe fn send_large_file_apart(
+    req: *mut esp_idf_svc::sys::httpd_req_t,
+    path: &str,
+    headers: &mut [Option<CString>; 2],
+) -> Option<()> {
+    use esp_idf_svc::sys::*;
+    let catalogue = path == "/database.json";
+    let file_path = if catalogue {
+        crate::storage::full_path("database.json.gz")
+    } else if path.contains('.') {
+        stored_file(path)?
+    } else {
+        return None;
+    };
+    let size = std::fs::metadata(&file_path).ok()?.len() as usize;
+    if size < APART_FROM_BYTES {
+        return None;
+    }
+    let mut file = std::fs::File::open(&file_path).ok()?;
+    let mut etag = None;
+    if catalogue {
+        let current = CString::new(catalogue_etag(&mut file).ok()?).ok()?;
+        if request_header(req, c"If-None-Match")
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(&current)
+        {
+            return None;
+        }
+        etag = Some(current);
+    }
+    if APART_BYTES.load(Ordering::Relaxed) + size > APART_MAX_BYTES {
+        return None;
+    }
+    let mut body = Vec::new();
+    body.try_reserve_exact(size).ok()?;
+    body.resize(size, 0);
+    file.read_exact(&mut body).ok()?;
+    let sender = SENDER.start();
+    let sender = sender.inspect_err(|e| warn!("file sender not started: {e}"));
+    let sender = sender.ok()?;
+    let mut request = core::ptr::null_mut();
+    if httpd_req_async_handler_begin(req, &mut request) != ESP_OK {
+        return None;
+    }
+    APART_BYTES.fetch_add(size, Ordering::Relaxed);
+    let (content_type, cache_control) = if catalogue {
+        (c"application/json", c"no-cache")
+    } else {
+        file_headers(&file_path)
+    };
+    let download = Download {
+        request,
+        body,
+        content_type,
+        cache_control,
+        etag,
+        _headers_httpd_points_to: std::mem::take(headers),
+    };
+    sender.push(Box::new(move || unsafe { download.send() }));
+    Some(())
 }
 
 pub(super) fn abort_response(socket: i32) {
@@ -205,6 +294,37 @@ pub(super) fn send_file(
     Ok(())
 }
 
+fn file_headers(path: &str) -> (&'static CStr, &'static CStr) {
+    let content_type = match path.rsplit('.').next() {
+        Some("html") => c"text/html",
+        Some("js") => c"application/javascript",
+        Some("css") => c"text/css",
+        Some("json") => c"application/json",
+        Some("txt") => c"text/plain; charset=utf-8",
+        Some("webmanifest") => c"application/manifest+json",
+        Some("xml") => c"application/xml",
+        Some("png") => c"image/png",
+        Some("svg") => c"image/svg+xml",
+        Some("ico") => c"image/x-icon",
+        Some("woff2") => c"font/woff2",
+        Some("woff") => c"font/woff",
+        Some("ttf") => c"font/ttf",
+        Some("map") => c"application/json",
+        _ => c"application/octet-stream",
+    };
+    let cache_control = if path.ends_with("index.html")
+        || path.ends_with("ezbeq-shim.js")
+        || path.ends_with("version.txt")
+    {
+        c"no-store"
+    } else if path.contains("/ui/assets/") {
+        c"public, max-age=31536000, immutable"
+    } else {
+        c"public, max-age=3600"
+    };
+    (content_type, cache_control)
+}
+
 /// Serve a static file from LittleFS with correct Content-Type.
 pub(super) fn send_static_file(
     req: Request<&mut ServerConnection<'_>>,
@@ -225,111 +345,11 @@ pub(super) fn send_static_file_with_prefix(
             return send_json(req, 404, r#"{"error":"not found"}"#);
         }
     };
-    let content_type = match path.rsplit('.').next() {
-        Some("html") => "text/html",
-        Some("js") => "application/javascript",
-        Some("css") => "text/css",
-        Some("json") => "application/json",
-        Some("txt") => "text/plain; charset=utf-8",
-        Some("webmanifest") => "application/manifest+json",
-        Some("xml") => "application/xml",
-        Some("png") => "image/png",
-        Some("svg") => "image/svg+xml",
-        Some("ico") => "image/x-icon",
-        Some("woff2") => "font/woff2",
-        Some("woff") => "font/woff",
-        Some("ttf") => "font/ttf",
-        Some("map") => "application/json",
-        _ => "application/octet-stream",
-    };
-    let cache_control = if path.ends_with("index.html")
-        || path.ends_with("ezbeq-shim.js")
-        || path.ends_with("version.txt")
-    {
-        "no-store"
-    } else if path.contains("/ui/assets/") {
-        "public, max-age=31536000, immutable"
-    } else {
-        "public, max-age=3600"
-    };
+    let (content_type, cache_control) = file_headers(path);
     let headers = [
         ("Server", "miniDSP-Open"),
-        ("Content-Type", content_type),
-        ("Cache-Control", cache_control),
+        ("Content-Type", content_type.to_str().unwrap_or_default()),
+        ("Cache-Control", cache_control.to_str().unwrap_or_default()),
     ];
     send_file(req, file, path, &headers, prefix)
-}
-
-pub(super) fn proxy_catalogue_file(
-    mut req: Request<&mut ServerConnection<'_>>,
-    nvs: &EspDefaultNvsPartition,
-    relative_path: &str,
-    content_type: &str,
-) -> Result<(), EspIOError> {
-    let base_url = crate::updater::base_url(nvs);
-    let url = format!("{base_url}/{relative_path}");
-    let config = HttpClientConfiguration {
-        buffer_size: Some(4096),
-        timeout: Some(Duration::from_secs(120)),
-        crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
-        ..Default::default()
-    };
-    let mut conn = match EspHttpConnection::new(&config) {
-        Ok(conn) => conn,
-        Err(e) => {
-            warn!("catalogue proxy: failed to create client for {url}: {e}");
-            return send_error(req, 502, "catalogue proxy unavailable");
-        }
-    };
-    if let Err(e) = conn.initiate_request(Method::Get, &url, &[]) {
-        warn!("catalogue proxy: request start failed for {url}: {e}");
-        return send_error(req, 502, "catalogue proxy request failed");
-    }
-    if let Err(e) = conn.initiate_response() {
-        warn!("catalogue proxy: response start failed for {url}: {e}");
-        return send_error(req, 502, "catalogue proxy response failed");
-    }
-
-    let status = conn.status();
-    if status != 200 {
-        warn!("catalogue proxy: upstream {url} returned HTTP {status}");
-        return send_error(req, 502, &format!("catalogue upstream HTTP {status}"));
-    }
-    let expected_len = conn
-        .header("Content-Length")
-        .and_then(|len| len.parse::<usize>().ok());
-    let headers = [
-        ("Server", "miniDSP-Open"),
-        ("Content-Type", content_type),
-        ("Cache-Control", "no-store"),
-    ];
-    let socket = socket_of(&mut req);
-    let mut resp = req.into_response(200, None, &headers)?;
-    let mut buf = vec![0u8; FILE_CHUNK_BYTES];
-    let mut total_sent = 0usize;
-    loop {
-        let n = match conn.read(&mut buf) {
-            Ok(0) => {
-                if expected_len.is_some_and(|len| total_sent < len) {
-                    abort_response(socket);
-                }
-                break;
-            }
-            Ok(n) => n,
-            Err(e) => {
-                warn!("catalogue proxy: upstream read failed for {url}: {e}");
-                abort_response(socket);
-                break;
-            }
-        };
-        total_sent = total_sent.saturating_add(n);
-        if let Err(e) = resp.write_all(&buf[..n]) {
-            warn!("catalogue proxy: downstream write failed for {url}: {e}");
-            break;
-        }
-        if expected_len.is_some_and(|len| total_sent >= len) {
-            break;
-        }
-    }
-    Ok(())
 }

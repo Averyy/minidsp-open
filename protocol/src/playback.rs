@@ -662,7 +662,7 @@ pub struct PlaybackGenerator {
 
 /// The fade that ends a signal early, in samples from the signal's start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StopFade {
+struct StopFade {
     start: usize,
     end: usize,
 }
@@ -836,7 +836,7 @@ impl PlaybackGenerator {
 impl StopFade {
     /// Fade over about 30 ms from sample `start` of a signal of
     /// `total_samples`.
-    pub fn new(start: usize, total_samples: usize, sample_rate: u32) -> Self {
+    fn new(start: usize, total_samples: usize, sample_rate: u32) -> Self {
         let length = seconds_to_samples(STOP_FADE_SEC, sample_rate);
         Self {
             start,
@@ -844,13 +844,8 @@ impl StopFade {
         }
     }
 
-    /// The signal's new length.
-    pub const fn end(self) -> usize {
-        self.end
-    }
-
     /// Scale already encoded frames, the first of which is `first_sample`.
-    pub fn apply(self, first_sample: usize, layout: SampleLayout, pcm: &mut [u8]) {
+    fn apply(self, first_sample: usize, layout: SampleLayout, pcm: &mut [u8]) {
         let length = self.end - self.start;
         for (index, frame) in pcm.chunks_exact_mut(layout.frame_bytes()).enumerate() {
             let gain = raised_cosine_fade_out_gain(first_sample + index - self.start, length);

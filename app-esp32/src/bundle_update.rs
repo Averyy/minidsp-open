@@ -161,15 +161,18 @@ pub fn commit(root: &Path, version: &str) -> std::io::Result<()> {
 
 /// Delete files under `root` that the committed bundle no longer lists
 /// (`keep` holds manifest paths relative to `root`), then empty directories.
-/// The commit marker and journal are never removed. Returns the file count.
+/// The commit marker, the journal and the folder `foreign` are never removed.
+/// Returns the file count.
 pub fn reclaim_unreferenced(
     root: &Path,
     keep: &std::collections::HashSet<&str>,
+    foreign: &str,
 ) -> std::io::Result<usize> {
     fn walk(
         dir: &Path,
         prefix: &str,
         keep: &std::collections::HashSet<&str>,
+        foreign: &str,
     ) -> std::io::Result<usize> {
         let mut removed = 0;
         for entry in std::fs::read_dir(dir)? {
@@ -178,8 +181,11 @@ pub fn reclaim_unreferenced(
                 continue;
             };
             let relative = format!("{prefix}{name}");
+            if relative == foreign {
+                continue;
+            }
             if path.is_dir() {
-                removed += walk(&path, &format!("{relative}/"), keep)?;
+                removed += walk(&path, &format!("{relative}/"), keep, foreign)?;
                 if std::fs::read_dir(&path)?.next().is_none() {
                     std::fs::remove_dir(&path)?;
                 }
@@ -193,7 +199,7 @@ pub fn reclaim_unreferenced(
         }
         Ok(removed)
     }
-    walk(root, "", keep)
+    walk(root, "", keep, foreign)
 }
 
 #[cfg(test)]
@@ -232,7 +238,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("esp-reclaim-test-{}", std::process::id()));
         std::fs::create_dir_all(root.join("ui/static/old")).unwrap();
         std::fs::create_dir_all(root.join("ui/static/js")).unwrap();
+        std::fs::create_dir_all(root.join("presets")).unwrap();
         for file in [
+            "presets/1-0.json",
             "catalogue.bin",
             "version.txt",
             "ui/index.html",
@@ -245,7 +253,8 @@ mod tests {
         let keep = ["catalogue.bin", "ui/index.html", "ui/static/js/main.new.js"]
             .into_iter()
             .collect();
-        assert_eq!(reclaim_unreferenced(&root, &keep).unwrap(), 2);
+        assert_eq!(reclaim_unreferenced(&root, &keep, "presets").unwrap(), 2);
+        assert!(root.join("presets/1-0.json").exists());
         assert!(root.join("version.txt").exists());
         assert!(root.join("ui/static/js/main.new.js").exists());
         assert!(!root.join("ui/static/js/main.old.js").exists());

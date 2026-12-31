@@ -1,148 +1,178 @@
 # minidsp-open
 
-> Controller for MiniDSP audio processors. A `minidsp` CLI and daemon for Linux, macOS and Windows that's compatible with minidsp-rs, and ESP32-S3 firmware that puts a MiniDSP on WiFi and serves the ezBEQ web UI.
+> Controller for MiniDSP audio processors. The `minidsp` command line and server for Linux, macOS and Windows replace minidsp-rs. The ESP32-S3 firmware puts a MiniDSP on WiFi and serves the ezBEQ web UI.
 
-This file is for LLMs writing scripts, integrations or config for minidsp-open. It covers the interfaces, defaults and the mistakes people make. The full compatibility contract is https://github.com/Averyy/minidsp-open/blob/main/docs/ref-compatibility.md, and a running daemon or board lists every route at `GET /openapi.json`.
+For LLMs that write scripts, integrations or configuration. Both servers send this file at `GET /llms.txt` and describe their routes at `GET /openapi.json` (the board leaves out `/api`, `/login` and most of `/debug`). The copy on GitHub can be ahead of the latest release. Only the 2x4 HD has been tested on hardware; other models are supported from MiniDSP's own data.
 
-## Where things listen
+## What listens where
 
-| | Desktop daemon (`minidsp server`) | ESP32 board |
+| | Desktop server (`minidsp server`) | ESP32 board |
 |---|---|---|
-| HTTP and WebSocket | `0.0.0.0:5380` | port 5380 (port 80 only during WiFi setup) |
-| TCP bridge (Device Console, WI-DG protocol) | 5333 | 5333, one client at a time |
-| UDP discovery | broadcast to 3999 every second | same |
-| mDNS | `_minidsp._tcp`, `_http._tcp` | `minidsp-<serial>.local`, `_minidsp._tcp` |
+| HTTP and WebSocket | `0.0.0.0:5380` | port 5380; port 80 on the board's setup WiFi |
+| TCP bridge, for Device Console and minidsp-rs | `0.0.0.0:5333`, 8 clients | port 5333, 4 clients |
+| UDP beacon | to port 3999 every second | same |
+| mDNS | `minidsp.local`, `_minidsp._tcp`, `_http._tcp` | `minidsp-<serial>.local`, `_minidsp._tcp`; `minidsp.local` until it has found a MiniDSP |
 | Unix socket | `/tmp/minidsp.sock`, same HTTP API | none |
-| Devices | every USB MiniDSP, indexed in serial order | one, always device `0` |
+| Device `{id}` | position in `GET /devices`, from 0 | always 0 |
+
+By default anyone on the LAN can control the device.
 
 ## CLI
 
-minidsp-rs syntax. Indexes are 0-based. Put `--` before negative numbers.
-
 ```bash
-minidsp                          # status as text
-minidsp -o jsonline              # status as one JSON line (what ezBEQ parses)
-minidsp probe                    # list devices
-minidsp gain -- -20              # master volume in dB
-minidsp mute on                  # on | off | toggle
-minidsp source usb               # see "Sources" below
-minidsp config 1                 # select preset index 1, the second preset (0-3)
-minidsp input 0 peq 0 set -- 1.0 0.0 0.0 0.0 0.0   # b0 b1 b2 a1 a2
+minidsp                     # status; -o json or -o jsonline (what ezBEQ reads) for JSON
+minidsp probe               # list devices; --net listens 8 s for beacons on the LAN
+minidsp gain -20            # master volume in dB; gain -r 0.5 raises it by 0.5
+minidsp mute on             # on, off or toggle
+minidsp source usb
+minidsp config 1            # the second preset
+minidsp input 0 peq 0 set 1.00069125 -1.99860707 0.99791967 1.99860707 -0.99861092
 minidsp input 0 peq 0 bypass on
-minidsp output 1 gain -- -3
-minidsp output 1 mute on
-minidsp -f commands.txt          # one command per line, run in file order; -f - reads stdin
+minidsp input 0 peq all import rew.txt  # REW's miniDSP export
+minidsp output 1 gain -3.5
+minidsp output 1 delay 2.5  # ms
+minidsp -f commands.txt     # one command per line without "minidsp"; stops at an error; -f - reads stdin
 minidsp snapshot export backup.json
 minidsp snapshot import backup.json
-minidsp server --config minidspd.toml
-minidsp -V                       # prints "minidsp X.Y.Z"
 ```
 
-Other command groups: `input`/`output N delay|invert|crossover|compressor|fir|routing`, `dirac`, `bm` (Flex HT/HTx bass management), `rattle`, `debug`. `minidsp <command> --help` shows each one.
+More: `input N routing`, `input|output N mute|invert|crossover|compressor|fir`, `dirac`, `bm`, `rattle`, `debug`; each has `--help`. An error exits with a code other than 0. minidsp-rs needs `--` before negative numbers; here it is optional.
 
-Choosing a device:
+Which device it talks to, first match wins:
 
-- No flags: a running daemon through `/tmp/minidsp.sock`, otherwise local USB.
-- `--tcp HOST` (port 5333 by default): an ESP32 board, a WI-DG or a daemon's TCP bridge.
-- `--daemon-url http://HOST:5380`: a daemon's or a board's HTTP API. `rattle` needs this or `MINIDSPD_URL`.
-- `-d N` / `--device-index N`: one of several devices.
-- `--password-file FILE` or `MINIDSP_PASSWORD`: a board with a password set.
+1. `--tcp HOST` (or `MINIDSP_TCP`): the TCP bridge of a board, a Wi-DG or a server.
+2. `--daemon-url http://HOST:5380` (or `MINIDSPD_URL`): the HTTP API of a board or server.
+3. Without either: the server on this computer through `/tmp/minidsp.sock`, else USB.
 
-## HTTP API
+`-d N` picks one of several devices. For a board with a password use `--daemon-url` with `--password-file FILE` or `MINIDSP_PASSWORD`. `rattle` needs a server or board, not USB or TCP.
 
-JSON in and out, the same on desktop and ESP32 unless marked. Errors are `{"error":"message"}`: 400 bad request, 404 unknown route or device, 409 another long operation is running on the device (or a token no longer matches), 501 not supported on this device, 503 device busy or missing, 504 device timeout.
+## HTTP: common jobs
 
-| Route | Does |
-|---|---|
-| `GET /devices` | `[{"url":"…","version":{"hw_id":10,"dsp_version":100,"serial":912345,"fw_major":1,"fw_minor":85},"product_name":"2x4HD"}]` |
-| `GET /devices/{id}` | `{"master":{"preset":0,"source":"Toslink","volume":-20.0,"mute":false},"input_levels":[…],"output_levels":[…],"dsp":{"sample_rate":96000,"max_output_delay_ms":80.0}}`. Compute filters for `dsp.sample_rate`: a 2x4 HD can be 96 or 48 kHz. |
-| `POST /devices/{id}` | Set any of `preset`, `source`, `volume`, `mute` from a bare object such as `{"volume":-20}`. Returns the master status. |
-| `POST /devices/{id}/volume/{up,down,toggle_mute}` | Step the volume or toggle mute |
-| `POST /devices/{id}/source/{name}` | Lowercase name in the path, such as `toslink` |
-| `POST /devices/{id}/preset/{n}` | Select preset `n` (0-3) |
-| `GET /devices/{id}/config` | Full configuration, plus a `readback` object saying where each value came from |
-| `POST /devices/{id}/config` | Write any parameters (shape below). One write per device at a time; a second gets 409 |
-| `GET /devices/{id}/snapshot` | Export every preset; 409 with a partial body if some can't be read |
-| `POST /devices/{id}/snapshot` | Restore an exported snapshot, then verify it and return the result |
-| `GET /settings`, `POST /settings` | `{"maxVolumeDb":null}` or a ceiling such as `-20.5` |
-| `POST /devices/{id}/play`, `GET`, `POST …/play/stop` | Measurement sweep over USB audio; `{}` plays the default bundle, `{"levelDbfs":-20}` plays it quieter |
-| `POST /devices/{id}/rattle`, `GET`, `POST …/rattle/stop` | Rattle finder tones |
-| `GET /openapi.json` | Every route |
+```bash
+D=http://HOST:5380/devices/0
+J='Content-Type: application/json'
 
-`POST /devices/{id}/config` body. Include only what you're changing; indexes are physical channel and filter numbers:
+# Status
+curl -s $D
+# {"master":{"preset":0,"source":"Toslink","volume":-20.0,"mute":false},"input_levels":[-31.4,-31.4],"output_levels":[-40.2,-40.2,-120.0,-120.0],"dsp":{"sample_rate":96000,"max_output_delay_ms":80.0}}
+
+# Any of preset, source, volume and mute. Answers the new values
+curl -s $D -H "$J" -d '{"volume":-30,"mute":false}'
+# {"preset":0,"source":"Toslink","volume":-30.0,"mute":false,"dirac":null}
+
+# PEQ filter on input 0: peak, 30 Hz, +6 dB, Q 1, for 96 kHz. Answers 200 without a body
+curl -s $D/config -H "$J" -d '{"inputs":[{"index":0,"peq":[{"index":0,"bypass":false,"coeff":{"b0":1.00069125,"b1":-1.99860707,"b2":0.99791967,"a1":1.99860707,"a2":-0.99861092}}]}]}'
+
+# Gain of output 1
+curl -s $D/config -H "$J" -d '{"outputs":[{"index":1,"gain":-3.5}]}'
+
+# Back up all presets and master settings. 409: incomplete, completeness.issues says why
+curl -s -w '%{http_code}\n' -o backup.json $D/snapshot
+# Restore: takes about a minute, muted. Answers the result
+curl -s $D/snapshot -H "$J" --data-binary @backup.json
+
+# Measurement sweep over USB audio, 5 to 400 Hz in 5.46 s, 20 dB below full level.
+# It plays at the current master volume: set that first
+curl -s $D/play -H "$J" -d '{"levelDbfs":-20}'   # answers when it starts
+curl -s $D/play                                  # poll until "playing":false; last.state is completed, stopped or failed
+curl -s -X POST $D/play/stop
+```
+
+Coefficients of a peak filter: `A=10^(dB/40)`, `w=2*pi*f/sample_rate`, `s=sin(w)/(2*Q)`, `n=1+s/A`; `b0=(1+s*A)/n`, `b1=-2*cos(w)/n`, `b2=(1-s*A)/n`, `a1=2*cos(w)/n`, `a2=-(1-s/A)/n`. Take `dsp.sample_rate` from the status and send at least 8 decimals.
+
+The fields of `POST /devices/{id}/config`; send only what changes:
 
 ```json
-{
-  "master_status": {"preset": 1},
-  "inputs": [
-    {"index": 0, "peq": [
-      {"index": 0, "coeff": {"b0": 1, "b1": 0, "b2": 0, "a1": 0, "a2": 0}, "bypass": false},
-      {"index": 1, "bypass": true}
-    ]}
-  ],
-  "outputs": [{"index": 1, "mute": true, "gain": -3.0}]
-}
+{"master_status": {"preset": 1, "source": "Usb", "volume": -30, "mute": false},
+ "inputs": [{"index": 0, "gain": 0, "mute": false, "peq": [],
+   "routing": [{"output": 2, "enabled": true, "gain_db": -3}]}],
+ "outputs": [{"index": 1, "gain": -3.5, "mute": false, "invert": false, "delay": 0.0025, "peq": [],
+   "crossover": [{"index": 1, "bypass": false, "filters": [{"index": 0, "coeff": {"b0": 1}}]}],
+   "compressor": {"bypass": false, "threshold": -20, "ratio": 4, "attack": 10, "release": 100},
+   "fir": {"bypass": false, "coefficients": [1, 0, 0, 0, 0, 0]}}]}
 ```
 
-Filters, bypass, mutes, polarity and crossovers are saved with the active preset. Gains, delays and routes last until the next preset change or power cycle unless the body has `"persist": true`. A server that supports it lists it in `write_options` in `GET /devices/{id}/config`; versions up to 0.2.1 ignore it without an error.
+`delay` is in seconds (`GET` answers `{"secs":0,"nanos":2500000}`, which works too), `attack` and `release` in ms. Crossover 0 is the low pass and 1 the high pass, with 4 filters each. Of missing coefficients `b0` is 1 and the others are 0.
 
-The request is checked as a whole before anything is written, and runs to the end even if the client disconnects. An error names the field, such as `outputs.2.peq.4.coeff: device busy`; fields before it have been written.
+Other routes: `POST /devices/{id}/volume/up` (`down`, `toggle_mute`), `/source/usb`, `/preset/1`, `/preset/copy` (active preset to all others, 5 s to a minute), `/preset/1/reset`, `/preset/reset-all`, `/reboot`; `GET /devices/{id}/config`; `GET` and `POST /devices/{id}/rattle` (steady tones, -35 dB by default); `GET` and `POST /settings` (`{"maxVolumeDb":-20.5}` caps the volume, `null` doesn't).
+
+## What is saved
+
+- `/config`, CLI and ezBEQ writes to channels are saved in the active preset at once.
+- With `"persist":false` at the top of a `/config` body, gains, delays, route switches and route gains last only until the next preset change, FIR load or restart of the MiniDSP. A server that can do this lists it in `write_options` of `GET /devices/{id}/config`. Versions up to 0.2.1 ignore it and never save these.
+- Active preset, source, volume and mute belong to the device, not to a preset.
 
 ## WebSocket
 
-- `ws://HOST:5380/devices/{id}?levels=true&poll=true`: status frames shaped like `GET /devices/{id}`. `levels` adds meter levels (every 500 ms on desktop), `poll` alone sends status every second. A parameter is on whenever it's present, whatever its value.
-- `ws://HOST:5380/devices/{id}/ws`: raw binary MiniDSP frames, for clients that speak the device protocol.
+- `ws://HOST:5380/devices/0?levels=true&poll=true`: the status JSON, every 500 ms on desktop and 250 ms on the board. With only `poll=true` every second.
+- `ws://HOST:5380/devices/0/ws`: one raw MiniDSP frame per binary message, answered in order.
 
-## ESP32 only
+## Errors
 
-- `/` serves the ezBEQ web UI, with its API under `/api/1`, `/api/2` and `/api/3` (`GET /api/2/devices`, `PATCH /api/3/devices/master`, `PUT /api/1/devices/master/commands`). The BEQ catalogue updates itself from GitHub Pages.
-- `/status`: board and MiniDSP status, settings, rattle finder. `/update`: firmware page.
-- `GET /firmware`: running version and slot. `POST /firmware` with the app image (`minidsp-open-esp32-X.Y.Z.bin`, not the `-full.bin`) installs it. `POST /firmware/update` installs the latest GitHub release. Firmware that can't get back on the network rolls back by itself.
-- `GET /debug/info` (heap, WiFi, uptime), `GET /debug/log` (recent log lines), `GET /debug/usb`, `GET /debug/updater`.
-- Password, off by default. Once set, every HTTP and WebSocket request needs a session cookie, `Authorization: Basic` with user `admin`, or `Authorization: Bearer <token>` from `POST /login {"password":"…"}`. The TCP bridge and UDP discovery stop while a password is set.
+The body is `{"error":"message"}`. For `/config` the message starts with the field, such as `outputs.2.peq.4.coeff: ...`. Below 500 nothing was written. From 500 on a part may be: read `GET /devices/{id}/config`, then send the whole request again.
+
+| Status | Meaning | Retry |
+|---|---|---|
+| 400, 422 | Invalid request | after fixing it |
+| 401, 429 | Board with a password: not signed in, too many wrong ones | 429: after `Retry-After` seconds |
+| 403 | Browser page from a public origin | no |
+| 404 | No such route, device or feature | no |
+| 409 | Busy with a snapshot, reset, copy, reboot, playback, another `/config` write or a program on a bridge; the preset is only partly written; the signal processor stands still; or an incomplete snapshot | after a few seconds, or a minute if the message says so. Not if it says to save the preset again, to select another one, or that the snapshot is incomplete |
+| 411, 413 | Board: no `Content-Length`, or body too large | no |
+| 415 | Desktop: `Content-Type: application/json` is missing | after fixing it |
+| 501 | The model can't do this | no |
+| 503 | No MiniDSP connected (404 on desktop), or the connection broke | when it's back |
+| 504 | The MiniDSP didn't answer in time | yes |
+
+## ESP32 board only
+
+- `/` is the ezBEQ UI (`/api/1`, `/api/2`, `/api/3`, `/ws`; its slots count from 1), `/status` the board's page, `/update` the firmware page.
+- `POST /firmware` with the raw `minidsp-open-esp32-X.Y.Z.bin` installs it, `POST /firmware/update` the latest release. One that can't get on the network is rolled back.
+- `GET /debug/info`, `/debug/log`, `/debug/usb`: heap, WiFi, log and USB state.
+- With a password set, every request needs `Authorization: Basic` as user `admin`, or `Bearer` with the token from `POST /login {"password":"..."}`. TCP bridge and UDP beacon are off then.
 
 ## Desktop config file
 
-`minidsp server --config FILE` reads the minidsp-rs `minidspd` TOML format. Unknown keys are ignored.
+`minidsp server --config FILE` reads the format of minidsp-rs' `minidspd`. Unknown keys are ignored.
 
 ```toml
-ignore_advertisements = false   # don't add devices found by UDP discovery
-max_volume_db = -20.5           # optional volume ceiling; omit for none
+max_volume_db = -20.5            # optional
+ignore_advertisements = false    # true: don't add devices found by UDP beacon
 
 [http_server]
 bind_address = "0.0.0.0:5380"
 
 [[tcp_server]]
 bind_address = "0.0.0.0:5333"
-device_index = 0                # or device_serial = 912345
+device_index = 0                 # or device_serial = 912345
 
 [[static_device]]
-url = "tcp://192.168.1.50:5333" # for example an ESP32 board
+url = "tcp://192.168.1.50:5333"  # a board
 ```
-
-## Sources
-
-CLI and URL paths use lowercase names; JSON uses capitalised ones. Which sources exist depends on the device.
-
-`analog` (`Analog`), `toslink` (`Toslink`), `spdif` (`Spdif`), `usb` (`Usb`), `bluetooth` (`Bluetooth`), `hdmi` (`Hdmi`), `aesebu` (`AesEbu`), `analog_se` (`AnalogSingleEnd`), `analog_bal` (`AnalogBalanced`), `lan` (`Lan`).
 
 ## Common mistakes
 
-- Preset and channel indexes start at 0. `minidsp config 1` and `POST /devices/0/preset/1` both select the second preset.
-- `minidsp gain -20` fails; write `minidsp gain -- -20`.
-- `POST /devices/{id}` takes a bare object. A `{"master":{…}}` wrapper isn't accepted.
-- Volume is attenuation from 0 to -127.5 dB in 0.5 dB steps. With a ceiling set, louder writes are clamped, and the response shows the volume actually set.
-- `GET /devices/{id}` leaves out null fields; the POST routes include them (`"dirac":null`).
-- A `false` mute, a zero gain or an identity filter in `GET /config` isn't proof the device reported it. Check `readback.fields[].source`: `device` and `shadow` are known, `default` and `unavailable` aren't. After a preset change, reload or reconnect everything the device can't report is `default` again.
-- A preset change takes about 4 s on the ESP32, and other requests wait for it. Long operations (snapshot restore, preset reset or copy) return 409 to a second one on the same device.
-- Browser pages that change settings must come from a local origin (`localhost`, a `.local` name, a private or Tailscale IP) or the daemon's `cors_origin`; anything else gets 403. Native clients that send no `Origin` aren't checked.
-- `minidsp -V` has to stay above `0.1.12`. ezBEQ only uses Flex HTx input PEQs when it is.
-- There's no authentication by default. Anything on the LAN can control the device, and on the ESP32 it can also install firmware. Use a trusted network.
+- Presets, channels and bands count from 0. PEQ bands count backwards: `peq` index 0 is the last band in Device Console, band 10 on a 2x4 HD. Versions 0.2.0 and 0.2.1 counted forwards.
+- `a1` and `a2` have the opposite sign of the textbook (and SciPy) form: `y = b0*x + b1*x1 + b2*x2 + a1*y1 + a2*y2`. REW's miniDSP export is right as it is. An unstable filter gets 400.
+- Unknown keys in `/config` and `POST /devices/{id}` are ignored: a `{"master":{...}}` wrapper gets 200 and changes nothing.
+- Volume goes from 0 to -127.5 dB in steps of 0.5. The sign is ignored: 20 means -20. A volume above the cap is lowered to it, so read it from the answer.
+- `GET /devices/{id}/config` is complete on a 2x4 HD. Other models may not report filters, route switches, FIR filters and most compressor values, so check `readback.fields`: `device` and `shadow` (written by this server) are known, `default` and `unavailable` are not, whatever the value says.
+- Sources in answers are `Analog`, `Toslink`, `Spdif`, `Usb`, `Bluetooth`, `Hdmi`, `Aesebu`, `Rca`, `Xlr`, `Lan`, `I2S`; paths and CLI take lowercase. A 2x4 HD has `Analog`, `Toslink` and `Usb`. `NotInstalled`: nothing to choose.
+- `GET` leaves out `dirac` on models without it, `POST` answers `null`.
+- A preset change takes about 3 s. Other requests wait or get 409.
 
-## Docs
+## Documents
 
-- Compatibility contract (every command, route and config key): https://github.com/Averyy/minidsp-open/blob/main/docs/ref-compatibility.md
-- Devices and capabilities: https://github.com/Averyy/minidsp-open/blob/main/docs/ref-devices.md
-- ESP32 firmware updates: https://github.com/Averyy/minidsp-open/blob/main/docs/ref-firmware-updates.md
-- Measurement and rattle playback: https://github.com/Averyy/minidsp-open/blob/main/docs/ref-playback.md
-- Releases: https://github.com/Averyy/minidsp-open/releases
+- [Compatibility contract](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-compatibility.md): every command, route, config key and edge case
+- [Devices](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-devices.md): models, hw_ids, channels, sources; [older ones](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-legacy-devices.md)
+- [Address tables](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-address-tables.md): for raw DSP reads and writes
+- [Architecture and protocol](https://github.com/Averyy/minidsp-open/blob/main/PROJECT.md): code layout, frames, opcodes
+- [Command pacing](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-command-pacing.md): durations, timeouts, retries
+- [State recovery](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-device-state-recovery.md): backups, resets, a MiniDSP that hangs or is silent
+- [Playback](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-playback.md): fields and timing of `/play` and `/rattle`
+- [ezBEQ](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-ezbeq.md): `ezbeq.yml`, and the board's `/api` routes
+- [Board hardware](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-esp32-hardware.md), [WiFi setup](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-esp32-boot.md), [firmware](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-firmware-updates.md), [logs](https://github.com/Averyy/minidsp-open/blob/main/docs/ref-esp32-logging.md)
+- [Security](https://github.com/Averyy/minidsp-open/blob/main/SECURITY.md): password, browser origins, limits
+- [Status](https://github.com/Averyy/minidsp-open/blob/main/PROGRESS.md): what is tested and what is open
+- [Contributing](https://github.com/Averyy/minidsp-open/blob/main/CONTRIBUTING.md): build, test, flash
+- [Changelog](https://github.com/Averyy/minidsp-open/blob/main/CHANGELOG.md), [releases](https://github.com/Averyy/minidsp-open/releases)

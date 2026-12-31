@@ -13,7 +13,7 @@ mod ws;
 
 use crate::state::DaemonState;
 use axum::{Json, http::StatusCode};
-use minidsp::client::ClientError;
+use minidsp::client::{ClientError, MiniDspClient};
 use minidsp::transport::TransportError;
 use minidsp_protocol::snapshot::SnapshotError;
 use serde::Serialize;
@@ -42,7 +42,8 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, msg)
     }
     fn failed(err: ClientError) -> (StatusCode, Json<Self>) {
-        Self::internal(err.to_string())
+        let status = status_after_writes(client_error_to_status(&err));
+        Self::new(status, err.to_string())
     }
     fn client(err: ClientError) -> (StatusCode, Json<Self>) {
         Self::new(client_error_to_status(&err), err.to_string())
@@ -57,15 +58,25 @@ fn client_error_to_status(err: &ClientError) -> StatusCode {
         ClientError::Conflict(_) | ClientError::Transport(TransportError::PreconditionFailed) => {
             StatusCode::CONFLICT
         }
-        ClientError::Busy | ClientError::Transport(TransportError::Busy) => {
-            StatusCode::SERVICE_UNAVAILABLE
+        ClientError::Timeout | ClientError::Transport(TransportError::Timeout) => {
+            StatusCode::GATEWAY_TIMEOUT
         }
+        ClientError::Busy | ClientError::Transport(_) => StatusCode::SERVICE_UNAVAILABLE,
         ClientError::Unsupported => StatusCode::NOT_IMPLEMENTED,
-        ClientError::Snapshot(SnapshotError::Invalid(_)) => StatusCode::BAD_REQUEST,
-        ClientError::Snapshot(SnapshotError::Incomplete) => StatusCode::CONFLICT,
-        ClientError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        ClientError::OutOfRange(_) | ClientError::Snapshot(SnapshotError::Invalid(_)) => {
+            StatusCode::BAD_REQUEST
+        }
+        ClientError::Snapshot(SnapshotError::Incomplete | SnapshotError::UnknownPreset(_)) => {
+            StatusCode::CONFLICT
+        }
+        ClientError::Stopped(_, cause) => status_after_writes(client_error_to_status(cause)),
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+/// Clients take an answer below 500 to mean that nothing was written.
+fn status_after_writes(status: StatusCode) -> StatusCode {
+    status.max(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 struct WorkGuard {
@@ -74,11 +85,15 @@ struct WorkGuard {
 }
 
 impl WorkGuard {
-    fn exclusive(state: Arc<DaemonState>, id: usize) -> ApiResult<Self> {
+    fn exclusive(state: Arc<DaemonState>, id: usize, client: &MiniDspClient) -> ApiResult<Self> {
         if !state.try_begin_device_operation(id) {
             return Err(ApiError::conflict("device busy"));
         }
-        Ok(Self { state, id })
+        let work = Self { state, id };
+        client
+            .refuse_while_program_sends()
+            .map_err(ApiError::client)?;
+        Ok(work)
     }
 
     fn shared(state: Arc<DaemonState>, id: usize) -> ApiResult<Self> {

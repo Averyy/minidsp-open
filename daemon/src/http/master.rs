@@ -7,6 +7,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use minidsp::client::{ClientError, MiniDspClient};
+use minidsp::queue::Priority;
 use minidsp_protocol::config_api::{ConfigOp, plan};
 use minidsp_protocol::playback::{SyncRequest, SyncResponse};
 use minidsp_protocol::settings::Settings;
@@ -64,37 +65,17 @@ async fn master_response(
     client: &MiniDspClient,
     master: minidsp_protocol::eeprom::MasterStatusRaw,
 ) -> Json<MasterStatusResponseJson> {
-    let source = client
-        .profile()
-        .sources
-        .source_for_index(master.source)
-        .map(|s| s.pascal_case().to_string());
+    let source = client.profile().sources.name_for_index(master.source);
     Json(MasterStatusResponseJson {
         preset: Some(master.preset),
-        source,
+        source: Some(source.to_string()),
         volume: Some(master.volume_db()),
         mute: Some(master.is_muted()),
-        dirac: read_dirac_state(client).await,
+        dirac: client
+            .dirac_enabled(Priority::Normal)
+            .await
+            .unwrap_or_default(),
     })
-}
-
-/// Read Dirac bypass state from EEPROM, or None if device doesn't support Dirac.
-async fn read_dirac_state(client: &minidsp::client::MiniDspClient) -> Option<bool> {
-    if !client.profile().has_dirac {
-        return None;
-    }
-    match client
-        .raw_command(
-            minidsp_protocol::commands::read_flash(0xFF, 0xE0, 1),
-            minidsp::queue::Priority::Normal,
-        )
-        .await
-    {
-        Ok(minidsp_protocol::commands::Response::FlashData(data)) if !data.is_empty() => {
-            Some(data[0] == 0) // 0 = active, 1 = bypassed
-        }
-        _ => Some(false),
-    }
 }
 
 pub(super) async fn sync_clock(Json(body): Json<SyncRequest>) -> impl IntoResponse {
@@ -166,6 +147,6 @@ pub(super) async fn set_preset(
     if preset >= client.profile().presets {
         return Err(ApiError::bad_request("unknown preset"));
     }
-    let master = client.set_config(preset).await.map_err(ApiError::failed)?;
+    let master = client.set_config(preset).await.map_err(ApiError::client)?;
     Ok(master_response(&client, master).await)
 }

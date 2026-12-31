@@ -4,6 +4,7 @@
 //! The first byte identifies the command type.
 
 use crate::dialect::{self, AddrLen, Dialect, ValueFormat};
+use core::time::Duration;
 
 // -- Command opcodes --
 
@@ -56,25 +57,23 @@ pub const CMD_EARC: u8 = 0x53;
 pub const CMD_LOG_CONTROL: u8 = 0x54;
 pub const CMD_WISA: u8 = 0xF0;
 
-/// Official Device Console uses three distinct reset-mode bytes on
-/// `ChangePreset (0x25)`:
+/// The mode byte of `ChangePreset (0x25)`, as Device Console uses it and as a
+/// 2x4 HD behaves:
 ///
-/// - `0x00` (`PRESET_CHANGE_WITHOUT_RESET`): converter-flow change used only
-///   during preset import to avoid double-resetting when the DSP is already
-///   mid-import.
-/// - `0x01` (`PRESET_CHANGE_RELOAD_SAME_SLOT`): re-select the currently active
-///   slot — reload its state from flash into live RAM without the full DSP
-///   reset cycle. Used after an XML import when the user re-clicks the already
-///   active slot to force a re-load from the new cached file.
-/// - `0x02` (`PRESET_CHANGE_NORMAL`): normal interactive change — full DSP
-///   reset and post-preset verify cycle.
-///
-/// The official `index.js` chooses between `0x01` and `0x02` at runtime via
-/// `activePresetIdx === slot ? 0x01 : 0x02`. `0x00` is only used by the
-/// converter/importer path.
+/// - `0x00` (`PRESET_CHANGE_WITHOUT_RESET`): only changes which preset the next
+///   writes are stored in. The DSP keeps playing the previous values, so
+///   finish with one of the other modes. Device Console uses it for imports.
+/// - `0x01` (`PRESET_CHANGE_RELOAD_SAME_SLOT`): load the preset, also if it is
+///   already the active one. Acknowledged at once, but only done when the device
+///   finds the time: normally half a second later, but for seconds after a copy
+///   not while anyone keeps asking it something.
+/// - `0x02` (`PRESET_CHANGE_NORMAL`): load the preset, also if it is already the
+///   active one. Acknowledged when done, after 2.8 s, or 6.9 s if the signal
+///   processor didn't run.
 pub const PRESET_CHANGE_WITHOUT_RESET: u8 = 0x00;
 pub const PRESET_CHANGE_RELOAD_SAME_SLOT: u8 = 0x01;
 pub const PRESET_CHANGE_NORMAL: u8 = 0x02;
+pub const RELOAD_STARTS_WITHIN: Duration = Duration::from_secs(1);
 pub const FLASH_FULL_ADDR_CHUNK_MAX: u8 = 0x3A;
 
 // -- Response types --
@@ -84,69 +83,10 @@ pub const RESP_OK: u8 = 0x01;
 pub const RESP_EVENT: u8 = 0x02;
 pub const RESP_RESET_COMPLETE: u8 = 0xAA;
 pub const RESP_PRESET_COMPLETE: u8 = 0xAB;
-pub const RESP_OVERFLOW: u8 = 0xFF;
+pub const RESP_FAILED: u8 = 0xFF;
 
-/// Returns true if the byte is a known MiniDSP command or response opcode.
-///
-/// Used by the HID decoder to recognize `0xFF`-prefixed unframed packets
-/// without maintaining a separate hand-coded allowlist. This set must be the
-/// union of every opcode we RECOGNIZE (not necessarily every one we actively
-/// implement) so the TCP bridge can forward advanced Device Console commands
-/// (bootloader entry, firmware-update blocks, eARC sub-commands, WiSA
-/// sub-commands, etc.) without stripping them as "unknown".
-pub const fn is_known_opcode(byte: u8) -> bool {
-    matches!(
-        byte,
-        CMD_RESET
-            | CMD_WRITE_FLASH
-            | CMD_READ_FLASH
-            | CMD_WRITE_FLASH_BLOCK
-            | CMD_FINISH_FLASH_BLOCK
-            | CMD_LOAD_DSP_PROGRAM
-            | CMD_WRITE_DSP
-            | CMD_READ_FLOATS
-            | CMD_SET_MUTE
-            | CMD_BYPASS_FILTER
-            | CMD_SET_DISPLAY_BRIGHTNESS
-            | CMD_SET_DISPLAY_IDLE_TIME
-            | CMD_SET_DRE
-            | CMD_BLUETOOTH_AT_CMD
-            | CMD_RELOAD_E2PROM_HEADER
-            | CMD_SET_CONFIG
-            | CMD_COPY_PRESET
-            | CMD_WRITE_BIQUAD
-            | CMD_READ_HARDWARE_ID
-            | CMD_SET_SOURCE
-            | CMD_GET_NUM_FIR_TAPS
-            | CMD_FIR_LOAD_DATA
-            | CMD_RELOAD_DSP_PARAM
-            | CMD_WRITE_FLASH_FULL_ADDR
-            | CMD_READ_FLASH_FULL_ADDR
-            | CMD_ENTER_BOOTLOADER
-            | CMD_DIRAC_BYPASS
-            | CMD_READ_DSP_VERSION
-            | CMD_SET_VOLUME
-            | CMD_DIRAC_DELAY_GAIN
-            | CMD_READ_DFLASH_ID
-            | CMD_WRITE_DFLASH_ID
-            | CMD_ERASE_FLASH
-            | CMD_COM_FW_UPGRADE
-            | CMD_EARC
-            | CMD_LOG_CONTROL
-            | CMD_WISA
-            | RESP_OK
-            | RESP_EVENT
-            | RESP_RESET_COMPLETE
-            | RESP_PRESET_COMPLETE
-    )
-}
-
-/// Returns true if the opcode is a write/ack command that produces an unframed
-/// echo response starting with `0x01` on real DSP100 / 2x4 HD hardware.
-///
-/// This is used to trim the garbage tail from 64-byte HID echo responses before
-/// forwarding to TCP clients (official Device Console, minidsp-rs). The set
-/// exactly matches the `Some(0x01)` arm in `packet::decode_hid_response`.
+/// Whether this command is answered with its own echo, going by
+/// [`crate::packet::decode_hid_response`].
 pub const fn is_write_command(opcode: u8) -> bool {
     matches!(
         opcode,
@@ -173,6 +113,19 @@ pub const fn is_write_command(opcode: u8) -> bool {
     )
 }
 
+/// Whether this command changes nothing and is answered with what was asked for.
+pub const fn is_read_command(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        CMD_READ_HARDWARE_ID
+            | CMD_READ_DSP_VERSION
+            | CMD_READ_FLOATS
+            | CMD_READ_FLASH
+            | CMD_READ_FLASH_FULL_ADDR
+            | CMD_READ_DFLASH_ID
+    )
+}
+
 /// Parsed hardware identity from ReadHardwareId response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HardwareId {
@@ -186,8 +139,10 @@ pub struct HardwareId {
 pub enum Response {
     /// Command acknowledged.
     Ack,
-    /// Error response.
-    Error(Vec<u8>),
+    /// Refused, so nothing was done.
+    Error,
+    /// It has failed (0xFF). The reason and what was asked for follow.
+    Failed(Vec<u8>),
     /// Hardware ID response.
     HardwareId(HardwareId),
     /// Float values read from DSP memory.
@@ -200,12 +155,21 @@ pub enum Response {
     ResetComplete,
     /// Preset change complete (0xAB).
     PresetComplete,
-    /// Buffer overflow / fatal (0xFF).
-    Overflow,
     /// FIR load start response (max coefficient count).
     FirLoadInfo { max_coeffs: u16 },
     /// Unknown response (raw bytes).
     Unknown(Vec<u8>),
+}
+
+/// For an error about an answer that wasn't expected.
+impl std::fmt::Display for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Error => f.write_str("refused by the device"),
+            Self::Failed(reason) => write!(f, "failed on the device {reason:02x?}"),
+            other => write!(f, "unexpected answer {other:02x?}"),
+        }
+    }
 }
 
 // -- Command builders --
@@ -252,6 +216,15 @@ pub fn invalidates_config_readback(command: u8) -> bool {
     )
 }
 
+/// Whether a command only concerns the channel setup of Dirac Live, which the
+/// flash holds from 0xC0000 on and which belongs to no preset.
+fn is_dirac_setup(payload: &[u8]) -> bool {
+    matches!(
+        *payload,
+        [CMD_READ_FLASH_FULL_ADDR | CMD_WRITE_FLASH_FULL_ADDR, bank, ..] if bank >= 0x0C
+    )
+}
+
 /// Commands that can replace preset/device context. Ordinary DSP/mute writes
 /// and the official modification-token bookkeeping do not change this context.
 pub fn invalidates_snapshot_context(payload: &[u8]) -> bool {
@@ -267,16 +240,123 @@ pub fn invalidates_snapshot_context(payload: &[u8]) -> bool {
                     as usize;
             !(addr >= token_start && addr + payload.len() - 3 <= token_start + 16)
         }
+        Some(CMD_WRITE_FLASH_FULL_ADDR) => !is_dirac_setup(payload),
         Some(
             CMD_ERASE_FLASH
             | CMD_WRITE_FLASH_BLOCK
             | CMD_FINISH_FLASH_BLOCK
-            | CMD_WRITE_FLASH_FULL_ADDR
             | CMD_LOAD_DSP_PROGRAM
             | CMD_RELOAD_E2PROM_HEADER,
         ) => true,
         _ => false,
     }
+}
+
+/// The preset that the device's own copy command copies to all others, whichever
+/// is active.
+pub const COPIED_PRESET: u8 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetChange {
+    Values,
+    Active,
+    Copies,
+    All,
+}
+
+impl PresetChange {
+    pub fn affects(self, slot: u8, active: u8) -> bool {
+        match self {
+            Self::Values | Self::Active => slot == active,
+            Self::Copies => slot != COPIED_PRESET,
+            Self::All => true,
+        }
+    }
+}
+
+/// Which stored presets `payload` changes. The device's own settings and its firmware aren't
+/// part of any.
+pub fn preset_change(payload: &[u8], dialect: &Dialect) -> Option<PresetChange> {
+    let ram_only = dialect.addr_len == AddrLen::Three && payload.get(1) == Some(&0xA0);
+    match *payload.first()? {
+        CMD_WRITE_DSP if ram_only => None,
+        CMD_WRITE_DSP | CMD_WRITE_BIQUAD | CMD_BYPASS_FILTER | CMD_FIR_LOAD_START => {
+            Some(PresetChange::Values)
+        }
+        CMD_WRITE_FLASH_BLOCK => {
+            let begins = payload.get(1).is_some_and(|block| block & 0x80 == 0);
+            begins.then_some(PresetChange::Active)
+        }
+        CMD_COPY_PRESET => Some(PresetChange::Copies),
+        CMD_SET_CONFIG | CMD_RESET | CMD_ENTER_BOOTLOADER | CMD_FINISH_FLASH_BLOCK => None,
+        CMD_WRITE_FLASH if payload.get(1) == Some(&crate::eeprom::FLASH_PAGE) => None,
+        CMD_LOAD_DSP_PROGRAM | CMD_RELOAD_E2PROM_HEADER => None,
+        _ => invalidates_snapshot_context(payload).then_some(PresetChange::All),
+    }
+}
+
+/// Whether `payload` is a packet of the device's own firmware, for its signal processor or
+/// for the chip that does the USB. `24` isn't: Device Console sends it before the first one,
+/// but also after a change of the sources that can be selected.
+pub fn is_firmware_packet(payload: &[u8]) -> bool {
+    matches!(
+        payload.first(),
+        Some(&(CMD_LOAD_DSP_PROGRAM | CMD_COM_FW_UPGRADE))
+    )
+}
+
+/// How long the device may take to answer `payload`, if that is longer than usual. Before a
+/// firmware it erases the old one, and Device Console waits for that without a limit.
+pub fn longest_answer(payload: &[u8]) -> Option<Duration> {
+    let seconds = match *payload.first()? {
+        _ if is_firmware_packet(payload) => 240,
+        CMD_ERASE_FLASH | CMD_RELOAD_E2PROM_HEADER => 60,
+        CMD_COPY_PRESET
+        | CMD_RESET
+        | CMD_ENTER_BOOTLOADER
+        | CMD_WRITE_FLASH_BLOCK
+        | CMD_FINISH_FLASH_BLOCK => 35,
+        _ => return None,
+    };
+    Some(Duration::from_secs(seconds))
+}
+
+/// The commands with a full flash address don't reach the tokens.
+pub fn touches_tokens(payload: &[u8]) -> bool {
+    let (addr, len) = match *payload {
+        [CMD_READ_FLASH, hi, lo, count, ..] => (u16::from_be_bytes([hi, lo]), usize::from(count)),
+        [CMD_WRITE_FLASH, hi, lo, ref data @ ..] => (u16::from_be_bytes([hi, lo]), data.len()),
+        _ => return false,
+    };
+    let (hi, lo) = crate::eeprom::TOKENS_ADDR;
+    let tokens = usize::from(u16::from_be_bytes([hi, lo]));
+    let start = usize::from(addr);
+    start < tokens + 16 && start + len > tokens
+}
+
+/// Nobody selects two presets one after the other within this time.
+pub const SELECTIONS_APART: Duration = Duration::from_millis(2500);
+/// A 2x4 HD needs 3.4 s to load a preset.
+pub const LONGEST_PRESET_LOAD: Duration = Duration::from_secs(4);
+
+/// The blocks a preset is written in as a whole.
+pub const BLOCK_PRESET_VALUES: u8 = 0x01;
+pub const BLOCK_PRESET_BYPASS: u8 = 0x02;
+
+pub fn written_tokens(payload: &[u8]) -> Vec<(u8, [u8; 4])> {
+    let [CMD_WRITE_FLASH, hi, lo, ref data @ ..] = *payload else {
+        return Vec::new();
+    };
+    let start = u16::from_be_bytes([hi, lo]);
+    let (hi, lo) = crate::eeprom::TOKENS_ADDR;
+    let tokens = u16::from_be_bytes([hi, lo]);
+    (0..4)
+        .filter_map(|slot| {
+            let offset = (tokens + u16::from(slot) * 4).checked_sub(start)?;
+            let token = data.get(usize::from(offset)..)?.first_chunk::<4>()?;
+            Some((slot, *token))
+        })
+        .collect()
 }
 
 /// Build a Reset command.
@@ -342,6 +422,15 @@ pub fn finish_flash_block(block_id: u8) -> Vec<u8> {
 /// Build a DSP version query command.
 pub fn read_dsp_version() -> Vec<u8> {
     vec![CMD_READ_DSP_VERSION]
+}
+
+/// Whether the signal processor runs, going by the answer to that query. A refusal
+/// says nothing about it.
+pub fn signal_processor_runs(answer: &[u8]) -> Option<bool> {
+    match *answer {
+        [CMD_READ_DSP_VERSION, version, ..] => Some(version != 0),
+        _ => None,
+    }
 }
 
 /// Build a WriteDSP command.
@@ -439,12 +528,12 @@ pub fn write_dsp_int(addr: u16, value: u16) -> Vec<u8> {
 pub fn write_polarity(addr: u16, inverted: bool, dialect: &Dialect) -> Vec<u8> {
     match dialect.value_format {
         ValueFormat::Float32 => write_dsp_int(addr, u16::from(inverted)),
-        ValueFormat::FixedPoint => write_dsp(
-            addr,
-            dialect::polarity_value(inverted, dialect),
-            true,
-            dialect,
-        ),
+        ValueFormat::FixedPoint => {
+            let gain: u32 = if inverted { 0xFF80_0000 } else { 0x0080_0000 };
+            let mut cmd = write_dsp_header(addr, true, dialect);
+            cmd.extend_from_slice(&gain.to_be_bytes());
+            cmd
+        }
     }
 }
 
@@ -484,6 +573,9 @@ pub fn write_dsp_linked_u32(addr: u16, value: u32, linked_addrs: &[u16]) -> Vec<
     cmd
 }
 
+/// The most words one read can return.
+pub const READ_WORDS_MAX: u8 = 14;
+
 /// Build a ReadFloats command. Reads `count` float values starting at `addr`.
 /// Maximum count is 14 per request.
 pub fn read_floats(addr: u16, count: u8, dialect: &Dialect) -> Vec<u8> {
@@ -492,7 +584,7 @@ pub fn read_floats(addr: u16, count: u8, dialect: &Dialect) -> Vec<u8> {
         CMD_READ_FLOATS,
         (addr >> 8) as u8,
         addr as u8,
-        count.min(14),
+        count.min(READ_WORDS_MAX),
     ]
 }
 
@@ -542,7 +634,8 @@ pub fn set_dre(enabled: bool) -> Vec<u8> {
     vec![CMD_SET_DRE, 0x00, if enabled { 0x01 } else { 0x00 }]
 }
 
-/// Build a CopyPreset command. sync: true = synchronous (0x00), false = async.
+/// Build a CopyPreset command, which copies [`COPIED_PRESET`]. sync: true =
+/// synchronous (0x00), false = async.
 pub fn copy_preset(sync: bool) -> Vec<u8> {
     if sync {
         vec![CMD_COPY_PRESET, 0x00]
@@ -572,48 +665,19 @@ pub fn fir_load_end() -> Vec<u8> {
     vec![CMD_RELOAD_DSP_PARAM]
 }
 
-/// Build a DiracDelayGain read command.
-pub fn dirac_delay_gain(channel_bitmask: u8) -> Vec<u8> {
-    vec![CMD_DIRAC_DELAY_GAIN, 0xA1, channel_bitmask]
-}
-
-/// Build a LogControl command.
-pub fn log_control(enable: bool) -> Vec<u8> {
-    vec![CMD_LOG_CONTROL, if enable { 0x01 } else { 0x00 }]
-}
-
-/// Build a write-to-D-flash command (`0x49`).
-///
-/// **This is not** an HDMI source-switch command. Wire shape is `[0x49][page_u8][32 data bytes]`
-/// per Device Console `dspMessage.js:WriteDFlashIdDspCmd`. Callers must
-/// supply exactly 32 bytes of data or the device will pad with garbage.
-pub fn write_dflash_id(page: u8, data: [u8; 32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(34);
-    out.push(CMD_WRITE_DFLASH_ID);
-    out.push(page);
-    out.extend_from_slice(&data);
-    out
-}
-
-/// Build a read-from-D-flash request (`0x46`). Reads 32 bytes of page `page`.
-/// Response format: `[0x46][page][32 data bytes]`.
-pub fn read_dflash_id(page: u8) -> Vec<u8> {
-    vec![CMD_READ_DFLASH_ID, page]
-}
-
 // -- Response parsing --
 
 /// Parse a response payload (already decoded from frame).
 pub fn parse_response(data: &[u8], dialect: &Dialect) -> Response {
     if data.is_empty() {
-        return Response::Error(vec![]);
+        return Response::Error;
     }
 
     match data[0] {
-        RESP_OVERFLOW => Response::Overflow,
+        RESP_FAILED => Response::Failed(data[1..].to_vec()),
         RESP_RESET_COMPLETE => Response::ResetComplete,
         RESP_PRESET_COMPLETE => Response::PresetComplete,
-        RESP_ERROR => Response::Error(data[1..].to_vec()),
+        RESP_ERROR => Response::Error,
 
         CMD_READ_HARDWARE_ID => {
             if data.len() >= 4 {
@@ -1071,11 +1135,39 @@ fn score_float_candidate(
     Some(score)
 }
 
-/// Check if a command opcode expects a specific response type.
-pub fn matches_response(cmd_opcode: u8, resp_opcode: u8) -> bool {
-    if resp_opcode == RESP_ERROR || resp_opcode == RESP_OVERFLOW {
-        return true; // errors match everything
+/// Whether the device loads a preset because of this command.
+pub fn loads_preset(payload: &[u8]) -> bool {
+    payload.first() == Some(&CMD_SET_CONFIG) && payload.get(2) != Some(&PRESET_CHANGE_WITHOUT_RESET)
+}
+
+/// Whether the signal processor may stand still if the device answers this to a request.
+pub fn says_processor_stopped(request: &[u8], answer: &Response) -> bool {
+    const NEEDS_IT: [u8; 3] = [CMD_READ_FLOATS, CMD_WRITE_DSP, CMD_RELOAD_DSP_PARAM];
+    match answer {
+        Response::Error => request.first().is_some_and(|code| NEEDS_IT.contains(code)),
+        Response::Failed(_) => true,
+        _ => false,
     }
+}
+
+/// Whether this is the first packet of one of a preset's two blocks.
+pub fn begins_preset_block(payload: &[u8]) -> bool {
+    matches!(
+        payload,
+        [
+            CMD_WRITE_FLASH_BLOCK,
+            BLOCK_PRESET_VALUES | BLOCK_PRESET_BYPASS,
+            ..
+        ]
+    )
+}
+
+/// Check if a response can belong to a request. A refusal names none, so it always can.
+pub fn matches_response(request: &[u8], resp_opcode: u8) -> bool {
+    if matches!(resp_opcode, RESP_ERROR | RESP_FAILED) {
+        return true;
+    }
+    let cmd_opcode = request.first().copied().unwrap_or(RESP_OK);
     match cmd_opcode {
         CMD_READ_HARDWARE_ID => resp_opcode == CMD_READ_HARDWARE_ID,
         CMD_READ_FLOATS => resp_opcode == CMD_READ_FLOATS,
@@ -1085,6 +1177,7 @@ pub fn matches_response(cmd_opcode: u8, resp_opcode: u8) -> bool {
             resp_opcode == CMD_SET_CONFIG
                 || resp_opcode == RESP_PRESET_COMPLETE
                 || resp_opcode == RESP_EVENT
+                || (!loads_preset(request) && resp_opcode == RESP_OK)
         }
         CMD_ENTER_BOOTLOADER => {
             resp_opcode == CMD_ENTER_BOOTLOADER
@@ -1108,6 +1201,58 @@ pub fn matches_response(cmd_opcode: u8, resp_opcode: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_presets_change_with_the_commands_that_write_them() {
+        let word = |save| write_dsp(28, -6.0, save, &Dialect::NEW);
+        for (payload, wanted) in [
+            (word(true), Some(PresetChange::Values)),
+            (word(false), None),
+            (
+                write_biquad(100, &[1.0; 5], &Dialect::NEW),
+                Some(PresetChange::Values),
+            ),
+            (fir_load_start(0), Some(PresetChange::Values)),
+            (fir_load_data(0, &[1.0]), None),
+            (write_flash_block(1, &[0], true), Some(PresetChange::Active)),
+            (write_flash_block(1, &[0], false), None),
+            (copy_preset(true), Some(PresetChange::Copies)),
+            (vec![CMD_ERASE_FLASH, 0], Some(PresetChange::All)),
+            (write_flash(0xFF, 0xA3, &[3]), None),
+            (write_flash(0x10, 0, &[3]), Some(PresetChange::All)),
+            (
+                vec![CMD_WRITE_FLASH_FULL_ADDR, 0, 0xFF, 0xC8, 1],
+                Some(PresetChange::All),
+            ),
+            (vec![CMD_WRITE_FLASH_FULL_ADDR, 0x0C, 0, 0, 1], None),
+            (write_flash(0xFF, 0xCC, &[1, 2, 3, 4]), None),
+            (set_config(1, PRESET_CHANGE_NORMAL), None),
+            (set_volume(20), None),
+        ] {
+            assert_eq!(
+                preset_change(&payload, &Dialect::NEW),
+                wanted,
+                "{payload:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_write_names_its_preset() {
+        let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(
+            written_tokens(&write_flash(0xFF, 0xD0, &tokens)),
+            [(2, [1, 2, 3, 4]), (3, [5, 6, 7, 8])]
+        );
+        assert_eq!(
+            written_tokens(&write_flash(0xFF, 0xC6, &tokens)),
+            [(0, [3, 4, 5, 6])]
+        );
+        assert!(written_tokens(&write_flash(0xFF, 0xD8, &tokens)).is_empty());
+        assert!(touches_tokens(&read_flash(0xFF, 0xC8, 16)));
+        assert!(!touches_tokens(&read_flash(0xFF, 0xD8, 4)));
+        assert!(!touches_tokens(&read_flash_full_addr(0xFFC8, 16)));
+    }
     use crate::dialect::Dialect;
 
     #[test]
@@ -1366,8 +1511,17 @@ mod tests {
     }
 
     #[test]
-    fn set_config_matches_event_response_opcode() {
-        assert!(matches_response(CMD_SET_CONFIG, RESP_EVENT));
+    fn a_preset_change_is_over_when_the_preset_is_loaded() {
+        for (mode, plain_ack) in [
+            (PRESET_CHANGE_WITHOUT_RESET, true),
+            (PRESET_CHANGE_RELOAD_SAME_SLOT, false),
+            (PRESET_CHANGE_NORMAL, false),
+        ] {
+            let request = set_config(1, mode);
+            assert_eq!(matches_response(&request, RESP_OK), plain_ack, "{mode}");
+            assert!(matches_response(&request, RESP_PRESET_COMPLETE));
+            assert!(matches_response(&request, RESP_EVENT));
+        }
     }
 
     #[test]
@@ -1377,7 +1531,7 @@ mod tests {
 
     #[test]
     fn enter_bootloader_matches_reset_complete() {
-        assert!(matches_response(CMD_ENTER_BOOTLOADER, RESP_RESET_COMPLETE));
+        assert!(matches_response(&enter_bootloader(), RESP_RESET_COMPLETE));
     }
 
     #[test]
@@ -1390,7 +1544,7 @@ mod tests {
 
     #[test]
     fn finish_flash_block_matches_event_response_opcode() {
-        assert!(matches_response(CMD_FINISH_FLASH_BLOCK, RESP_EVENT));
+        assert!(matches_response(&finish_flash_block(0x02), RESP_EVENT));
     }
 
     #[test]
@@ -1739,7 +1893,7 @@ mod tests {
     fn parse_error_response() {
         let resp = parse_response(&[0x00], &Dialect::NEW);
         match resp {
-            Response::Error(data) => assert!(data.is_empty()),
+            Response::Error => {}
             _ => panic!("expected Error"),
         }
     }

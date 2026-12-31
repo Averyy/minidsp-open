@@ -6,7 +6,12 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use minidsp::client::{ClientError, MiniDspClient};
+use minidsp::queue::Priority;
 use minidsp_protocol::commands;
+use minidsp_protocol::device::dsp::{BmMixer, DEFAULT_PEQ_FREQS_HZ};
+use minidsp_protocol::status::{
+    BmChannelConfig, BmChannelPatch, BmMixerCellConfig, BmMixerCellPatch, BmStateConfig,
+};
 use std::sync::Arc;
 
 pub(super) async fn get_display(
@@ -21,7 +26,7 @@ pub(super) async fn get_display(
     let resp = client
         .raw_command(
             minidsp_protocol::commands::read_flash(0xFF, 0xE8, 2),
-            minidsp::queue::Priority::Normal,
+            Priority::Normal,
         )
         .await
         .map_err(ApiError::failed)?;
@@ -62,9 +67,10 @@ pub(super) async fn set_display(
         .map(commands::set_display_brightness)
         .into_iter()
         .chain(idle_time.map(commands::set_display_idle_time));
+    let _operation = WorkGuard::shared(state.clone(), id)?;
     for write in writes {
         client
-            .raw_command(write, minidsp::queue::Priority::High)
+            .execute_write(write, Priority::High, "set display")
             .await
             .map_err(ApiError::client)?;
     }
@@ -82,7 +88,7 @@ pub(super) async fn get_dre(
     let resp = client
         .raw_command(
             minidsp_protocol::commands::read_flash(0xFF, 0xED, 1),
-            minidsp::queue::Priority::Normal,
+            Priority::Normal,
         )
         .await
         .map_err(ApiError::failed)?;
@@ -109,8 +115,9 @@ pub(super) async fn set_dre(
             .as_bool()
             .ok_or_else(|| ApiError::bad_request("enabled must be true or false"))?,
     };
+    let _operation = WorkGuard::shared(state.clone(), id)?;
     client
-        .raw_command(commands::set_dre(enabled), minidsp::queue::Priority::High)
+        .execute_write(commands::set_dre(enabled), Priority::High, "set DRE")
         .await
         .map_err(ApiError::client)?;
     Ok(StatusCode::OK)
@@ -124,7 +131,7 @@ pub(super) async fn get_tokens(
     let resp = client
         .raw_command(
             minidsp_protocol::commands::read_flash(0xFF, 0xC8, 16),
-            minidsp::queue::Priority::Normal,
+            Priority::Normal,
         )
         .await
         .map_err(ApiError::failed)?;
@@ -150,7 +157,7 @@ pub(super) async fn get_verify_program(
     let resp = client
         .raw_command(
             minidsp_protocol::commands::read_flash(0xFF, 0xA3, 9),
-            minidsp::queue::Priority::Normal,
+            Priority::Normal,
         )
         .await
         .map_err(ApiError::failed)?;
@@ -178,111 +185,100 @@ pub(super) async fn reset_peq_to_defaults(
     Path(id): Path<usize>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client = get_ready_device_or_404(&state, id).await?;
-    let _operation = WorkGuard::exclusive(state.clone(), id)?;
+    let _operation = WorkGuard::exclusive(state.clone(), id, &client)?;
     let touched = client.reset_all_peq_to_defaults().await;
     if !matches!(touched, Err(ClientError::Unsupported)) {
-        state
-            .persist_device_shadow_after_preset_mutation(&client)
-            .await;
+        state.persist_device_shadow(&client).await;
     }
     Ok(Json(serde_json::json!({
         "status": "peq_reset",
         "bands_reset": touched.map_err(ApiError::client)?,
-        "default_frequencies_hz": client.default_peq_frequencies(),
+        "default_frequencies_hz": DEFAULT_PEQ_FREQS_HZ,
     })))
 }
 
-/// `GET /devices/{id}/peq/default-frequencies` — return the official
-/// Device Console default PEQ band frequency schedule (20, 40, 80, 160,
-/// 320, 640, 1280, 2560, 5120, 10240 Hz). Useful for UI clients that want
-/// to render the same default labels as the official app after a reset.
+/// `GET /devices/{id}/peq/default-frequencies` — the frequency Device Console
+/// shows for each band after a reset, in the order of the band numbers.
 pub(super) async fn get_default_peq_frequencies(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let client = get_ready_device_or_404(&state, id).await?;
+    get_ready_device_or_404(&state, id).await?;
     Ok(Json(serde_json::json!({
-        "frequencies_hz": client.default_peq_frequencies(),
+        "frequencies_hz": DEFAULT_PEQ_FREQS_HZ,
     })))
+}
+
+async fn device_with_bass_management(
+    state: &DaemonState,
+    id: usize,
+) -> ApiResult<Arc<MiniDspClient>> {
+    let client = get_ready_device_or_404(state, id).await?;
+    if client.supports_bass_management() {
+        Ok(client)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "device does not support bass management",
+        ))
+    }
 }
 
 pub(super) async fn get_bm_state(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<usize>,
-) -> ApiResult<Json<minidsp_protocol::status::BmStateConfig>> {
-    let client = get_ready_device_or_404(&state, id).await?;
-    if !client.supports_bass_management() {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "device does not support bass management",
-        ));
-    }
-    let bm = client
-        .read_bass_management_state()
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(bm))
+) -> ApiResult<Json<BmStateConfig>> {
+    let client = device_with_bass_management(&state, id).await?;
+    let bm = client.read_bass_management_state().await;
+    Ok(Json(bm.map_err(ApiError::client)?))
 }
 
 pub(super) async fn set_bm_channel_route(
     State(state): State<Arc<DaemonState>>,
     Path((id, ch)): Path<(usize, u8)>,
-    Json(patch): Json<minidsp_protocol::status::BmChannelPatch>,
-) -> ApiResult<Json<minidsp_protocol::status::BmChannelConfig>> {
-    let client = get_ready_device_or_404(&state, id).await?;
-    if !client.supports_bass_management() {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "device does not support bass management",
-        ));
-    }
-    client
-        .set_bm_channel(ch, patch)
-        .await
-        .map_err(|e| match e {
-            minidsp::client::ClientError::Unsupported => {
-                ApiError::new(StatusCode::NOT_IMPLEMENTED, e.to_string())
-            }
-            _ => ApiError::client(e),
-        })?;
-    let updated = client
-        .read_bm_channel(ch)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    state
-        .persist_device_shadow_after_preset_mutation(&client)
-        .await;
+    Json(patch): Json<BmChannelPatch>,
+) -> ApiResult<Json<BmChannelConfig>> {
+    let client = device_with_bass_management(&state, id).await?;
+    let _operation = WorkGuard::shared(state.clone(), id)?;
+    let written = client.set_bm_channel(ch, patch).await;
+    written.map_err(ApiError::client)?;
+    let updated = client.read_bm_channel(ch).await;
+    let updated = updated.map_err(ApiError::client)?;
+    state.persist_device_shadow(&client).await;
     Ok(Json(updated))
 }
 
 pub(super) async fn set_bm_mixer_cell_route(
     State(state): State<Arc<DaemonState>>,
     Path((id, row, col)): Path<(usize, u8, u8)>,
-    Json(patch): Json<minidsp_protocol::status::BmMixerCellPatch>,
-) -> ApiResult<Json<minidsp_protocol::status::BmMixerCellConfig>> {
-    let client = get_ready_device_or_404(&state, id).await?;
-    if !client.supports_bass_management() {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "device does not support bass management",
-        ));
-    }
-    client
-        .set_bm_mixer_cell(row, col, patch)
-        .await
-        .map_err(|e| match e {
-            minidsp::client::ClientError::Unsupported => {
-                ApiError::new(StatusCode::NOT_IMPLEMENTED, e.to_string())
-            }
-            _ => ApiError::client(e),
-        })?;
-    let updated = client
-        .read_bm_mixer_cell(row, col)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    state
-        .persist_device_shadow_after_preset_mutation(&client)
-        .await;
+    Json(patch): Json<BmMixerCellPatch>,
+) -> ApiResult<Json<BmMixerCellConfig>> {
+    set_bm_cell(state, id, BmMixer::Bass, row, col, patch).await
+}
+
+pub(super) async fn set_bm_output_mixer_cell_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, row, col)): Path<(usize, u8, u8)>,
+    Json(patch): Json<BmMixerCellPatch>,
+) -> ApiResult<Json<BmMixerCellConfig>> {
+    set_bm_cell(state, id, BmMixer::Output, row, col, patch).await
+}
+
+async fn set_bm_cell(
+    state: Arc<DaemonState>,
+    id: usize,
+    mixer: BmMixer,
+    row: u8,
+    col: u8,
+    patch: BmMixerCellPatch,
+) -> ApiResult<Json<BmMixerCellConfig>> {
+    let client = device_with_bass_management(&state, id).await?;
+    let _operation = WorkGuard::shared(state.clone(), id)?;
+    let written = client.set_bm_mixer_cell(mixer, row, col, patch).await;
+    written.map_err(ApiError::client)?;
+    let updated = client.read_bm_mixer_cell(mixer, row, col).await;
+    let updated = updated.map_err(ApiError::client)?;
+    state.persist_device_shadow(&client).await;
     Ok(Json(updated))
 }
 
@@ -291,24 +287,10 @@ pub(super) async fn copy_preset(
     Path(id): Path<usize>,
 ) -> ApiResult<StatusCode> {
     let client = get_ready_device_or_404(&state, id).await?;
-    let _operation = WorkGuard::exclusive(state.clone(), id)?;
-    // CopyPreset is followed by a verifyProgram read at 0xFFA3 to confirm the
-    // device persisted the copied preset slots cleanly. A status byte > 0x0D
-    // means the flash write failed and the cached preset is corrupt — bail
-    // before bumping the modification token so we don't lie to clients about
-    // a successful save.
-    client
-        .copy_preset_verified()
-        .await
-        .map_err(ApiError::client)?;
-    // CopyPreset overwrites the other preset slots from the active preset —
-    // that's a real preset mutation, not a transient master-status change. Bump the active
-    // preset's modification token so any client (Device Console, ezBEQ) that
-    // had a cached `<timestamp>` for it correctly detects the drift on next
-    // read instead of trusting stale state.
-    state
-        .persist_device_shadow_after_preset_mutation(&client)
-        .await;
+    let _operation = WorkGuard::exclusive(state.clone(), id, &client)?;
+    let copied = client.copy_preset_verified().await;
+    state.persist_device_shadow(&client).await;
+    copied.map_err(ApiError::client)?;
     Ok(StatusCode::OK)
 }
 
@@ -317,7 +299,7 @@ pub(super) async fn reset_active_preset_to_defaults(
     Path(id): Path<usize>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client = get_ready_device_or_404(&state, id).await?;
-    let _operation = WorkGuard::exclusive(state.clone(), id)?;
+    let _operation = WorkGuard::exclusive(state.clone(), id, &client)?;
     let preset = client.reset_active_preset_to_defaults().await;
     state.persist_device_shadow(&client).await;
     Ok(Json(serde_json::json!({
@@ -334,7 +316,7 @@ pub(super) async fn reset_preset_to_defaults_route(
     if preset >= client.profile().presets {
         return Err(ApiError::bad_request("unknown preset"));
     }
-    let _operation = WorkGuard::exclusive(state.clone(), id)?;
+    let _operation = WorkGuard::exclusive(state.clone(), id, &client)?;
     let result = client.reset_preset_to_defaults(preset).await;
     state.persist_device_shadow(&client).await;
     result.map_err(ApiError::client)?;
@@ -349,7 +331,7 @@ pub(super) async fn initialize_all_presets_to_defaults(
     Path(id): Path<usize>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client = get_ready_device_or_404(&state, id).await?;
-    let _operation = WorkGuard::exclusive(state.clone(), id)?;
+    let _operation = WorkGuard::exclusive(state.clone(), id, &client)?;
     let result = client.initialize_all_presets_to_defaults(true).await;
     state.persist_device_shadow(&client).await;
     result.map_err(ApiError::client)?;
@@ -364,6 +346,7 @@ pub(super) async fn reboot_device_route(
     Path(id): Path<usize>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client = get_ready_device_or_404(&state, id).await?;
+    let _operation = WorkGuard::exclusive(state.clone(), id, &client)?;
     client.reboot_device().await.map_err(ApiError::client)?;
     Ok(Json(serde_json::json!({
         "status": "rebooted",
@@ -375,7 +358,7 @@ pub(super) async fn enter_measurement_mode(
     Path(id): Path<usize>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client = get_ready_device_or_404(&state, id).await?;
-    let _operation = WorkGuard::exclusive(state.clone(), id)?;
+    let _operation = WorkGuard::exclusive(state.clone(), id, &client)?;
     let result = client.enter_measurement_mode().await;
     persist_after_bypass_change(&state, &client, &result).await;
     result.map_err(ApiError::client)?;
@@ -389,7 +372,7 @@ pub(super) async fn restore_measurement_mode(
     Path(id): Path<usize>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client = get_ready_device_or_404(&state, id).await?;
-    let _operation = WorkGuard::exclusive(state.clone(), id)?;
+    let _operation = WorkGuard::exclusive(state.clone(), id, &client)?;
     if !client.has_saved_measurement_state().await {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -413,8 +396,6 @@ async fn persist_after_bypass_change(
         result,
         Err(ClientError::Unsupported | ClientError::Conflict(_))
     ) {
-        state
-            .persist_device_shadow_after_preset_mutation(client)
-            .await;
+        state.persist_device_shadow(client).await;
     }
 }

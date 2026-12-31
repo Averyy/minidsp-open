@@ -87,7 +87,7 @@ jobs:
           enable-cache: false
       - run: uv run --no-project python tools/test-build-catalogue.py
       - run: uv run --offline --no-project python tools/test-live-validation.py
-      - run: node --test tools/test-status-page.cjs
+      - run: node --test tools/test-status-page.cjs tools/test-ezbeq-shim.cjs
 
   esp32:
     runs-on: ubuntu-latest

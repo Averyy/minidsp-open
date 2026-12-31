@@ -1,8 +1,9 @@
 use minidsp::client::MiniDspClient;
 use minidsp_daemon::state::{DaemonState, default_cache_path};
-use std::collections::HashSet;
+use minidsp_protocol::device::STARTUP_TIME;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USB_SCAN_INTERVAL: Duration = Duration::from_secs(3);
 const NETWORK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -197,6 +198,7 @@ pub async fn server(
             loop {
                 tokio::time::sleep(USB_SCAN_INTERVAL).await;
                 usb.scan(&state, false).await;
+                renew_converted_devices(&state).await;
             }
         }
     });
@@ -321,9 +323,25 @@ async fn bind_unix_socket() -> Option<tokio::net::UnixListener> {
 struct UsbScan {
     opened: HashSet<String>,
     failed: HashSet<String>,
+    first_seen: HashMap<String, Option<Instant>>,
 }
 
 impl UsbScan {
+    fn ready(&mut self, present: &HashSet<String>, startup: bool, now: Instant) -> Vec<String> {
+        self.first_seen.retain(|path, _| present.contains(path));
+        for path in present {
+            self.first_seen
+                .entry(path.clone())
+                .or_insert((!startup).then_some(now));
+        }
+        self.first_seen
+            .iter()
+            .filter(|(path, _)| !self.opened.contains(*path))
+            .filter(|(_, seen)| seen.is_none_or(|seen| now - seen >= STARTUP_TIME))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
     async fn scan(&mut self, state: &DaemonState, startup: bool) {
         let Ok(Ok(devices)) = tokio::task::spawn_blocking(minidsp::transport::hid::enumerate).await
         else {
@@ -333,14 +351,11 @@ impl UsbScan {
         self.opened.retain(|path| present.contains(path));
         self.failed.retain(|path| present.contains(path));
         let mut found = Vec::new();
-        for path in present {
-            if self.opened.contains(&path) {
-                continue;
-            }
+        for path in self.ready(&present, startup, Instant::now()) {
             match crate::open_usb(&path).await {
                 Ok(client) => {
-                    self.opened.insert(path);
-                    found.push(client);
+                    self.opened.insert(path.clone());
+                    found.push((path, client));
                 }
                 Err(error) if self.failed.insert(path.clone()) => {
                     tracing::warn!("Device {path}: {error}");
@@ -348,18 +363,23 @@ impl UsbScan {
                 Err(error) => tracing::debug!("Device {path}: {error}"),
             }
         }
-        found.sort_by_key(MiniDspClient::serial);
-        for (index, client) in found.into_iter().enumerate() {
+        found.sort_by_key(|(_, client)| client.serial());
+        for (index, (path, client)) in found.into_iter().enumerate() {
             let client = Arc::new(client);
             let (name, serial) = (client.profile().name, client.serial());
-            let id = if startup {
-                state.add_device(index, client).await;
-                Some(index)
+            let listed = if startup {
+                let added = state.add_device(index, client).await;
+                added.map(|()| Some(index))
             } else {
                 state.attach(client).await
             };
-            if let Some(id) = id {
-                tracing::info!("Device {id}: {name} (serial {serial})");
+            match listed {
+                Ok(Some(id)) => tracing::info!("Device {id}: {name} (serial {serial})"),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!("{name} (serial {serial}) doesn't answer: {error}; retrying");
+                    self.opened.remove(&path);
+                }
             }
         }
     }
@@ -369,6 +389,26 @@ async fn connect_network(url: &str, limit: Duration) -> Result<Arc<MiniDspClient
     match tokio::time::timeout(limit, crate::connect_transport_url(url, 0)).await {
         Ok(client) => client.map(Arc::new).map_err(|error| error.to_string()),
         Err(_) => Err("timed out connecting".into()),
+    }
+}
+
+/// A device that someone has converted to another model has other settings, so it is listed
+/// anew.
+async fn renew_converted_devices(state: &DaemonState) {
+    for old in state.converted_devices().await {
+        let url = old.transport_url();
+        let renewed = match connect_network(url, CONNECT_TIMEOUT).await {
+            Ok(client) => {
+                let name = client.profile().name;
+                let attached = state.attach(client).await;
+                attached.map(|_| name).map_err(|error| error.to_string())
+            }
+            Err(error) => Err(error),
+        };
+        match renewed {
+            Ok(name) => tracing::info!("Device {url} is a {name} now"),
+            Err(error) => tracing::debug!("Converted device {url}: {error}"),
+        }
     }
 }
 
@@ -390,7 +430,7 @@ async fn connect_static_devices(state: &Arc<DaemonState>, urls: Vec<String>) {
         let serial = match client {
             Ok(client) => {
                 let serial = client.serial();
-                if state.attach(client).await.is_some() {
+                if let Ok(Some(_)) = state.attach(client).await {
                     continue;
                 }
                 Some(serial)
@@ -415,7 +455,7 @@ async fn retry_static_device(state: Arc<DaemonState>, url: String, mut serial: O
         match connect_network(&url, CONNECT_TIMEOUT).await {
             Ok(client) => {
                 serial = Some(client.serial());
-                if state.attach(client).await.is_some() {
+                if let Ok(Some(_)) = state.attach(client).await {
                     return;
                 }
             }
@@ -451,7 +491,9 @@ async fn discover_devices(state: Arc<DaemonState>) {
                 }
                 match connect_network(&url, CONNECT_TIMEOUT).await {
                     Ok(client) => {
-                        state.attach(client).await;
+                        if let Err(error) = state.attach(client).await {
+                            tracing::debug!("Network device {url}: {error}");
+                        }
                     }
                     Err(error) => tracing::debug!("Network device {url}: {error}"),
                 }
@@ -464,6 +506,20 @@ async fn discover_devices(state: Arc<DaemonState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_unit_switched_on_later_gets_time_to_start() {
+        let mut scan = UsbScan::default();
+        let present = |path: &str| HashSet::from([path.to_owned()]);
+        let start = Instant::now();
+        assert_eq!(scan.ready(&present("a"), true, start), ["a"]);
+
+        let seen = start + USB_SCAN_INTERVAL;
+        assert!(scan.ready(&present("b"), false, seen).is_empty());
+        let early = seen + STARTUP_TIME - Duration::from_secs(1);
+        assert!(scan.ready(&present("b"), false, early).is_empty());
+        assert_eq!(scan.ready(&present("b"), false, seen + STARTUP_TIME), ["b"]);
+    }
 
     // minidsp-rs 8e987f9, daemon/src/config.rs:5-22, 49-84.
     #[test]

@@ -1,14 +1,16 @@
 //! Command queue with priority, batch execution, and level polling pause.
 
 use crate::reconnect::{ReconnectConfig, backoff_delay};
-use crate::transport::{Transport, TransportError};
+use crate::transport::{Identity, Transport, TransportError};
 use crate::transport::{tcp::TcpTransport, ws::WsTransport};
 use minidsp_protocol::commands::{self, Response};
 use minidsp_protocol::dialect::Dialect;
+use minidsp_protocol::packet;
+use minidsp_protocol::sequence::{INTERRUPTED, Sequence, next_turn};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, Notify, oneshot, watch};
 use tokio::time::Instant;
 
 /// Command priority levels.
@@ -39,6 +41,8 @@ struct QueuedCommand {
     replay_safe: bool,
     snapshot_token: Option<String>,
     batch_id: Option<u64>,
+    /// The program on the bridge that sent it.
+    program: Option<u32>,
     /// Changes the active preset, so it must not land while banks switch.
     preset_write: bool,
     timeout: Duration,
@@ -65,18 +69,9 @@ const MAX_REPLAYS: u32 = 2;
 /// or not at all.
 const MALFORMED_READ_GRACE: Duration = Duration::from_millis(750);
 const OWN_RELOAD_GRACE: Duration = Duration::from_secs(5);
-const DEFAULT_SLOW_COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn default_timeout_for_payload(payload: &[u8]) -> Duration {
-    match payload.first().copied() {
-        Some(
-            commands::CMD_COPY_PRESET
-            | commands::CMD_RESET
-            | commands::CMD_WRITE_FLASH_BLOCK
-            | commands::CMD_FINISH_FLASH_BLOCK,
-        ) => DEFAULT_SLOW_COMMAND_TIMEOUT,
-        _ => DEFAULT_COMMAND_TIMEOUT,
-    }
+    commands::longest_answer(payload).unwrap_or(DEFAULT_COMMAND_TIMEOUT)
 }
 
 /// Per-device command queue with priority scheduling.
@@ -95,17 +90,22 @@ struct QueueInner {
     snapshot_generation: std::sync::atomic::AtomicU64,
     queues: Mutex<[VecDeque<QueuedCommand>; 4]>,
     outage: StdMutex<Option<Outage>>,
-    /// Compared after reopening a USB device that has no serial string.
-    expected_serial: OnceLock<u32>,
+    /// What the device said about itself last.
+    identity: StdMutex<Option<Identity>>,
+    /// It is another model now.
+    is_outdated: std::sync::atomic::AtomicBool,
     // Outstanding `LevelsPause` guards; polling resumes when this is zero.
     levels_pauses: std::sync::atomic::AtomicUsize,
     // Outstanding `PresetWriteHold` guards.
     preset_write_holds: std::sync::atomic::AtomicUsize,
+    packets: StdMutex<Sequence>,
+    packets_ended: Notify,
     sequence: std::sync::atomic::AtomicU64,
     /// Preset reloads the device announced without a request from here.
     preset_reloads: std::sync::atomic::AtomicU64,
     /// Until when such an announcement can still belong to our own switch.
     own_reload_until: StdMutex<Option<Instant>>,
+    may_have_stopped: std::sync::atomic::AtomicBool,
     next_batch_id: std::sync::atomic::AtomicU64,
     // We default to new dialect for parsing responses; the client overrides this
     dialect: Mutex<Dialect>,
@@ -178,12 +178,16 @@ impl CommandQueue {
                     VecDeque::new(),
                 ]),
                 outage: StdMutex::new(None),
-                expected_serial: OnceLock::new(),
+                identity: StdMutex::default(),
+                is_outdated: std::sync::atomic::AtomicBool::new(false),
                 levels_pauses: std::sync::atomic::AtomicUsize::new(0),
                 preset_write_holds: std::sync::atomic::AtomicUsize::new(0),
+                packets: StdMutex::default(),
+                packets_ended: Notify::new(),
                 sequence: std::sync::atomic::AtomicU64::new(0),
                 preset_reloads: std::sync::atomic::AtomicU64::new(0),
                 own_reload_until: StdMutex::new(None),
+                may_have_stopped: std::sync::atomic::AtomicBool::new(false),
                 next_batch_id: std::sync::atomic::AtomicU64::new(1),
                 dialect: Mutex::new(Dialect::NEW),
                 reconnect_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -201,10 +205,20 @@ impl CommandQueue {
         *self.inner.dialect.lock().await = dialect;
     }
 
-    /// The serial number this queue's device reported, so that a reconnect
-    /// can't pick up another unit.
-    pub(crate) fn set_expected_serial(&self, serial: u32) {
-        let _ = self.inner.expected_serial.set(serial);
+    /// What this queue's device said about itself, so that a reconnect can't pick up another
+    /// unit, or the same one as another model.
+    pub(crate) fn set_identity(&self, identity: Identity) {
+        *self.inner.identity() = Some(identity);
+    }
+
+    pub(crate) fn identity(&self) -> Option<Identity> {
+        *self.inner.identity()
+    }
+
+    /// Whether the device came back as another model, because someone has converted it. This
+    /// queue gets no connection to it any more.
+    pub fn is_outdated(&self) -> bool {
+        self.inner.is_outdated()
     }
 
     pub async fn close(&self) -> Result<(), TransportError> {
@@ -229,7 +243,7 @@ impl CommandQueue {
     ) -> Result<Response, TransportError> {
         let timeout = default_timeout_for_payload(&payload);
         let qr = self
-            .execute_inner(payload, priority, false, true, timeout)
+            .execute_inner(payload, priority, None, false, true, timeout)
             .await?;
         Ok(qr.parsed)
     }
@@ -242,7 +256,7 @@ impl CommandQueue {
         timeout: Duration,
     ) -> Result<Response, TransportError> {
         let qr = self
-            .execute_inner(payload, priority, false, true, timeout)
+            .execute_inner(payload, priority, None, false, true, timeout)
             .await?;
         Ok(qr.parsed)
     }
@@ -256,12 +270,12 @@ impl CommandQueue {
         timeout: Duration,
     ) -> Result<(Response, u64), TransportError> {
         let qr = self
-            .execute_inner(payload, priority, false, true, timeout)
+            .execute_inner(payload, priority, None, false, true, timeout)
             .await?;
         Ok((qr.parsed, qr.sequence))
     }
 
-    /// Execute a command and return raw response bytes (for TCP bridge passthrough).
+    /// Execute a command and return raw response bytes.
     pub async fn execute_raw(
         &self,
         payload: Vec<u8>,
@@ -269,20 +283,21 @@ impl CommandQueue {
     ) -> Result<Vec<u8>, TransportError> {
         let timeout = default_timeout_for_payload(&payload);
         let qr = self
-            .execute_inner(payload, priority, true, false, timeout)
+            .execute_inner(payload, priority, None, true, false, timeout)
             .await?;
         Ok(qr.raw)
     }
 
-    /// Execute a command with a custom timeout and return raw response bytes.
-    pub async fn execute_raw_with_timeout(
+    /// Like `execute_raw`, for a program on the bridge.
+    pub async fn execute_raw_for(
         &self,
+        program: u32,
         payload: Vec<u8>,
         priority: Priority,
-        timeout: Duration,
     ) -> Result<Vec<u8>, TransportError> {
+        let timeout = default_timeout_for_payload(&payload);
         let qr = self
-            .execute_inner(payload, priority, true, false, timeout)
+            .execute_inner(payload, priority, Some(program), true, false, timeout)
             .await?;
         Ok(qr.raw)
     }
@@ -294,7 +309,7 @@ impl CommandQueue {
         timeout: Duration,
     ) -> Result<Vec<u8>, TransportError> {
         let qr = self
-            .execute_inner(payload, priority, true, true, timeout)
+            .execute_inner(payload, priority, None, true, true, timeout)
             .await?;
         Ok(qr.raw)
     }
@@ -303,13 +318,14 @@ impl CommandQueue {
         &self,
         payload: Vec<u8>,
         priority: Priority,
+        program: Option<u32>,
         allow_unknown_response: bool,
         allow_replay: bool,
         timeout: Duration,
     ) -> Result<QueueResponse, TransportError> {
         let (tx, rx) = oneshot::channel();
         {
-            let mut queues = self.inner.lock_queues_for_push(priority).await?;
+            let mut queues = (self.inner).lock_queues_for_push(priority, program).await?;
             queues[priority as usize].push_back(QueuedCommand {
                 replay_safe: allow_replay && is_replay_safe(&payload),
                 preset_write: is_preset_write(&payload),
@@ -318,6 +334,7 @@ impl CommandQueue {
                 response_tx: tx,
                 allow_unknown_response,
                 batch_id: None,
+                program,
                 timeout,
             });
         }
@@ -326,23 +343,16 @@ impl CommandQueue {
             .map_err(|_| TransportError::Io("response channel closed".into()))?
     }
 
-    /// Submit a batch of commands that execute contiguously.
-    pub async fn execute_batch(
-        &self,
-        commands: Vec<Vec<u8>>,
-        priority: Priority,
-    ) -> Result<Vec<Response>, TransportError> {
-        self.execute_batch_with_snapshot(commands, priority, None)
-            .await
-    }
-
-    /// The executor checks this precondition immediately before every send.
-    /// Conditional writes are never replayed after an ambiguous exchange.
+    /// Submit commands that execute contiguously, as long as the device is
+    /// still in the state `snapshot_token` was given for. The executor checks
+    /// that immediately before every send, and never replays one of them after
+    /// an ambiguous exchange. One that the device doesn't acknowledge ends the
+    /// batch, and its answer is the last one returned.
     pub async fn execute_batch_with_snapshot(
         &self,
         commands: Vec<Vec<u8>>,
         priority: Priority,
-        snapshot_token: Option<String>,
+        snapshot_token: &str,
     ) -> Result<Vec<Response>, TransportError> {
         let batch_id = self
             .inner
@@ -352,18 +362,19 @@ impl CommandQueue {
         let preset_write = commands.iter().any(|payload| is_preset_write(payload));
 
         {
-            let mut queues = self.inner.lock_queues_for_push(priority).await?;
+            let mut queues = self.inner.lock_queues_for_push(priority, None).await?;
             for payload in commands {
                 let (tx, rx) = oneshot::channel();
                 queues[priority as usize].push_back(QueuedCommand {
-                    replay_safe: snapshot_token.is_none() && is_replay_safe(&payload),
-                    snapshot_token: snapshot_token.clone(),
+                    replay_safe: false,
+                    snapshot_token: Some(snapshot_token.to_owned()),
+                    timeout: default_timeout_for_payload(&payload),
                     payload,
                     response_tx: tx,
                     allow_unknown_response: false,
                     batch_id: Some(batch_id),
+                    program: None,
                     preset_write,
-                    timeout: Duration::from_secs(30),
                 });
                 receivers.push(rx);
             }
@@ -376,7 +387,11 @@ impl CommandQueue {
             let qr = rx
                 .await
                 .map_err(|_| TransportError::Io("response channel closed".into()))??;
+            let is_done = matches!(qr.parsed, Response::Ack);
             responses.push(qr.parsed);
+            if !is_done {
+                break;
+            }
         }
         Ok(responses)
     }
@@ -428,11 +443,21 @@ impl CommandQueue {
 
     /// Changes whenever the device may have replaced its volatile state.
     pub(crate) fn volatile_epoch(&self) -> u64 {
-        self.reconnect_epoch()
-            + self
-                .inner
-                .preset_reloads
-                .load(std::sync::atomic::Ordering::Relaxed)
+        self.reconnect_epoch() + self.preset_reloads()
+    }
+
+    /// Whether an answer since the last call says that the signal processor may stand still.
+    pub(crate) fn take_doubt(&self) -> bool {
+        self.inner
+            .may_have_stopped
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many times the device has loaded a preset without a request from here.
+    pub(crate) fn preset_reloads(&self) -> u64 {
+        self.inner
+            .preset_reloads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn reconnect_epoch(&self) -> u64 {
@@ -447,26 +472,69 @@ impl CommandQueue {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// `program` has gone, or goes on with something else. Nobody has to wait for its next
+    /// packet any more, nor has what is done here for it.
+    pub fn end_packets_of(&self, program: u32) {
+        self.inner.packets().end_packets_of(program);
+        self.inner.packets_ended.notify_waiters();
+        self.start_executor();
+    }
+
+    /// Whether a program is sending packets that nothing may get between.
+    pub fn is_sending_packets(&self) -> bool {
+        let now = Instant::now().into_std();
+        self.inner.packets().awaited(now).is_some()
+    }
+
+    /// Until when `program` has to wait for another one's next packet.
+    pub fn waits_until(&self, program: u32) -> Option<Instant> {
+        let now = Instant::now().into_std();
+        let until = self.inner.packets().waits_until(Some(program), now);
+        until.map(Instant::from_std)
+    }
+
+    pub async fn wait_for_turn_of(&self, program: u32) {
+        loop {
+            let ended = self.inner.packets_ended.notified();
+            let Some(until) = self.waits_until(program) else {
+                return;
+            };
+            tokio::select! {
+                () = ended => {}
+                () = tokio::time::sleep_until(until) => {}
+            }
+        }
+    }
+
     fn start_executor(&self) {
         let queue = self.inner.clone();
-        tokio::spawn(async move { queue.process_next().await });
+        tokio::spawn(async move {
+            while let Some(until) = queue.process_next().await {
+                tokio::time::sleep_until(until).await;
+            }
+        });
     }
 }
 
 impl QueueInner {
-    /// Only reads and raw bridge commands are turned away from a full queue. A
-    /// mute has to get in behind a long batch.
+    /// Only reads and raw bridge commands are turned away from a full queue, a mute
+    /// never, and neither is the packet that everybody else waits for. The commands of a
+    /// batch are over soon and don't fill it.
     async fn lock_queues_for_push(
         &self,
         priority: Priority,
+        program: Option<u32>,
     ) -> Result<tokio::sync::MutexGuard<'_, [VecDeque<QueuedCommand>; 4]>, TransportError> {
         let queues = self.queues.lock().await;
         if self.is_shutdown() {
             return Err(TransportError::Disconnected);
         }
-        if priority < Priority::High
-            && queues.iter().map(VecDeque::len).sum::<usize>() >= MAX_QUEUE_DEPTH
-        {
+        let waiting = queues.iter().flatten();
+        let counts = |cmd: &&QueuedCommand| cmd.batch_id.is_none() && !cmd.response_tx.is_closed();
+        let is_full = waiting.filter(counts).count() >= MAX_QUEUE_DEPTH;
+        let awaited = self.packets().awaited(Instant::now().into_std());
+        let is_awaited = program.is_some() && awaited.is_some_and(|(next, _)| next == program);
+        if priority < Priority::High && is_full && !is_awaited {
             return Err(TransportError::Busy);
         }
         Ok(queues)
@@ -491,14 +559,15 @@ impl QueueInner {
         ))
     }
 
-    async fn process_next(&self) {
+    /// Returns until when the commands left in the queue have to wait.
+    async fn process_next(&self) -> Option<Instant> {
         let _processing = self.processing.lock().await;
         let mut shutdown = self.shutdown_rx.clone();
         if !self.is_shutdown() {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => {}
-                _ = self.drain_commands() => return,
+                until = self.drain_commands() => return until,
             }
         }
         self.batch_active
@@ -511,11 +580,31 @@ impl QueueInner {
         if shutdown.has_changed().is_err() {
             let _ = self.transport.lock().await.close().await;
         }
+        None
     }
 
-    async fn drain_commands(&self) {
+    fn packets(&self) -> std::sync::MutexGuard<'_, Sequence> {
+        self.packets.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn await_next(&self, next: Option<u32>, pause: Duration) {
+        let until = Instant::now() + pause;
+        self.packets().await_next(next, until.into_std());
+    }
+
+    /// `cmd` is the next one. Whether the device would write it to a wrong place.
+    fn is_misplaced(&self, cmd: &QueuedCommand) -> bool {
+        self.packets_ended.notify_waiters();
+        let mut packets = self.packets();
+        packets.note_turn_of(cmd.program);
+        cmd.program
+            .is_some_and(|program| packets.is_misplaced(program, &cmd.payload))
+    }
+
+    async fn drain_commands(&self) -> Option<Instant> {
         let mut active_batch = None;
         loop {
+            let mut waits_until = None;
             let cmd = {
                 let mut queues = self.queues.lock().await;
                 let batch_priority = active_batch.and_then(|id| {
@@ -532,17 +621,26 @@ impl QueueInner {
                             .preset_write_holds
                             .load(std::sync::atomic::Ordering::SeqCst)
                             != 0;
-                        queues.iter_mut().rev().find_map(|queue| {
-                            let next = queue.iter().position(|cmd| !(held && cmd.preset_write))?;
+                        let awaited = self.packets().awaited(Instant::now().into_std());
+                        let may_go = |cmd: &QueuedCommand| match awaited {
+                            Some((next, _)) => next.is_some() && cmd.program == next,
+                            None => !(held && cmd.preset_write),
+                        };
+                        let next = queues.iter_mut().rev().find_map(|queue| {
+                            let next = queue.iter().position(may_go)?;
                             queue.remove(next)
-                        })
+                        });
+                        if queues.iter().any(|queue| !queue.is_empty()) {
+                            waits_until = awaited.map(|(_, until)| until.into());
+                        }
+                        next
                     }
                 }
             };
             let Some(cmd) = cmd else {
                 self.batch_active
                     .store(false, std::sync::atomic::Ordering::Relaxed);
-                return;
+                return waits_until;
             };
             active_batch = cmd.batch_id;
             self.batch_active
@@ -551,6 +649,16 @@ impl QueueInner {
             // not land when an unplugged device comes back.
             if cmd.response_tx.is_closed() {
                 continue;
+            }
+            if self.is_misplaced(&cmd) {
+                tracing::warn!("{INTERRUPTED}");
+                let refused = Err(TransportError::PreconditionFailed);
+                let _ = cmd.response_tx.send(refused);
+                continue;
+            }
+            let next = (cmd.program).and_then(|program| next_turn(program, &cmd.payload));
+            if let Some((next, pause)) = next {
+                self.await_next(next, cmd.timeout + pause);
             }
             let mut replays = 0;
             let result = loop {
@@ -589,8 +697,12 @@ impl QueueInner {
                 }
                 break result;
             };
-            if result.is_err() && cmd.batch_id.is_some() {
+            let is_done = matches!(&result, Ok(answer) if matches!(answer.parsed, Response::Ack));
+            if !is_done && cmd.batch_id.is_some() {
                 self.fail_rest_of_batch(cmd.batch_id).await;
+            }
+            if let Some((next, pause)) = next {
+                self.await_next(next, pause);
             }
             let _ = cmd.response_tx.send(result);
         }
@@ -629,13 +741,15 @@ impl QueueInner {
         for message in transport.take_pending().await {
             self.note_unsolicited(&message);
         }
-        if request_opcode == commands::CMD_SET_CONFIG {
+        if commands::loads_preset(&cmd.payload) {
             *self.own_reload() = Some(deadline + OWN_RELOAD_GRACE);
         }
-        transport.send_frame(&cmd.payload).await?;
+        tokio::time::timeout_at(deadline, transport.send_frame(&cmd.payload))
+            .await
+            .unwrap_or(Err(TransportError::Timeout))?;
 
         loop {
-            let mut raw = match transport
+            let raw = match transport
                 .recv_frame(remaining_timeout_ms(deadline)?.min(500))
                 .await
             {
@@ -643,24 +757,14 @@ impl QueueInner {
                 Err(TransportError::Timeout) => continue,
                 Err(err) => return Err(err),
             };
-            // Trim HID echo garbage: for write commands, real DSP100/2x4 HD hardware
-            // returns an unframed 0x01-prefixed echo of the full 64-byte HID buffer.
-            // decode_hid_response strips the 0x01 prefix but returns all 63 trailing
-            // bytes including garbage. Trim to the original request length so TCP
-            // bridge clients (Device Console, minidsp-rs) only see the echoed command.
-            if commands::is_write_command(request_opcode)
-                && raw.first().copied() == cmd.payload.first().copied()
-                && raw.len() > cmd.payload.len()
-            {
-                raw.truncate(cmd.payload.len());
-            }
+            let raw = packet::answer_to(&cmd.payload, raw);
             let response = {
                 let dialect = self.dialect.lock().await;
                 commands::parse_response_for_request(&cmd.payload, &raw, &dialect)
             };
             let response_opcode = raw.first().copied().unwrap_or(commands::RESP_OK);
 
-            if !commands::matches_response(request_opcode, response_opcode) {
+            if !commands::matches_response(&cmd.payload, response_opcode) {
                 self.note_unsolicited(&raw);
                 tracing::debug!(
                     "queue: skipping stale response {:02x?} for request {:02x?}",
@@ -707,10 +811,12 @@ impl QueueInner {
                 continue;
             }
 
-            if cmd.snapshot_token.is_some() && !matches!(response, Response::Ack) {
-                return Err(TransportError::Io(
-                    "conditional mute write was not acknowledged".into(),
-                ));
+            if matches!(response, Response::Error | Response::Failed(_)) {
+                tracing::debug!("{:02x?}: {response}", cmd.payload);
+            }
+            if commands::says_processor_stopped(&cmd.payload, &response) {
+                self.may_have_stopped
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
             }
             if response_opcode == commands::RESP_PRESET_COMPLETE {
                 *self.own_reload() = None;
@@ -760,7 +866,8 @@ impl QueueInner {
         let mut attempts_here = 0;
 
         loop {
-            if config.max_retries != 0 && attempts_here >= config.max_retries {
+            let has_given_up = config.max_retries != 0 && attempts_here >= config.max_retries;
+            if has_given_up || self.is_outdated() {
                 return Err(TransportError::Disconnected);
             }
             let (next_attempt, attempt, give_up) = {
@@ -817,11 +924,30 @@ impl QueueInner {
         self.outage.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn identity(&self) -> std::sync::MutexGuard<'_, Option<Identity>> {
+        self.identity.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_outdated(&self) -> bool {
+        self.is_outdated.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn reopen_transport(&self) -> Result<(), TransportError> {
         let mut transport = self.transport.lock().await;
-        let reopened = transport
-            .reconnect(self.expected_serial.get().copied())
-            .await?;
+        let known = *self.identity();
+        let reopened = transport.reconnect(known.map(|known| known.serial)).await?;
+        if let Some(known) = known {
+            let found = known.ask_again(&*reopened).await;
+            if !found.is_same_model(&known) {
+                let _ = reopened.close().await;
+                self.is_outdated
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(TransportError::Io(
+                    "the MiniDSP is another model than before".into(),
+                ));
+            }
+            *self.identity() = Some(found);
+        }
         *transport = reopened;
         Ok(())
     }
@@ -846,7 +972,7 @@ fn is_preset_write(payload: &[u8]) -> bool {
 
 // Only known reads and absolute-value writes can survive uncertain delivery.
 // FIR staging, reset/persistence operations, and unknown opcodes stay excluded.
-fn is_replay_safe(payload: &[u8]) -> bool {
+pub(crate) fn is_replay_safe(payload: &[u8]) -> bool {
     matches!(
         payload.first().copied(),
         Some(
@@ -946,6 +1072,7 @@ mod tests {
         reopening: Arc<tokio::sync::Notify>,
         reopen: Arc<tokio::sync::Notify>,
         slow_reopen: bool,
+        takes_no_data: bool,
     }
 
     impl FakeTransport {
@@ -958,6 +1085,7 @@ mod tests {
                 reopening: Arc::default(),
                 reopen: Arc::default(),
                 slow_reopen: false,
+                takes_no_data: false,
             }
         }
     }
@@ -972,6 +1100,9 @@ mod tests {
             let sent = self.sent.clone();
             let payload = payload.to_vec();
             Box::pin(async move {
+                if self.takes_no_data {
+                    std::future::pending::<()>().await;
+                }
                 sent.lock().unwrap().push(payload);
                 Ok(())
             })
@@ -1159,7 +1290,7 @@ mod tests {
             ));
             assert!(
                 queue
-                    .execute_batch(vec![commands::set_source(3)], Priority::High)
+                    .execute_batch_with_snapshot(vec![commands::set_source(3)], Priority::High, "")
                     .await
                     .is_err()
             );
@@ -1467,12 +1598,17 @@ mod tests {
         let sent = transport.sent.clone();
         let responses = transport.responses.clone();
         let queue = CommandQueue::new(Box::new(transport));
-        let batch = queue.clone();
-        let batch = tokio::spawn(async move {
-            let writes = vec![commands::set_source(1); MAX_QUEUE_DEPTH + 2];
-            batch.execute_batch(writes, Priority::Normal).await
-        });
+        let source = |queue: CommandQueue| async move {
+            queue
+                .execute(commands::set_source(1), Priority::Normal)
+                .await
+        };
+        let mut waiting = vec![tokio::spawn(source(queue.clone()))];
         while sent.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        waiting.extend((0..MAX_QUEUE_DEPTH).map(|_| tokio::spawn(source(queue.clone()))));
+        while queue.queue_depth().await < MAX_QUEUE_DEPTH {
             tokio::task::yield_now().await;
         }
         assert!(matches!(
@@ -1491,7 +1627,38 @@ mod tests {
             .unwrap()
             .extend((0..MAX_QUEUE_DEPTH + 3).map(|_| Ok(vec![commands::RESP_OK])));
         mute.await.unwrap().unwrap();
-        batch.await.unwrap().unwrap();
+        for command in waiting {
+            command.await.unwrap().unwrap();
+        }
+    }
+
+    /// Everybody else waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_packet_of_a_fir_filter_gets_into_a_full_queue() {
+        let transport = FakeTransport::new((0..3).map(|_| Ok(vec![commands::RESP_OK])));
+        let sent = transport.sent.clone();
+        let queue = CommandQueue::new(Box::new(transport));
+        let packet = commands::fir_load_data(0, &[1.0]);
+        let send = || queue.execute_raw_for(7, packet.clone(), Priority::Normal);
+        send().await.unwrap();
+        let read = || queue.execute(commands::read_hardware_id(), Priority::Normal);
+        let mut waiting = futures_util::future::join_all((0..MAX_QUEUE_DEPTH).map(|_| read()));
+        let is_full = async {
+            while queue.queue_depth().await < MAX_QUEUE_DEPTH {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut waiting => unreachable!(),
+            () = is_full => {}
+        }
+        assert!(matches!(read().await, Err(TransportError::Busy)));
+        send().await.unwrap();
+        drop(waiting);
+        send().await.unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 3);
+        let next = tokio::time::timeout(Duration::from_secs(1), read());
+        assert!(next.await.is_err());
     }
 
     #[tokio::test]
@@ -1552,10 +1719,12 @@ mod tests {
         let queue = Arc::new(CommandQueue::new(Box::new(transport)));
         let worker = queue.clone();
         let batch = tokio::spawn(async move {
+            let token = worker.snapshot_token().unwrap();
             worker
-                .execute_batch(
+                .execute_batch_with_snapshot(
                     vec![commands::set_source(1), commands::set_source(2)],
                     Priority::High,
+                    &token,
                 )
                 .await
         });
@@ -1602,6 +1771,18 @@ mod tests {
                 .is_err()
         );
         assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_device_that_takes_no_data_blocks_nobody_for_good() {
+        let mut transport = FakeTransport::new([]);
+        transport.takes_no_data = true;
+        let queue = CommandQueue::new(Box::new(transport));
+        let answer = tokio::time::timeout(
+            Duration::from_secs(60),
+            queue.execute(commands::set_source(1), Priority::High),
+        );
+        assert!(matches!(answer.await, Ok(Err(TransportError::Timeout))));
     }
 
     #[tokio::test]
@@ -1836,6 +2017,7 @@ mod tests {
                 replay_safe: true,
                 snapshot_token: None,
                 batch_id: None,
+                program: None,
                 timeout: Duration::from_millis(5),
             });
             queues[Priority::High as usize].push_back(QueuedCommand {
@@ -1846,6 +2028,7 @@ mod tests {
                 replay_safe: true,
                 snapshot_token: None,
                 batch_id: None,
+                program: None,
                 timeout: Duration::from_millis(5),
             });
         }
@@ -1873,124 +2056,7 @@ mod tests {
         ));
     }
 
-    /// Regression test: WriteDSP response from real 2x4 HD hardware arrives as
-    /// a 63-byte buffer (0x01-prefix stripped by decode_hid_response, 63-1=62
-    /// bytes of payload). The queue must trim that down to the 8-byte echoed
-    /// command so TCP bridge clients see `0x13 0x80 0x00 0x16 0x02 0x00 0x00 0x00`
-    /// instead of `0x13 0x80 ... <54 bytes of garbage>`.
-    #[tokio::test]
-    async fn write_dsp_response_trimmed_to_request_length() {
-        // Simulate the raw response as returned by decode_hid_response for a
-        // 0x01-prefixed HID echo: first 8 bytes are the echoed command, the
-        // rest are HID buffer garbage from real hardware.
-        let request = vec![0x13u8, 0x80, 0x00, 0x16, 0x02, 0x00, 0x00, 0x00]; // WriteDSP
-        let mut oversized_response = request.clone();
-        // Append 55 bytes of garbage (0x01-prefix stripped, 63-byte buffer → 63 bytes;
-        // but we test the trim logic directly, so just append enough garbage).
-        oversized_response.extend(std::iter::repeat_n(0xed, 55));
-        assert_eq!(oversized_response.len(), 63);
-
-        let queue = CommandQueue::new(Box::new(FakeTransport::new([Ok(oversized_response)])));
-
-        let resp = queue
-            .execute_raw(request.clone(), Priority::High)
-            .await
-            .expect("execute_raw should succeed with oversized write echo");
-
-        // The raw returned to the TCP bridge must be exactly the echoed command, not 63 bytes.
-        assert_eq!(
-            resp.len(),
-            request.len(),
-            "raw response should be trimmed to request length ({}), got {} bytes: {:02x?}",
-            request.len(),
-            resp.len(),
-            resp
-        );
-        assert_eq!(
-            &resp[..],
-            &request[..],
-            "trimmed response should equal the echoed command"
-        );
-    }
-
-    /// Regression test: WriteFlashBlock (0x06) from the Device Console
-    /// preset-save pipeline also comes back as an oversized echoed HID buffer
-    /// on real hardware. The TCP bridge must trim that to the request length
-    /// instead of leaking the trailing junk into the Device Console parser.
-    #[tokio::test]
-    async fn write_flash_block_response_trimmed_to_request_length() {
-        let request = vec![0x06u8, 0x01, 0x04, 0x88, 0x97, 0x13, 0x0f, 0x00, 0x00];
-        let mut oversized_response = request.clone();
-        oversized_response.extend(std::iter::repeat_n(0xed, 54));
-        assert_eq!(oversized_response.len(), 63);
-
-        let queue = CommandQueue::new(Box::new(FakeTransport::new([Ok(oversized_response)])));
-
-        let resp = queue
-            .execute_raw(request.clone(), Priority::High)
-            .await
-            .expect("execute_raw should succeed with oversized write flash block echo");
-
-        assert_eq!(
-            resp.len(),
-            request.len(),
-            "raw flash-block response should be trimmed to request length ({}), got {} bytes: {:02x?}",
-            request.len(),
-            resp.len(),
-            resp
-        );
-        assert_eq!(
-            &resp[..],
-            &request[..],
-            "trimmed flash-block response should equal the echoed command"
-        );
-    }
-
-    /// Regression test: FinishFlashBlock (0x07) uses the same unframed HID
-    /// echo behavior as WriteFlashBlock (0x06), so the queue must trim the
-    /// fixed-size HID tail before returning the raw bytes to TCP clients.
-    #[tokio::test]
-    async fn finish_flash_block_response_trimmed_to_request_length() {
-        let request = vec![0x07u8, 0x02];
-        let mut oversized_response = request.clone();
-        oversized_response.extend(std::iter::repeat_n(0xed, 61));
-        assert_eq!(oversized_response.len(), 63);
-
-        let queue = CommandQueue::new(Box::new(FakeTransport::new([Ok(oversized_response)])));
-
-        let resp = queue
-            .execute_raw(request.clone(), Priority::High)
-            .await
-            .expect("execute_raw should succeed with oversized finish flash block echo");
-
-        assert_eq!(
-            resp.len(),
-            request.len(),
-            "raw finish-flash response should be trimmed to request length ({}), got {} bytes: {:02x?}",
-            request.len(),
-            resp.len(),
-            resp
-        );
-        assert_eq!(
-            &resp[..],
-            &request[..],
-            "trimmed finish-flash response should equal the echoed command"
-        );
-    }
-
-    /// Replay the Device Console preset-save / reload sequence from the
-    /// successful direct-USB app log:
-    ///
-    /// 1. `0x06` WriteFlashBlock echoed as an oversized HID buffer
-    /// 2. `0x07` FinishFlashBlock echoed as an oversized HID buffer
-    /// 3. `0x05` ReadFlash verify-program
-    /// 4. `0x04` WriteFlash modification token
-    /// 5. `0x25` ChangePreset / reload-current-slot completion
-    ///
-    /// This is the strongest non-hardware proof we can get for the shared TCP
-    /// bridge path: the exact command family that previously crashed the
-    /// official Device Console now decodes, trims, and advances through the
-    /// same sequence the direct-USB path already completes successfully.
+    /// How Device Console saves a preset, going by its own log.
     #[tokio::test]
     async fn device_console_preset_pipeline_replay_matches_expected_responses() {
         let write_flash_block = vec![0x06u8, 0x01, 0x04, 0x88, 0x97, 0x13, 0x0f, 0x00, 0x00];
@@ -2097,17 +2163,13 @@ mod tests {
         assert_eq!(queue.snapshot_token().as_deref(), Some(token.as_str()));
         let mute = commands::write_dsp_u32_le_with_ctrl(100, 1, 0x80);
         queue
-            .execute_batch_with_snapshot(
-                vec![mute.clone()],
-                Priority::Critical,
-                Some(token.clone()),
-            )
+            .execute_batch_with_snapshot(vec![mute.clone()], Priority::Critical, &token)
             .await
             .unwrap();
         assert_eq!(queue.snapshot_token().as_deref(), Some(token.as_str()));
         queue.invalidate_snapshot_context();
         let err = queue
-            .execute_batch_with_snapshot(vec![mute], Priority::Critical, Some(token))
+            .execute_batch_with_snapshot(vec![mute], Priority::Critical, &token)
             .await
             .unwrap_err();
         assert!(matches!(err, TransportError::PreconditionFailed));
@@ -2126,7 +2188,7 @@ mod tests {
         ];
         assert!(
             queue
-                .execute_batch_with_snapshot(mutes, Priority::Critical, Some(token))
+                .execute_batch_with_snapshot(mutes, Priority::Critical, &token)
                 .await
                 .is_err()
         );

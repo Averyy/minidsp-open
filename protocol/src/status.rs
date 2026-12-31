@@ -24,10 +24,6 @@ impl BiquadCoeffs {
             a2: c[4],
         }
     }
-
-    pub fn to_array(&self) -> [f32; 5] {
-        [self.b0, self.b1, self.b2, self.a1, self.a2]
-    }
 }
 
 /// PEQ band state: coefficients + bypass flag.
@@ -98,6 +94,12 @@ pub struct OutputChannelConfig {
     pub gain: f32,
     pub mute: bool,
     pub delay: f32,
+    /// `None` for outputs without a polarity switch.
+    #[cfg_attr(
+        feature = "std",
+        serde(skip_serializing_if = "Option::is_none", default)
+    )]
+    pub invert: Option<bool>,
     pub peq: Vec<PeqBandConfig>,
     #[cfg_attr(feature = "std", serde(skip_serializing_if = "Vec::is_empty", default))]
     pub crossover: Vec<CrossoverGroupConfig>,
@@ -113,10 +115,14 @@ pub struct OutputChannelConfig {
 pub struct RoutingConfig {
     pub output: u8,
     pub enabled: bool,
-    pub gain_db: f32,
-    /// Per-cell polarity inversion. `None` for families whose routing matrix
-    /// has no `polarity_base` (legacy DSP_100/DSP_101/DSP_105/DSP_111/DSP_28).
-    /// `Some(true)` = inverted, `Some(false)` = normal.
+    /// `None` for families whose routes have only a switch.
+    #[cfg_attr(
+        feature = "std",
+        serde(skip_serializing_if = "Option::is_none", default)
+    )]
+    pub gain_db: Option<f32>,
+    /// Per-cell polarity inversion. `None` for families whose routes have no
+    /// polarity. `Some(true)` = inverted, `Some(false)` = normal.
     #[cfg_attr(
         feature = "std",
         serde(skip_serializing_if = "Option::is_none", default)
@@ -124,7 +130,7 @@ pub struct RoutingConfig {
     pub polarity_inverted: Option<bool>,
 }
 
-/// One channel of the bass-management gain block (8 channels on HT 113/115).
+/// What one input adds to the bass sum of a model with bass management.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]
 pub struct BmChannelConfig {
@@ -133,34 +139,42 @@ pub struct BmChannelConfig {
     pub gain_db: f32,
 }
 
-/// One cell of the 9 × 8 bass-management matrix mixer.
+/// One cell of a matrix of a model with bass management.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]
 pub struct BmMixerCellConfig {
-    /// 0-based row index. The last row (row index `rows - 1`) is the LFE
-    /// virtual channel; see `BmMatrixMixer::is_lfe_row`.
+    /// 0-based row index.
     pub row: u8,
-    /// 0-based output column index.
+    /// 0-based column index.
     pub col: u8,
     pub enabled: bool,
     pub gain_db: f32,
+    /// Always false on the DDRC-88BM, whose matrices have no polarity.
     pub polarity_inverted: bool,
 }
 
-/// Snapshot of a device's full bass-management state. Returned from
-/// `MiniDspClient::read_bass_management_state`.
+/// A model's bass management: what the inputs add to the bass sum, the matrix
+/// in front of Dirac Live and the one behind it.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]
 pub struct BmStateConfig {
-    /// 8 per-channel bass-management channels (gain + mute).
     pub channels: Vec<BmChannelConfig>,
-    /// 9 × 8 = 72 mixer cells (row-major). Row index `rows - 1` is the LFE
-    /// virtual channel.
+    /// Row by row; the last row is the bass sum with the LFE channel. `/config`
+    /// has the other rows as the `routing` of the inputs.
     pub mixer: Vec<BmMixerCellConfig>,
-    /// Number of rows in the matrix mixer (9 for HT 113/115, including LFE).
+    /// Number of rows in `mixer`.
     pub rows: u8,
-    /// Number of output columns in the matrix mixer (8 for HT 113/115).
+    /// Number of columns in `mixer`.
     pub cols: u8,
+    /// The matrix to the outputs, row by row, with `cols` columns too.
+    #[cfg_attr(feature = "std", serde(default))]
+    pub output_mixer: Vec<BmMixerCellConfig>,
+    /// How each value is known, as in `/config`.
+    #[cfg_attr(
+        feature = "std",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub readback: Option<ConfigReadback>,
 }
 
 /// Patch payload for [`BmChannelConfig`] writes — only the populated fields
@@ -374,7 +388,9 @@ impl Default for MasterStatus {
 #[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]
 pub struct StatusSummary {
     pub master: MasterStatusView,
+    #[cfg_attr(feature = "std", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub input_levels: Vec<f32>,
+    #[cfg_attr(feature = "std", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub output_levels: Vec<f32>,
 }
 

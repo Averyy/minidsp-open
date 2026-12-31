@@ -1,13 +1,13 @@
 use super::json::*;
 use super::routes::get_ready_device_or_404;
-use super::{ApiError, ApiResult, WorkGuard, client_error_to_status};
+use super::{ApiError, ApiResult, WorkGuard, client_error_to_status, status_after_writes};
 use crate::state::DaemonState;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::{Json, http::StatusCode};
-use minidsp::client::{ClientError, MiniDspClient};
+use minidsp::client::{ClientError, MiniDspClient, PresetWatch};
 use minidsp::transport::TransportError;
-use minidsp_protocol::config_api::{ConfigOp, PlanError, PlanErrorKind, plan};
+use minidsp_protocol::config_api::{ConfigOp, ConfigStep, PlanError, PlanErrorKind, plan};
 use std::sync::Arc;
 
 pub(super) async fn run(
@@ -24,9 +24,7 @@ pub(super) async fn run(
     if body.inputs.iter().flatten().next().is_some()
         || body.outputs.iter().flatten().next().is_some()
     {
-        state
-            .persist_device_shadow_after_preset_mutation(&client)
-            .await;
+        state.persist_device_shadow(&client).await;
     }
     result
 }
@@ -44,19 +42,81 @@ async fn write(
     client: &MiniDspClient,
     body: &ConfigWriteJson,
 ) -> ApiResult<()> {
-    for step in plan(body, client.profile()).map_err(refused)? {
-        if let Err(err) = execute(state, client, step.op).await {
+    let mut writes = PresetWrites {
+        client,
+        for_now: false,
+        watch: None,
+    };
+    let steps = plan(body, client.profile()).map_err(refused)?;
+    for (at, step) in steps.iter().enumerate() {
+        if let Err(err) = writes.step(state, step).await {
             tracing::warn!("config write failed at {}: {err}", step.path);
-            let message = format!("{}: {err}", step.path);
-            let status = match step.op {
-                ConfigOp::Dirac(_) | ConfigOp::Fir { .. } => client_error_to_status(&err),
-                _ if matches!(err, ClientError::Conflict(_)) => StatusCode::CONFLICT,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            let status = client_error_to_status(&err);
+            let wrote_nothing = at == 0 && matches!(err, ClientError::Conflict(_));
+            let status = if wrote_nothing {
+                status
+            } else {
+                status_after_writes(status)
             };
-            return Err(ApiError::new(status, message));
+            return Err(ApiError::new(status, format!("{}: {err}", step.path)));
         }
     }
-    Ok(())
+    writes.confirm().await.map_err(ApiError::failed)
+}
+
+/// What one request writes to the preset, all of it to the same one.
+struct PresetWrites<'a> {
+    client: &'a MiniDspClient,
+    /// The device drops some of it when it loads its preset again.
+    for_now: bool,
+    watch: Option<PresetWatch<'a>>,
+}
+
+impl PresetWrites<'_> {
+    /// The master settings after the preset's contents may make it louder, so
+    /// they only follow if all of that got there.
+    async fn step(
+        &mut self,
+        state: &DaemonState,
+        step: &ConfigStep<'_>,
+    ) -> Result<(), ClientError> {
+        if let ConfigOp::Preset(preset) = step.op {
+            self.watch = Some(self.client.select_preset(preset).await?);
+            return Ok(());
+        }
+        if !step.changes_preset() {
+            self.confirm().await?;
+            return execute(state, self.client, step.op).await;
+        }
+        let watch = match &mut self.watch {
+            Some(watch) => watch,
+            none => none.insert(self.client.watch_preset(None).await?),
+        };
+        watch.wrote = true;
+        let written = match step.op {
+            ConfigOp::Fir {
+                filter,
+                coefficients,
+            } => watch.load_fir_coefficients(filter.0, coefficients).await,
+            op => execute(state, self.client, op).await,
+        };
+        if let Err(err) = written {
+            return Err(watch.reason_for(err).await);
+        }
+        self.for_now |= step.is_for_now();
+        if self.for_now {
+            watch.unbroken().await
+        } else {
+            watch.check().await
+        }
+    }
+
+    async fn confirm(&self) -> Result<(), ClientError> {
+        match &self.watch {
+            Some(watch) => watch.confirm().await,
+            None => Ok(()),
+        }
+    }
 }
 
 /// Takes the master lock for one step at a time: a preset switch can take
@@ -90,43 +150,32 @@ pub(super) async fn execute(
         ConfigOp::Dirac(enabled) => client.set_dirac_bypass(!enabled).await,
         ConfigOp::Biquad { addr, coeffs } => client.write_biquad(addr, &coeffs).await,
         ConfigOp::FilterBypass { addr, bypass } => client.bypass_filter(addr, bypass).await,
-        ConfigOp::Gain {
-            addr,
-            db,
-            persist: true,
-        } => client.set_channel_gain_persisted(addr, db).await,
-        ConfigOp::Gain { addr, db, .. } => client.set_channel_gain(addr, db).await,
+        ConfigOp::Gain { addr, db, save } => client.set_channel_gain(addr, db, save).await,
         ConfigOp::ChannelMute { addr, muted } => client.set_channel_mute(addr, muted).await,
         ConfigOp::RouteGain {
             input,
             output,
             db,
-            persist,
-        } => client.set_routing_gain(input, output, db, persist).await,
+            save,
+        } => client.set_routing_gain(input, output, db, save).await,
         ConfigOp::RouteEnabled {
             input,
             output,
             enabled,
-        } => client.set_routing_enabled(input, output, enabled).await,
+            save,
+        } => {
+            client
+                .set_routing_enabled(input, output, enabled, save)
+                .await
+        }
         ConfigOp::Delay {
             addr,
             samples,
-            persist: true,
-        } => {
-            client
-                .set_channel_delay_samples_persisted(addr, samples)
-                .await
-        }
-        ConfigOp::Delay { addr, samples, .. } => {
-            client.set_channel_delay_samples(addr, samples).await
-        }
+            save,
+        } => client.set_channel_delay_samples(addr, samples, save).await,
         ConfigOp::Invert { addr, inverted } => client.set_invert(addr, inverted).await,
         ConfigOp::StatusBypass { addr, bypass } => client.set_status_bypass(addr, bypass).await,
-        ConfigOp::Parameter { addr, value } => {
-            client
-                .write_dsp_verified(addr, value, true, "set compressor")
-                .await
-        }
+        ConfigOp::Parameter { addr, value } => client.set_compressor_value(addr, value).await,
         ConfigOp::Fir {
             filter,
             coefficients,
@@ -181,9 +230,7 @@ pub(super) async fn restore_config_mutes(
             }
             err => ApiError::client(err),
         })?;
-    state
-        .persist_device_shadow_after_preset_mutation(&client)
-        .await;
+    state.persist_device_shadow(&client).await;
     if client.queue().snapshot_token().as_deref() != Some(body.if_snapshot_token.as_str()) {
         return Err(ApiError::conflict(STALE_TOKEN));
     }
@@ -205,10 +252,9 @@ pub(super) async fn read_config(
     Path(id): Path<usize>,
 ) -> ApiResult<impl IntoResponse> {
     let client = get_ready_device_or_404(&state, id).await?;
-    let table = client
-        .profile()
-        .dsp_table
-        .ok_or_else(|| ApiError::client(ClientError::Unsupported))?;
+    if client.profile().dsp_table.is_none() {
+        return Err(ApiError::client(ClientError::Unsupported));
+    }
     let mut config = client
         .read_device_config()
         .await
@@ -248,7 +294,7 @@ pub(super) async fn read_config(
                         output: route.output,
                         enabled: Some(route.enabled),
                         mute: None,
-                        gain_db: Some(route.gain_db),
+                        gain_db: route.gain_db,
                         polarity_inverted: route.polarity_inverted,
                     })
                     .collect(),
@@ -257,32 +303,7 @@ pub(super) async fn read_config(
         .collect::<Vec<_>>();
 
     let mut outputs = Vec::new();
-    for (idx, output) in config.outputs.into_iter().enumerate() {
-        let invert = if let Some(ch) = table.outputs.get(idx) {
-            match ch.polarity {
-                Some(addr) => match client.read_channel_invert(addr).await {
-                    Ok(value) => {
-                        readback.record(
-                            format!("outputs.{}.invert", output.index),
-                            minidsp_protocol::status::ConfigReadbackSource::Device,
-                            None,
-                        );
-                        Some(value)
-                    }
-                    Err(error) => {
-                        readback.record(
-                            format!("outputs.{}.invert", output.index),
-                            minidsp_protocol::status::ConfigReadbackSource::Unavailable,
-                            Some(error.to_string()),
-                        );
-                        None
-                    }
-                },
-                None => None,
-            }
-        } else {
-            None
-        };
+    for output in config.outputs {
         outputs.push(OutputConfigJson {
             index: output.index,
             peq: Some(
@@ -305,7 +326,7 @@ pub(super) async fn read_config(
             gain: Some(output.gain),
             mute: Some(output.mute),
             delay: Some(std::time::Duration::from_secs_f32(output.delay / 1000.0)),
-            invert,
+            invert: output.invert,
             crossover: if output.crossover.is_empty() {
                 None
             } else {

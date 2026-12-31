@@ -8,13 +8,16 @@ CONFIG_LIBC_NEWLIB=y
 CONFIG_FREERTOS_IN_IRAM=y
 CONFIG_RINGBUF_IN_IRAM=y
 
+# The default is 160 MHz. A test signal takes a third less time to compute.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
 # Flash size (DevKitC-1 N8R8 = 8MB flash, but our boards have 16MB)
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 
 # Custom partition table (two 3 MB OTA app slots + 9.9 MB LittleFS data).
 # ESP-IDF resolves a relative path against the generated CMake project, which
 # esp-idf-sys places in its OUT_DIR, six levels below app-esp32/. That only
-# holds with the default target dir: don't set CARGO_TARGET_DIR for this crate.
+# holds for a target directory directly in app-esp32/.
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../../../../../partitions.csv"
 
@@ -25,13 +28,25 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # USB Host support (espressif/usb managed component on IDF 6)
 CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=512
 CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT=y
+# The interrupt has 0.7 ms to start the next audio transfer
+# (docs/bug-usb-audio-stall.md).
+CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM=y
 
 # WiFi
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
+# Calibrate the radio at every start, 0.1 s longer. The default calibrates it
+# once, at the first start, and keeps using that.
+CONFIG_ESP_PHY_RF_CAL_FULL=y
 
 # LwIP: httpd alone can hold 16 (13 sessions and 3 of its own); the TCP bridge,
 # UDP discovery and TLS downloads need the rest.
-CONFIG_LWIP_MAX_SOCKETS=24
+CONFIG_LWIP_MAX_SOCKETS=26
+# httpd replaces its oldest connection only once the new one is accepted, so
+# the connections of all services have to fit (default 16).
+CONFIG_LWIP_MAX_ACTIVE_TCP=24
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=28800
+CONFIG_LWIP_TCP_WND_DEFAULT=28800
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
 # IPv4 only. mDNS answers AAAA lookups with NSEC instead (components/mdns).
 CONFIG_LWIP_IPV6=n
 
@@ -61,6 +76,10 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
 CONFIG_ESP_WIFI_RX_BA_WIN=6
+# Every received packet stays in one of these PSRAM buffers until its reader takes it.
+# A busy reader, such as the film download while it writes flash, keeps up to 20.
+# With 32 for all connections, the board could be deaf for 10 s then (measured).
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=128
 
 # Per-task stack high-water marks for GET /debug/info
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
@@ -73,6 +92,10 @@ CONFIG_HTTPD_WS_SUPPORT=y
 # IDF >=6.0.1 uses a separate callback for connection-time WS initialization.
 CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT=y
 CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT=y
+
+# Nobody listens to the web server's events. A request posts about five of them
+# and an upload one per KB, into the queue that also carries the WiFi events.
+CONFIG_HTTPD_ENABLE_EVENTS=n
 # The limit covers the whole header block. Plain-HTTP browser requests reach
 # ~450 bytes before the optional password adds a session cookie or Basic
 # header. IDF grows the per-request scratch buffer on demand, so this costs

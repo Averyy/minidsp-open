@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use minidsp_protocol::device::dsp::{DspTable, FirFilter, PeqBand, RoutingMatrix};
+use minidsp_protocol::device::dsp::{DspTable, FirFilter, PeqBand, Route, RoutingMatrix};
 
 pub struct Names(pub HashMap<String, u16>);
 
@@ -24,7 +24,7 @@ pub struct Channel {
     pub delay: Option<String>,
     pub polarity: Option<String>,
     pub peq: Vec<String>,
-    pub crossover: Option<(String, String)>,
+    pub crossover: Vec<String>,
     pub compressor: Option<[String; 7]>,
     pub fir: Option<(String, String)>,
 }
@@ -40,7 +40,9 @@ pub struct Family {
     pub inputs: Vec<Channel>,
     pub outputs: Vec<Channel>,
     pub routing: Option<Matrix>,
+    pub output_mixer: Option<Matrix>,
     pub routing_polarity: bool,
+    pub routing_only_switches: bool,
     pub input_meters: Vec<String>,
     pub output_meters: Vec<String>,
 }
@@ -68,11 +70,14 @@ pub fn numbered(prefix: &str, range: std::ops::RangeInclusive<usize>) -> Vec<Str
     range.map(|i| format!("{prefix}{i}")).collect()
 }
 
+/// The names of a channel's PEQ bands in minidsp-rs's order: last one first.
+pub fn bands(prefix: &str, count: usize) -> Vec<String> {
+    numbered(prefix, 1..=count).into_iter().rev().collect()
+}
+
 fn check_peq(names: &Names, at: &str, peq: &[PeqBand], expected: &[String]) {
-    let mut actual: Vec<u16> = peq.iter().map(|band| band.addr).collect();
-    let mut expected: Vec<u16> = expected.iter().map(|name| names.at(name)).collect();
-    actual.sort_unstable();
-    expected.sort_unstable();
+    let actual: Vec<u16> = peq.iter().map(|band| band.addr).collect();
+    let expected: Vec<u16> = expected.iter().map(|name| names.at(name)).collect();
     assert_eq!(actual, expected, "{at} PEQ");
 }
 
@@ -108,13 +113,9 @@ pub fn check(names: &Names, table: &DspTable, family: &Family) {
         assert_eq!(output.polarity, names.opt(&want.polarity), "{at} polarity");
         check_peq(names, &at, output.peq, &want.peq);
         check_fir(names, &at, output.fir, &want.fir);
-        assert_eq!(
-            output.crossover.map(|x| (x.lpf_addr, x.hpf_addr)),
-            want.crossover
-                .as_ref()
-                .map(|(lpf, hpf)| (names.at(lpf), names.at(hpf))),
-            "{at} crossover"
-        );
+        let crossover: Vec<u16> = want.crossover.iter().map(|name| names.at(name)).collect();
+        let groups: Vec<u16> = output.crossover.iter().map(|group| group.addr).collect();
+        assert_eq!(groups, crossover, "{at} crossover");
         assert_eq!(
             output.compressor.map(|c| [
                 c.bypass,
@@ -132,31 +133,41 @@ pub fn check(names: &Names, table: &DspTable, family: &Family) {
         );
     }
 
-    let RoutingMatrix {
-        status_base,
-        gain_base,
-        polarity_base,
-        rows,
-        cols,
-    } = table.routing;
-    let Some(matrix) = &family.routing else {
-        assert_eq!((rows, cols), (0, 0), "routing");
-        return check_meters(names, table, family);
-    };
-    assert_eq!((rows, cols), (matrix.rows, matrix.cols), "routing size");
-    assert_eq!(polarity_base.is_some(), family.routing_polarity);
-    for row in 0..rows {
-        for col in 0..cols {
-            let cell = u16::from(row) * u16::from(cols) + u16::from(col);
-            let name = (matrix.cell)(row, col);
-            assert_eq!(status_base + cell, names.at(&format!("{name}_status")));
-            assert_eq!(gain_base + cell, names.at(&name));
-            if let Some(base) = polarity_base {
-                assert_eq!(base + cell, names.at(&format!("{name}_pol")));
-            }
-        }
-    }
+    check_matrix(names, family, Some(table.routing), &family.routing);
+    check_matrix(names, family, table.output_mixer, &family.output_mixer);
     check_meters(names, table, family);
+}
+
+fn check_matrix(
+    names: &Names,
+    family: &Family,
+    actual: Option<RoutingMatrix>,
+    want: &Option<Matrix>,
+) {
+    let size = want.as_ref().map_or((0, 0), |m| (m.rows, m.cols));
+    let actual_size = actual.map_or((0, 0), |m| (m.inputs(), m.outputs()));
+    assert_eq!(actual_size, size, "matrix size");
+    let (Some(actual), Some(want)) = (actual, want) else {
+        return;
+    };
+    for (input, output) in (0..size.0).flat_map(|i| (0..size.1).map(move |o| (i, o))) {
+        let name = (want.cell)(input, output);
+        let expected = if family.routing_only_switches {
+            Route {
+                status: names.at(&name),
+                gain: None,
+                polarity: None,
+            }
+        } else {
+            let polarity = || names.at(&format!("{name}_pol"));
+            Route {
+                status: names.at(&format!("{name}_status")),
+                gain: Some(names.at(&name)),
+                polarity: family.routing_polarity.then(polarity),
+            }
+        };
+        assert_eq!(actual.route(input, output), Some(expected), "{name}");
+    }
 }
 
 fn check_meters(names: &Names, table: &DspTable, family: &Family) {

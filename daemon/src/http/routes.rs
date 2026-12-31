@@ -4,7 +4,7 @@ use super::maintenance::{
     get_dre, get_tokens, get_verify_program, initialize_all_presets_to_defaults,
     reboot_device_route, reset_active_preset_to_defaults, reset_peq_to_defaults,
     reset_preset_to_defaults_route, restore_measurement_mode, set_bm_channel_route,
-    set_bm_mixer_cell_route, set_display, set_dre,
+    set_bm_mixer_cell_route, set_bm_output_mixer_cell_route, set_display, set_dre,
 };
 use super::master::{
     list_devices, set_device_status, set_preset, set_source, sync_clock, volume_direction,
@@ -117,6 +117,10 @@ pub fn router_with_origins(
         .route(
             "/devices/{id}/bm/mixer/{row}/{col}",
             post(set_bm_mixer_cell_route),
+        )
+        .route(
+            "/devices/{id}/bm/output-mixer/{row}/{col}",
+            post(set_bm_output_mixer_cell_route),
         )
         .route("/devices/{id}/peq/reset", post(reset_peq_to_defaults))
         .route(

@@ -11,11 +11,17 @@
 //! credentials saved and nobody joined, the main loop restarts to retry them.
 //! After connection, a monitor thread reconnects with exponential backoff and
 //! restarts into the same boot path after a long outage.
+//!
+//! A board can garble what it sends while it still receives well, the more so
+//! the more power it uses. So it never uses the last 2 dB, every attempt goes on
+//! at less power, a connected board lowers its power when the network doesn't
+//! acknowledge what it sends, and the setup network uses the middle.
 
-use crate::service_input::{network_list, Network};
+use crate::service_input::{network_list, Network, NotJoined};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
 use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
+use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{
     AccessPointConfiguration, AuthMethod, BlockingWifi, ClientConfiguration, Configuration,
     EspWifi, WifiEvent,
@@ -29,6 +35,9 @@ const NVS_NAMESPACE: &str = "wifi";
 const NVS_KEY_SSID: &str = "ssid";
 const NVS_KEY_PASS: &str = "pass";
 const OUTAGE_RESTART: Duration = Duration::from_secs(10 * 60);
+
+/// Transmit power in quarters of a dBm, as the driver counts: 18, 13 and 8.5 dBm.
+const POWERS: [i8; 3] = [72, 52, 34];
 
 /// Network hostname used on every netif (DHCP option 12 + mDNS A-record)
 /// — matches the Wi-DG-style identity expected by Device Console.
@@ -64,14 +73,22 @@ impl std::fmt::Display for WifiError {
 /// Shared flag indicating whether WiFi is currently connected (STA mode).
 static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
 static LAST_DISCONNECT_REASON: AtomicU32 = AtomicU32::new(0);
+/// The saved network, if it couldn't be joined at this start.
+static NOT_JOINED: Mutex<Option<(String, NotJoined)>> = Mutex::new(None);
+/// Frames sent since the last look, and those of them that nobody acknowledged.
+static SENT: AtomicU32 = AtomicU32::new(0);
+static UNHEARD: AtomicU32 = AtomicU32::new(0);
 
 const WIFI_REASON_UNSPECIFIED: u32 = 1;
+const WIFI_REASON_AUTH_EXPIRE: u32 = 2;
 const WIFI_REASON_ASSOC_EXPIRE: u32 = 4;
 const WIFI_REASON_MIC_FAILURE: u32 = 14;
 const WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT: u32 = 15;
+const WIFI_REASON_MISSING_ACKS: u32 = 34;
 const WIFI_REASON_BEACON_TIMEOUT: u32 = 200;
 const WIFI_REASON_NO_AP_FOUND: u32 = 201;
 const WIFI_REASON_AUTH_FAIL: u32 = 202;
+const WIFI_REASON_HANDSHAKE_TIMEOUT: u32 = 204;
 const WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY: u32 = 210;
 const WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD: u32 = 211;
 const WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD: u32 = 212;
@@ -157,12 +174,120 @@ pub fn connect_or_provision(nvs: EspDefaultNvsPartition) -> Result<WifiHandle, W
     })
 }
 
+fn connect(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<(), NotJoined> {
+    let mut why = NotJoined::Failed;
+    for power in POWERS {
+        let Err(e) = connect_at(wifi, power) else {
+            return Ok(());
+        };
+        let reason = last_disconnect_reason();
+        warn!(
+            "WiFi: no connection at {} dBm: {e} (reason: {reason} {})",
+            dbm(power),
+            disconnect_reason_name(reason)
+        );
+        let _ = wifi.wifi_mut().disconnect();
+        why = why_not_joined(reason);
+        if why == NotJoined::NotFound {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(why)
+}
+
+fn why_not_joined(reason: u32) -> NotJoined {
+    match reason {
+        WIFI_REASON_NO_AP_FOUND | WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD => NotJoined::NotFound,
+        WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY
+        | WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD
+        | WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT
+        | WIFI_REASON_AUTH_FAIL
+        | WIFI_REASON_HANDSHAKE_TIMEOUT => NotJoined::Refused,
+        _ => NotJoined::Failed,
+    }
+}
+
+fn connect_at(wifi: &mut BlockingWifi<EspWifi<'static>>, power: i8) -> Result<(), EspError> {
+    const LONGEST_ATTEMPT: Duration = Duration::from_secs(45);
+
+    let deadline = Instant::now() + LONGEST_ATTEMPT;
+    set_power(power);
+    LAST_DISCONNECT_REASON.store(0, Ordering::Relaxed);
+    wifi.wifi_mut().connect()?;
+    while !wifi.is_connected()? {
+        if last_disconnect_reason() != 0 || Instant::now() >= deadline {
+            return Err(EspError::from_infallible::<
+                { esp_idf_svc::sys::ESP_ERR_TIMEOUT },
+            >());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    wifi.wait_netif_up()
+}
+
+/// The driver calls this from its own task for every frame it has sent.
+unsafe extern "C" fn count_sent(_interface: u8, _data: *mut u8, _length: *mut u16, heard: bool) {
+    SENT.fetch_add(1, Ordering::Relaxed);
+    if !heard {
+        UNHEARD.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether most of what the board sent since the last look went unacknowledged.
+/// None while it has sent too little to tell.
+fn is_unheard() -> Option<bool> {
+    if SENT.load(Ordering::Relaxed) < 10 {
+        return None;
+    }
+    let (sent, unheard) = (
+        SENT.swap(0, Ordering::Relaxed),
+        UNHEARD.swap(0, Ordering::Relaxed),
+    );
+    Some(unheard > sent / 2)
+}
+
+fn change_power() {
+    let power = transmit_power();
+    let next = POWERS
+        .into_iter()
+        .find(|lower| *lower < power)
+        .unwrap_or(POWERS[0]);
+    warn!(
+        "WiFi: connected, but most of what is sent at {} dBm doesn't arrive; going on at {} dBm",
+        dbm(power),
+        dbm(next)
+    );
+    set_power(next);
+}
+
+pub fn dbm(power: i8) -> f32 {
+    f32::from(power) / 4.0
+}
+
+pub fn transmit_power() -> i8 {
+    let mut power = 0;
+    unsafe { esp_idf_svc::sys::esp_wifi_get_max_tx_power(&mut power) };
+    power
+}
+
+fn set_power(power: i8) {
+    let err = unsafe { esp_idf_svc::sys::esp_wifi_set_max_tx_power(power) };
+    if err != esp_idf_svc::sys::ESP_OK {
+        warn!("WiFi: transmit power not set: 0x{err:04x}");
+    }
+}
+
 /// Connect in STA mode with exponential backoff.
 fn connect_sta(
     wifi: &mut BlockingWifi<EspWifi<'static>>,
     ssid: &str,
     password: &str,
 ) -> Result<(), WifiError> {
+    const KEEP_TRYING: Duration = Duration::from_secs(150);
+    const MOST_REFUSALS: u32 = 2;
+    const LONGEST_DELAY: Duration = Duration::from_secs(15);
+
     wifi.set_configuration(&Configuration::Client(ClientConfiguration {
         ssid: ssid
             .try_into()
@@ -182,37 +307,45 @@ fn connect_sta(
     wifi.start()
         .map_err(|e| WifiError::Connect(format!("start: {e}")))?;
 
-    // Retry with exponential backoff
-    let mut delay = Duration::from_secs(1);
-    let max_delay = Duration::from_secs(60);
-    let max_retries = 5;
-
-    for attempt in 1..=max_retries {
-        info!("WiFi: connect attempt {attempt}/{max_retries}");
-
-        match wifi.connect() {
-            Ok(()) => {
-                // Wait for IP
-                match wifi.wait_netif_up() {
-                    Ok(()) => return Ok(()),
-                    Err(e) => warn!("WiFi: netif_up failed: {e}"),
-                }
-            }
-            Err(e) => {
-                warn!("WiFi: connect failed: {e}");
-            }
-        }
-
-        if attempt < max_retries {
-            info!("WiFi: retrying in {delay:?}");
-            std::thread::sleep(delay);
-            delay = (delay * 2).min(max_delay);
-        }
+    let err =
+        unsafe { esp_idf_svc::sys::esp_wifi_set_ps(esp_idf_svc::sys::wifi_ps_type_t_WIFI_PS_NONE) };
+    if err != esp_idf_svc::sys::ESP_OK {
+        warn!("WiFi: power saving still on: 0x{err:04x}");
+    }
+    let err = unsafe { esp_idf_svc::sys::esp_wifi_set_tx_done_cb(Some(count_sent)) };
+    if err != esp_idf_svc::sys::ESP_OK {
+        warn!("WiFi: acknowledgements can't be counted: 0x{err:04x}");
     }
 
-    Err(WifiError::Connect(format!(
-        "failed after {max_retries} attempts"
-    )))
+    let started = Instant::now();
+    let mut delay = Duration::from_secs(1);
+    let mut attempt = 1;
+    let mut refusals = 0;
+    loop {
+        info!("WiFi: connect attempt {attempt}");
+        let Err(why) = connect(wifi) else {
+            return Ok(());
+        };
+        refusals = if why == NotJoined::Refused {
+            refusals + 1
+        } else {
+            0
+        };
+        if refusals == MOST_REFUSALS || started.elapsed() + delay >= KEEP_TRYING {
+            *NOT_JOINED.lock().unwrap() = Some((ssid.into(), why));
+            return Err(WifiError::Connect(format!(
+                "{why:?} after {attempt} attempts"
+            )));
+        }
+        info!("WiFi: retrying in {delay:?}");
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(LONGEST_DELAY);
+        attempt += 1;
+    }
+}
+
+pub fn not_joined() -> Option<(String, NotJoined)> {
+    NOT_JOINED.lock().unwrap().clone()
 }
 
 static NETWORKS: Mutex<Vec<Network>> = Mutex::new(Vec::new());
@@ -273,6 +406,7 @@ fn start_softap(wifi: &mut BlockingWifi<EspWifi<'static>>, ssid: &str) -> Result
 
     wifi.start()
         .map_err(|e| WifiError::Provision(format!("start: {e}")))?;
+    set_power(POWERS[1]);
 
     info!(
         "SoftAP started: SSID='{ssid}' at {}.{}.{}.{}",
@@ -414,6 +548,7 @@ fn monitor_loop(mut handle: WifiHandle) {
     const MAX_BACKOFF: Duration = Duration::from_secs(60);
     let mut backoff = MIN_BACKOFF;
     let mut down_since: Option<Instant> = None;
+    let mut unheard_checks = 0;
 
     info!("WiFi monitor started");
 
@@ -436,6 +571,13 @@ fn monitor_loop(mut handle: WifiHandle) {
                 crate::led::set_mode(crate::led::LedMode::Operational);
                 backoff = MIN_BACKOFF;
             }
+            if let Some(is_unheard) = is_unheard() {
+                unheard_checks = if is_unheard { unheard_checks + 1 } else { 0 };
+            }
+            if unheard_checks == 2 {
+                change_power();
+                unheard_checks = 0;
+            }
             continue;
         }
 
@@ -455,12 +597,7 @@ fn monitor_loop(mut handle: WifiHandle) {
             "WiFi: reconnect attempt (reason: {reason} {}, backoff: {backoff:?})",
             disconnect_reason_name(reason),
         );
-        let connected = handle
-            .wifi
-            .connect()
-            .and_then(|()| handle.wifi.wait_netif_up());
-        if let Err(e) = connected {
-            warn!("WiFi: reconnect failed: {e}");
+        if connect(&mut handle.wifi).is_err() {
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
@@ -480,12 +617,15 @@ pub fn softap_station_count() -> i32 {
 fn disconnect_reason_name(reason: u32) -> &'static str {
     match reason {
         WIFI_REASON_UNSPECIFIED => "unspecified",
+        WIFI_REASON_AUTH_EXPIRE => "auth_expire",
         WIFI_REASON_ASSOC_EXPIRE => "assoc_expire",
         WIFI_REASON_MIC_FAILURE => "mic_failure",
         WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT => "4way_handshake_timeout",
+        WIFI_REASON_MISSING_ACKS => "missing_acks",
         WIFI_REASON_BEACON_TIMEOUT => "beacon_timeout",
         WIFI_REASON_NO_AP_FOUND => "no_ap_found",
         WIFI_REASON_AUTH_FAIL => "auth_fail",
+        WIFI_REASON_HANDSHAKE_TIMEOUT => "handshake_timeout",
         WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY => "no_ap_found_compatible_security",
         WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD => "no_ap_found_authmode_threshold",
         WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD => "no_ap_found_rssi_threshold",

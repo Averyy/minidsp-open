@@ -1,5 +1,9 @@
-This directory is the checked-in XML source of truth for reset/default preset
-generation in `minidsp-protocol`.
+# MiniDSP's parameter files for current models
+
+The `DSP_default_parameters.xml` files from which the build makes the default presets for
+a [preset reset](../../../docs/ref-device-state-recovery.md#reset-to-defaults). They are
+also the source of the [address tables](../../../docs/ref-address-tables.md). Read this
+before you add or replace one.
 
 ## Provenance and rights
 
@@ -20,20 +24,27 @@ notices when refreshing or distributing the assets and generated payloads.
 Normal desktop and ESP32 builds must depend only on the files in this tree, not
 on the private reverse-engineered `app/Audio Firmware/` extraction tree.
 
-Current contents:
+## Contents
 
-- one checked-in `DSP_default_parameters.xml` per supported modern SHARC family
-- enough XML to generate the embedded default preset reset assets
+One directory for each DSP ID: `99` from Device Console 1.2.6-beta.5, and `100`, `101`,
+`105`, `110`, `111`, `113` and `115` from 1.2.3. In 1.2.6-beta.5 those hold the same
+addresses and values; only channel labels of `115` differ.
 
-Runtime note:
+MiniDSP's file for `110` has an error: it gives the level meters `Meter_5_0` and
+`Meter_5_1` the addresses 4390 and 4391, which belong to the filter `PEQ_4_1`. The build
+writes the filters after the single values, so the filter's own defaults win.
 
-- the desktop binary and ESP32 firmware do not load these XML files directly at
-  runtime
-- `protocol/build.rs` parses them at build time and emits compact embedded
-  preset blobs into `OUT_DIR`
+## Use
 
-Upstream maintenance note:
+`protocol/build.rs` parses the files at build time and puts compact default presets into
+`OUT_DIR`. The desktop program and the firmware contain those and never read the XML.
 
-- when the private extracted corpus is refreshed, copy the updated
-  `DSP_default_parameters.xml` files into this tree and rebuild/regenerate
-  normally
+## Update
+
+1. Compare a newer Device Console, unpacked in `APP_DIR`, with the supported models. This also updates the [coverage page](../../../docs/ref-device-coverage.md):
+
+   ```bash
+   uv run python tools/extract_device_support_matrix.py APP_DIR
+   ```
+
+2. Copy the changed `DSP_default_parameters.xml` files into this directory and build again.

@@ -11,7 +11,7 @@ pub(super) fn register_play_routes(
                 Ok(body) => body,
                 Err((status, message)) => return send_error(req, status, message),
             };
-            let sync_req: SyncRequest = match serde_json::from_slice(&body) {
+            let sync_req: SyncRequest = match parse_json(&body) {
                 Ok(value) => value,
                 Err(_) => return send_error(req, 400, "invalid JSON"),
             };
@@ -45,29 +45,6 @@ pub(super) fn register_play_routes(
             if !dev.profile().has_usb_audio {
                 return send_error(req, 400, "device does not support USB audio playback");
             }
-            if crate::ota::update_in_progress() {
-                return send_error(req, 409, UPDATE_IN_PROGRESS);
-            }
-            // Claim playback before touching the audio interface: a running
-            // playback may be mid-recovery with the interface closed, and
-            // reopening it here would race that recovery.
-            if !audio.try_begin_playback(usb_audio::AudioSession::Play) {
-                return send_error(req, 409, "playback already in progress");
-            }
-            let mut busy = PlaybackBusyGuard(audio.clone(), true);
-            let audio_device = match audio_device_for_playback(
-                &st,
-                &audio,
-                &dev,
-                "play request needs USB audio",
-            ) {
-                Ok(device) => device,
-                Err(message) => {
-                    return send_error(req, 503, &message);
-                }
-            };
-            let dev = get_device(&st).unwrap_or(dev);
-
             let test_mode = parse_query_param(&uri, "test");
 
             let body = match read_request_body(&mut req, 4096) {
@@ -79,7 +56,7 @@ pub(super) fn register_play_routes(
             let play_request = if body.is_empty() {
                 PlayRequest::default()
             } else {
-                match serde_json::from_slice::<PlayRequest>(&body) {
+                match parse_json::<PlayRequest>(&body) {
                     Ok(value) => value,
                     Err(err) => {
                         return send_error(req, 400, &format!("invalid play request: {err}"));
@@ -101,12 +78,31 @@ pub(super) fn register_play_routes(
                     return send_error(req, 400, &message);
                 }
             };
-            let total_bytes = match validate_esp32_playback_size(&plan) {
-                Ok(total_bytes) => total_bytes,
+
+            // Claim playback before touching the audio interface: a running
+            // playback may be mid-recovery with the interface closed, and
+            // reopening it here would race that recovery.
+            let mut busy = match claim_playback(&audio, &dev, usb_audio::AudioSession::Play) {
+                Ok(busy) => busy,
+                Err(message) => return send_error(req, 409, &message),
+            };
+            let audio_device = match audio_device_for_playback(
+                &st,
+                &audio,
+                &dev,
+                "play request needs USB audio",
+            ) {
+                Ok(device) => device,
                 Err(message) => {
-                    return send_error(req, 413, &message);
+                    return send_error(req, 503, &message);
                 }
             };
+            let dev = get_device(&st).unwrap_or(dev);
+            if let Err(err @ usb_audio::UsbAudioError::Unsupported(_)) =
+                audio_device.check_format(plan.request.sample_rate, plan.request.bit_depth)
+            {
+                return send_error(req, 400, &err.to_string());
+            }
 
             let (dev_for_thread, source_changed, previous_source, restore_source) =
                 match switch_to_usb_source(&st, &audio, &dev) {
@@ -125,7 +121,6 @@ pub(super) fn register_play_routes(
                 audio_state: audio_for_thread,
                 audio_device,
                 plan: Box::new(plan),
-                total_bytes,
                 source_changed,
                 previous_source,
                 restore_source,
@@ -191,8 +186,6 @@ pub(super) fn register_play_routes(
     Ok(())
 }
 
-pub(super) const MAX_PLAYBACK_BYTES: usize = 4 * 1024 * 1024;
-
 pub(super) const PLAYBACK_THREAD_STACK_BYTES: usize = 18 * 1024;
 
 pub(super) const STATUS_PAGE_HTML: &str = include_str!("../../static/status.html");
@@ -216,44 +209,6 @@ pub(super) fn parse_query_param(uri: &str, key: &str) -> Option<String> {
 
 pub(super) fn format_previous_source(source: Source) -> String {
     source.pascal_case().to_string()
-}
-
-pub(super) fn playback_total_bytes(plan: &PlaybackPlan) -> Result<usize, &'static str> {
-    plan.offsets()
-        .total_samples
-        .checked_mul(plan.layout().frame_bytes())
-        .ok_or("playback request exceeds addressable buffer size")
-}
-
-pub(super) fn validate_esp32_playback_size(plan: &PlaybackPlan) -> Result<usize, String> {
-    let total_bytes = playback_total_bytes(plan).map_err(str::to_string)?;
-    if total_bytes > MAX_PLAYBACK_BYTES {
-        return Err(format!(
-            "playback request exceeds ESP32 buffer limit ({total_bytes} bytes > {MAX_PLAYBACK_BYTES} bytes)"
-        ));
-    }
-    Ok(total_bytes)
-}
-
-/// RAII guard that disables WiFi power save on creation and restores it on drop.
-/// Ensures PS is always restored even on early returns or panics.
-pub(super) struct WifiPsGuard;
-
-impl WifiPsGuard {
-    pub(super) fn disable_ps() -> Self {
-        unsafe {
-            esp_idf_sys::esp_wifi_set_ps(esp_idf_sys::wifi_ps_type_t_WIFI_PS_NONE);
-        }
-        Self
-    }
-}
-
-impl Drop for WifiPsGuard {
-    fn drop(&mut self) {
-        unsafe {
-            esp_idf_sys::esp_wifi_set_ps(esp_idf_sys::wifi_ps_type_t_WIFI_PS_MIN_MODEM);
-        }
-    }
 }
 
 pub(super) static PLAYBACK_WORKER: Worker =
@@ -298,14 +253,6 @@ pub(super) fn register_rattle_routes(
             Some(_) => return send_error(req, 503, "device does not support USB audio playback"),
             None => return send_error(req, 503, "no device"),
         };
-        if crate::ota::update_in_progress() {
-            return send_error(req, 409, UPDATE_IN_PROGRESS);
-        }
-        if !audio_state.try_begin_playback(usb_audio::AudioSession::Rattle) {
-            return send_error(req, 409, "playback already in progress");
-        }
-        // The handler owns this until the worker accepts the job.
-        let mut busy = PlaybackBusyGuard(audio_state.clone(), true);
         let body = match read_request_body(&mut req, 4096) {
             Ok(body) => body,
             Err((status, message)) => return send_error(req, status, message),
@@ -313,7 +260,7 @@ pub(super) fn register_rattle_routes(
         let request = if body.is_empty() {
             RattleRequest::default()
         } else {
-            match serde_json::from_slice::<RattleRequest>(&body) {
+            match parse_json::<RattleRequest>(&body) {
                 Ok(request) => request,
                 Err(err) => return send_error(req, 400, &format!("invalid rattle request: {err}")),
             }
@@ -329,11 +276,21 @@ pub(super) fn register_rattle_routes(
             Ok(plan) => plan,
             Err(err) => return send_error(req, 400, &err.to_string()),
         };
+        // The handler owns this until the worker accepts the job.
+        let mut busy = match claim_playback(&audio_state, &dev, usb_audio::AudioSession::Rattle) {
+            Ok(busy) => busy,
+            Err(message) => return send_error(req, 409, &message),
+        };
         let device =
             match audio_device_for_playback(&state, &audio_state, &dev, "rattle needs USB audio") {
                 Ok(device) => device,
                 Err(err) => return send_error(req, 503, &err),
             };
+        if let Err(err @ usb_audio::UsbAudioError::Unsupported(_)) =
+            device.check_format(plan.sample_rate(), plan.layout().bit_depth)
+        {
+            return send_error(req, 400, &err.to_string());
+        }
         let dev = get_device(&state).unwrap_or(dev);
         let (tx, rx) = mpsc::sync_channel(1);
         let st = state.clone();
@@ -362,38 +319,42 @@ pub(super) fn register_rattle_routes(
     Ok(())
 }
 
+/// With `now` false, the volume stays unless the MiniDSP is gone.
 pub(super) fn restore_rattle_volume(
     state: &SharedDeviceState,
     dev: &Arc<DeviceState>,
-    previous_volume_db: Option<f32>,
+    restore: Option<VolumeRestore>,
+    now: bool,
 ) -> Option<String> {
-    let volume = previous_volume_db?;
+    let restore = restore?;
+    let volume = restore.previous_db;
     let dev = get_device(state)
         .filter(|current| same_device_identity(current, dev))
         .unwrap_or_else(|| dev.clone());
-    let result = (|| {
+    let set = || {
         let _op = try_begin_operation_or_busy(&dev)?;
         dev.set_volume_db(volume).map_err(|err| err.to_string())
-    })();
-    match result {
-        Ok(()) => {
-            info!("rattle restored volume to {volume} dB");
-            None
+    };
+    let error = if now {
+        match set().or_else(|_| set()) {
+            Ok(()) => {
+                info!("rattle restored volume to {volume} dB");
+                return None;
+            }
+            Err(err) => format!("failed to restore rattle volume to {volume} dB: {err}"),
         }
-        Err(err) => {
-            restore_if_gone(
-                state,
-                &dev,
-                PendingRestore {
-                    volume_db: Some(volume),
-                    ..Default::default()
-                },
-            );
-            Some(format!(
-                "failed to restore rattle volume to {volume} dB: {err}"
-            ))
-        }
-    }
+    } else {
+        "skipped: stream may still be running".to_string()
+    };
+    restore_if_gone(
+        state,
+        &dev,
+        Restore {
+            volume: Some(restore),
+            ..Default::default()
+        },
+    );
+    Some(error)
 }
 
 #[derive(serde::Serialize)]
@@ -412,7 +373,7 @@ pub(super) struct RattleCleanup {
     pub(super) dev: Arc<DeviceState>,
     pub(super) audio_state: usb_audio::SharedAudioState,
     pub(super) audio_device: Option<Arc<usb_audio::Uac2Device>>,
-    pub(super) previous_volume_db: Option<f32>,
+    pub(super) restore_volume: Option<VolumeRestore>,
     pub(super) restore_source: Option<Source>,
     pub(super) stream_stopped: bool,
     pub(super) recorded: Arc<std::sync::atomic::AtomicBool>,
@@ -428,7 +389,7 @@ impl playback_cleanup::Cleanup for RattleCleanup {
                 .clone()
                 .or_else(|| self.audio_state.current_device());
             let stopped = device.as_ref().is_some_and(|device| {
-                stop_audio_stream_if_connected(device, "rattle exit cleanup")
+                stop_audio_stream_if_connected(device, "rattle exit cleanup").is_ok()
             });
             drop(device);
             // A missing device can mean a close is still pending, not that it stopped.
@@ -437,6 +398,7 @@ impl playback_cleanup::Cleanup for RattleCleanup {
                     &self.audio_state,
                     &mut self.audio_device,
                     "rattle exit cleanup",
+                    AUDIO_CLOSE_TIMEOUT,
                 )
                 .is_ok();
             if !stopped {
@@ -446,12 +408,22 @@ impl playback_cleanup::Cleanup for RattleCleanup {
         self.stream_stopped
     }
 
-    fn restore_volume(&mut self) -> Option<String> {
-        restore_rattle_volume(&self.state, &self.dev, self.previous_volume_db)
+    fn raises_volume(&self) -> bool {
+        self.restore_volume
+            .is_some_and(|volume| volume.previous_db > volume.session_db)
     }
 
-    fn restore_source(&mut self) -> Option<String> {
+    fn restore_volume(&mut self, now: bool) -> Option<String> {
+        restore_rattle_volume(&self.state, &self.dev, self.restore_volume, now)
+    }
+
+    fn restore_source(&mut self, now: bool) -> Option<String> {
         drop(self.audio_device.take());
+        if !now {
+            let source = self.restore_source?;
+            restore_source_if_gone(&self.state, &self.dev, source);
+            return Some("skipped: the volume is still the session's".into());
+        }
         restore_source_after_playback(
             &self.state,
             &self.audio_state,
@@ -494,13 +466,12 @@ pub(super) fn run_rattle_thread(
     started_tx: mpsc::SyncSender<Result<RattleResponse, RattleStartError>>,
 ) {
     let _busy = PlaybackBusyGuard(audio_state.clone(), true);
-    let _wifi_ps = WifiPsGuard::disable_ps();
     let mut cleanup = playback_cleanup::CleanupGuard::new(RattleCleanup {
         state: state.clone(),
         dev,
         audio_state: audio_state.clone(),
         audio_device: Some(device),
-        previous_volume_db: None,
+        restore_volume: None,
         restore_source: None,
         stream_stopped: true,
         recorded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -535,7 +506,11 @@ pub(super) fn run_rattle_thread(
                 .get_master_status()
                 .map_err(|err| format!("read rattle volume: {err}"))?
         };
-        context.previous_volume_db = Some(master.volume_db());
+        let volume = VolumeRestore {
+            session_db: plan.master_volume_db(),
+            previous_db: master.volume_db(),
+        };
+        context.restore_volume = Some(volume);
         // Remember this before switching: the shared source helper attempts
         // its own restore on a failed switch, and we retry on our cleanup
         // path so any remaining failure is reported alongside volume restore.
@@ -556,17 +531,23 @@ pub(super) fn run_rattle_thread(
         panic_context.stream_stopped = false;
         panic_context.start_error = Some("rattle worker panicked".into());
         panic_cleanup = Some(panic_token.arm_on_panic(panic_context));
+        restores::after_run(
+            context.dev.serial(),
+            Restore {
+                volume: Some(volume),
+                ..Default::default()
+            },
+        );
         {
             let _op = try_begin_operation_or_busy(&context.dev)?;
             context
                 .dev
-                .set_volume_db(plan.master_volume_db())
+                .set_volume_db(volume.session_db)
                 .map_err(|err| format!("set rattle volume: {err}"))?;
         }
         info!(
-            "rattle volume: previous={:?} dB, session={} dB",
-            context.previous_volume_db,
-            plan.master_volume_db()
+            "rattle volume: previous={} dB, session={} dB",
+            volume.previous_db, volume.session_db
         );
         let mut generator = plan.generator();
         // Arm before start: even a failed prefill or a panic may leave audio queued.
@@ -589,11 +570,11 @@ pub(super) fn run_rattle_thread(
         let response = RattleResponse {
             started_at_us: start.started_at_us,
             schedule,
-            previous_volume_db: context.previous_volume_db,
+            previous_volume_db: Some(volume.previous_db),
             source_changed,
             previous_source,
         };
-        audio_state.record_rattle_started(&response, start.first_write_time_us);
+        audio_state.record_rattle_started(&response);
         context
             .recorded
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -609,7 +590,6 @@ pub(super) fn run_rattle_thread(
             StreamPlaybackConfig {
                 format,
                 total_bytes: plan.total_samples() as u64 * format.frame_bytes as u64,
-                gen_elapsed_ms: 0,
                 rattle: true,
             },
             |out| {
@@ -651,7 +631,6 @@ pub(super) struct PlaybackThreadParams {
     pub(super) audio_state: usb_audio::SharedAudioState,
     pub(super) audio_device: Arc<usb_audio::Uac2Device>,
     pub(super) plan: Box<PlaybackPlan>,
-    pub(super) total_bytes: usize,
     pub(super) source_changed: bool,
     pub(super) previous_source: Option<String>,
     pub(super) restore_source: Option<Source>,
@@ -661,6 +640,8 @@ pub(super) struct PlaybackThreadParams {
 pub(super) fn spawn_playback_thread(params: PlaybackThreadParams) -> Result<(), String> {
     PLAYBACK_WORKER.run(move || run_playback_thread(params))
 }
+
+const ALREADY_PLAYING: &str = "playback already in progress";
 
 /// Clears the playback-busy flag however the playback thread exits, so a
 /// panic or early return cannot leave every later `/play` stuck on `409`.
@@ -674,6 +655,30 @@ impl Drop for PlaybackBusyGuard {
     }
 }
 
+/// A firmware update claims the board first too and looks for playback
+/// afterwards, so of two at the same moment at most one goes on. Programs on the
+/// bridge get nothing through during playback, so none may be in the middle of
+/// something, not even for the moment that it takes to find that out.
+fn claim_playback(
+    audio_state: &usb_audio::SharedAudioState,
+    dev: &DeviceState,
+    session: usb_audio::AudioSession,
+) -> Result<PlaybackBusyGuard, String> {
+    if audio_state.is_playing() {
+        return Err(ALREADY_PLAYING.into());
+    }
+    let _operation = try_begin_operation_or_busy(dev)?;
+    dev.refuse_to_play().map_err(|err| err.to_string())?;
+    if !audio_state.try_begin_playback(session) {
+        return Err(ALREADY_PLAYING.into());
+    }
+    let busy = PlaybackBusyGuard(audio_state.clone(), true);
+    if crate::ota::update_in_progress() {
+        return Err(UPDATE_IN_PROGRESS.into());
+    }
+    Ok(busy)
+}
+
 pub(super) fn run_playback_thread(params: PlaybackThreadParams) {
     let PlaybackThreadParams {
         state,
@@ -681,51 +686,33 @@ pub(super) fn run_playback_thread(params: PlaybackThreadParams) {
         audio_state,
         audio_device,
         plan,
-        total_bytes,
         source_changed,
         previous_source,
         restore_source,
         started_tx,
     } = params;
-    // Its exact write-latency record passed 8 KB to 16 KB in internal RAM,
-    // briefly holding 24 KB there; the job's other buffers are PSRAM already.
-    crate::psram::prefer_for_task(c"playback");
     let _busy = PlaybackBusyGuard(audio_state.clone(), true);
     let mut audio_device = Some(audio_device);
-
-    // Disable WiFi power save during playback — beacon wakeups cause
-    // ~1-2 ms CPU stalls that can disrupt USB isochronous timing.
-    let _wifi_ps = WifiPsGuard::disable_ps();
 
     let format = StreamFormat {
         sample_rate: plan.request.sample_rate,
         bit_depth: plan.request.bit_depth,
         frame_bytes: plan.layout().frame_bytes(),
     };
-    let layout = plan.layout();
-    let (mut pcm_data, gen_elapsed_ms, pcm_error) =
-        match pregenerate_playback_pcm(&plan, total_bytes, &audio_state) {
-            Ok((pcm, elapsed_ms)) => (pcm, elapsed_ms, None),
-            Err(err) => (Vec::new(), 0, Some(err)),
-        };
-
-    // Start the USB audio stream and write the pre-generated data.
-    let start_result = match pcm_error {
-        None => start_playback_with_recovery(
-            &state,
-            &audio_state,
-            &dev,
-            &mut audio_device,
-            format,
-            &mut |pos, out| {
-                let len = out.len().min(pcm_data.len() - pos);
-                out[..len].copy_from_slice(&pcm_data[pos..pos + len]);
-                len
-            },
-        ),
-        Some(err) => Err(err),
-    };
-    let allow_source_restore;
+    let mut generator = plan.generator();
+    let start_result = start_playback_with_recovery(
+        &state,
+        &audio_state,
+        &dev,
+        &mut audio_device,
+        format,
+        &mut |pos, out| {
+            if pos == 0 && generator.cursor() != 0 {
+                generator = plan.generator();
+            }
+            generator.fill_pcm_bytes(out)
+        },
+    );
     let mut run_recorded = false;
 
     match start_result {
@@ -741,16 +728,16 @@ pub(super) fn run_playback_thread(params: PlaybackThreadParams) {
                 previous_source,
             };
             info!(
-                "playback streaming started: {} bytes pre-generated",
-                pcm_data.len()
+                "playback streaming started: {} samples at {} Hz {}-bit",
+                plan.offsets().total_samples,
+                format.sample_rate,
+                format.bit_depth.bits()
             );
             // Record the run before answering so a status poll right after
             // the 200 already sees it.
             audio_state.record_run_started(&response);
             run_recorded = true;
             let _ = started_tx.send(Ok(response));
-            let mut pos = start.first_write_bytes;
-            let mut stopped = false;
             let run_error = stream_playback(
                 &state,
                 &dev,
@@ -759,61 +746,30 @@ pub(super) fn run_playback_thread(params: PlaybackThreadParams) {
                 &start,
                 StreamPlaybackConfig {
                     format,
-                    total_bytes: total_bytes as u64,
-                    gen_elapsed_ms,
+                    total_bytes: plan.offsets().total_samples as u64 * format.frame_bytes as u64,
                     rattle: false,
                 },
                 |out| {
-                    if !stopped && pos < pcm_data.len() && audio_state.playback_stop_requested() {
-                        stopped = true;
-                        let first = pos / format.frame_bytes;
-                        let fade = StopFade::new(
-                            first,
-                            pcm_data.len() / format.frame_bytes,
-                            format.sample_rate,
-                        );
-                        pcm_data.truncate(fade.end() * format.frame_bytes);
-                        fade.apply(first, layout, &mut pcm_data[pos..]);
+                    if audio_state.playback_stop_requested() {
+                        generator.request_stop();
                     }
-                    let len = out.len().min(pcm_data.len() - pos);
-                    out[..len].copy_from_slice(&pcm_data[pos..pos + len]);
-                    pos += len;
-                    len
+                    generator.fill_pcm_bytes(out)
                 },
             );
-            audio_state.finish_last_run(run_error.error.clone(), stopped);
-            allow_source_restore = run_error.error.is_none()
-                || audio_device
-                    .as_ref()
-                    .is_some_and(|device| device.is_connected());
+            audio_state.finish_last_run(run_error.error, generator.was_stopped());
         }
         Err(err) => {
-            // Playback never started, but we may already have switched the
-            // MiniDSP to USB in preparation for it. Try to restore the
-            // previous source on the same cleanup path before returning 500.
-            allow_source_restore = true;
             let _ = started_tx.send(Err(err));
         }
     }
 
-    if allow_source_restore && restore_source.is_some() {
-        // Source restoration may switch away from USB and tear down the UAC2
-        // interface. Release the playback thread's Arc first so that close
-        // completion really means the interface is gone.
-        drop(audio_device.take());
-    }
-
-    let restore_error = if allow_source_restore {
-        restore_source_after_playback(&state, &audio_state, &dev, restore_source, "playback").err()
-    } else {
-        restore_source.map(|source| {
-            format!(
-                "skipped restoring source {} after interrupted or disconnected playback",
-                source.pascal_case()
-            )
-        })
-    };
-    if let Some(err) = restore_error {
+    // Source restoration may switch away from USB and tear down the UAC2
+    // interface. Release the playback thread's Arc first so that close
+    // completion really means the interface is gone.
+    drop(audio_device.take());
+    if let Err(err) =
+        restore_source_after_playback(&state, &audio_state, &dev, restore_source, "playback")
+    {
         warn!("{err}");
         if run_recorded {
             audio_state.set_last_run_source_restore_error(err);

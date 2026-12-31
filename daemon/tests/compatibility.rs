@@ -10,7 +10,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering::SeqCst},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -52,8 +52,8 @@ struct FakeTransport {
     pending: Mutex<VecDeque<Vec<u8>>>,
     serial: u16,
     volume: Mutex<u8>,
-    /// Shared with the test so the next master-status read can be failed.
-    fail_status: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared with the test so the next master-status reads can be failed.
+    failing_reads: Arc<std::sync::atomic::AtomicUsize>,
     offline: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Transport for FakeTransport {
@@ -70,8 +70,9 @@ impl Transport for FakeTransport {
                     vec![CMD_READ_FLASH, a, b]
                 }
                 0xd8 if self
-                    .fail_status
-                    .swap(false, std::sync::atomic::Ordering::SeqCst) =>
+                    .failing_reads
+                    .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                    .is_ok() =>
                 {
                     vec![RESP_ERROR]
                 }
@@ -87,6 +88,11 @@ impl Transport for FakeTransport {
                 for _ in 0..payload[3] {
                     r.extend_from_slice(&0f32.to_le_bytes());
                 }
+                r
+            }
+            CMD_READ_FLASH_FULL_ADDR => {
+                let mut r = payload[..4].to_vec();
+                r.resize(4 + payload[4] as usize, 0xff);
                 r
             }
             CMD_SET_VOLUME => {
@@ -148,7 +154,7 @@ async fn state_with(state: Arc<DaemonState>) -> Arc<DaemonState> {
             pending: Mutex::new(VecDeque::new()),
             serial,
             volume: Mutex::new(40),
-            fail_status: Default::default(),
+            failing_reads: Default::default(),
             offline: Default::default(),
         }))
         .await
@@ -441,20 +447,20 @@ async fn failed_ceiling_enforcement_registers_the_device_and_retries() {
     let _ = std::fs::remove_dir_all(&dir);
     let state = Arc::new(DaemonState::with_cache_path(dir.join("shadow-cache.json")));
     *state.settings.write().await = minidsp_protocol::settings::Settings::new(Some(-20.0)).unwrap();
-    let fail_status = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let client = MiniDspClient::connect(Box::new(FakeTransport {
         pending: Mutex::new(VecDeque::new()),
         serial: 34567,
         // 0 dB, louder than the -20 dB ceiling.
         volume: Mutex::new(0),
-        fail_status: fail_status.clone(),
+        failing_reads: failing_reads.clone(),
         offline: Default::default(),
     }))
     .await
     .unwrap();
-    fail_status.store(true, std::sync::atomic::Ordering::SeqCst);
+    failing_reads.store(2, SeqCst);
     let client = Arc::new(client);
-    state.add_device(0, client.clone()).await;
+    state.add_device(0, client.clone()).await.unwrap();
     assert!(state.devices.read().await.contains_key(&0));
     assert_eq!(client.get_master_status().await.unwrap().volume, 0);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -534,7 +540,7 @@ async fn an_offline_device_does_not_freeze_the_others() {
         pending: Mutex::new(VecDeque::new()),
         serial: 34567,
         volume: Mutex::new(40),
-        fail_status: Default::default(),
+        failing_reads: Default::default(),
         offline: offline.clone(),
     }))
     .await

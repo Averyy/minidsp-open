@@ -898,6 +898,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hound"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
+
+[[package]]
 name = "http"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1229,11 +1235,12 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "hidapi",
+ "libc",
+ "log",
  "minidsp-protocol",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
- "time",
  "tokio",
  "tokio-tungstenite 0.24.0",
  "tracing",
@@ -1246,6 +1253,7 @@ version = "0.2.1"
 dependencies = [
  "axum",
  "clap",
+ "hound",
  "minidsp",
  "minidsp-daemon",
  "minidsp-protocol",
@@ -1278,7 +1286,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite 0.24.0",
- "tower-http",
  "tracing",
 ]
 
@@ -2248,20 +2255,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.6.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4e6559d53cc268e5031cd8429d05415bc4cb4aefc4aa5d6cc35fbf5b924a1f8"
-dependencies = [
- "bitflags 2.11.0",
- "bytes",
- "http",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
 ]
 
 [[package]]

@@ -92,6 +92,7 @@ pub(super) const WS_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) unsafe fn bound_ws_sends(req: *mut esp_idf_svc::sys::httpd_req_t) {
     use esp_idf_svc::sys::*;
     let socket = httpd_req_to_sockfd(req);
+    send_without_delay(socket);
     set_socket_timeout(socket, SO_SNDTIMEO, WS_SEND_TIMEOUT.as_secs() as u32);
     httpd_sess_set_send_override((*req).handle, socket, Some(send_whole));
 }
@@ -137,6 +138,16 @@ pub(super) unsafe extern "C" fn origin_checked_handler(
             .get()
             .map_or(ESP_FAIL, |handler| handler(req));
     }
+    let is_last = asked_to_close(req);
+    match answer(req) {
+        Some(status) => finish(req, status, is_last),
+        None => ESP_OK,
+    }
+}
+
+/// None if another task answers.
+unsafe fn answer(req: *mut esp_idf_svc::sys::httpd_req_t) -> Option<esp_idf_svc::sys::esp_err_t> {
+    use esp_idf_svc::sys::*;
     let allowed = request_origin_allowed(req);
     let protected = [
         http_method_HTTP_POST,
@@ -147,7 +158,7 @@ pub(super) unsafe extern "C" fn origin_checked_handler(
     ]
     .contains(&((*req).method as u32));
     if protected && !allowed {
-        return reject_origin(req);
+        return Some(reject_origin(req));
     }
     let origin = if allowed {
         request_header(req, c"Origin").ok().flatten()
@@ -187,32 +198,44 @@ pub(super) unsafe extern "C" fn origin_checked_handler(
         httpd_resp_set_type(req, c"application/json".as_ptr());
         let body = br#"{"error":"Content-Length required"}"#;
         httpd_resp_send(req, body.as_ptr().cast(), body.len() as isize);
-        return ESP_FAIL;
+        return Some(ESP_FAIL);
     }
     // After the CORS headers, so allowed cross-origin pages can read 401, 429
     // and login replies.
     if let Err(result) = crate::auth::gate(req, false) {
-        return result;
+        return Some(result);
     }
     if let Some(result) = crate::auth::route(req) {
-        return result;
+        return Some(result);
     }
     let uri = core::ffi::CStr::from_ptr((*req).uri.as_ptr())
         .to_str()
         .unwrap_or_default();
     let path = uri.split('?').next().unwrap_or_default();
-    match worker::route_kind((*req).method as u32, path) {
-        Some(kind) => worker::submit(req, kind, [origin, preflight_headers]),
-        None => native_handler(req),
+    let mut headers = [origin, preflight_headers];
+    if (*req).method as u32 == http_method_HTTP_GET {
+        if let Some(()) = send_large_file_apart(req, path, &mut headers) {
+            return None;
+        }
     }
+    let method = (*req).method as u32;
+    if let Some(kind) = worker::route_kind(method, path) {
+        return worker::submit(req, kind, &mut headers);
+    }
+    if worker::is_device_read(method, path) && !ws_is_upgrade(req) {
+        return worker::submit_read(req, &mut headers);
+    }
+    Some(native_handler(req))
 }
 
 pub(super) unsafe fn native_handler(
     req: *mut esp_idf_svc::sys::httpd_req_t,
 ) -> esp_idf_svc::sys::esp_err_t {
-    NATIVE_HTTP_HANDLER
-        .get()
-        .map_or(esp_idf_svc::sys::ESP_FAIL, |handler| handler(req))
+    gathering(req, || {
+        NATIVE_HTTP_HANDLER
+            .get()
+            .map_or(esp_idf_svc::sys::ESP_FAIL, |handler| handler(req))
+    })
 }
 
 /// Adapt svc's single request trampoline, preserving its user context and

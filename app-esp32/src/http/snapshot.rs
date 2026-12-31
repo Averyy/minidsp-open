@@ -5,6 +5,7 @@ pub(super) fn register_snapshot_routes(
     server: &mut EspHttpServer<'static>,
     state: &SharedDeviceState,
     audio_state: &usb_audio::SharedAudioState,
+    beq_state: Option<crate::ezbeq::SharedEzBeqState>,
 ) -> Result<(), esp_idf_svc::sys::EspError> {
     type Read = fn(&DeviceState) -> Reply;
     let reads: [(&str, Method, Read); 2] = [
@@ -45,6 +46,7 @@ pub(super) fn register_snapshot_routes(
             wait_for_rebooted_device(&st, RebootedDevice::of(dev), snapshot::RECOVERY_TIMEOUT)
         };
         let reply = snapshot::restore(dev, wait, &body);
+        features::show_presets(&st, &beq_state);
         send_json(req, reply.status, &reply.body)
     })?;
     Ok(())

@@ -1,15 +1,18 @@
-use crate::device::{restore_on_reattach, DeviceState, PendingRestore};
-use crate::http::{DEVICE_BUSY, OPERATION_WAIT};
+use crate::device::{unfinished, DeviceState};
+use crate::http::{usb_status, DEVICE_BUSY, OPERATION_WAIT};
+use crate::preset_watch::PresetWatch;
+use crate::restores::{self, Restore};
+use crate::service_input::parse_json;
 use crate::usb_hid::UsbHidError;
 use log::{info, warn};
-use minidsp_protocol::commands;
+use minidsp_protocol::commands::{self, COPIED_PRESET, READ_WORDS_MAX};
 use minidsp_protocol::device::dsp::FirFilter;
-pub use minidsp_protocol::snapshot::DeviceSnapshot;
+use minidsp_protocol::reading;
+use minidsp_protocol::settings::volume_to_raw;
 use minidsp_protocol::snapshot::{
-    hex_token, parse_hex_token, restore_plan, selectors_missing_from_config,
-    shadow_from_device_config, snapshot_addresses, source_index, validate, PresetShadowState,
-    PresetSnapshot, PresetSource, RestoreOp, SnapshotDevice, SnapshotError, SnapshotMasterState,
-    SnapshotTool, SnapshotTransport, TargetDevice, RECOVERY_MODIFICATION_TOKEN,
+    restore_plan, restored_shadow, restored_token, snapshot_addresses, validate, DeviceSnapshot,
+    MasterSettings, PresetShadowState, PresetSnapshot, PresetSource, RestoreOp, SnapshotDevice,
+    SnapshotError, SnapshotMasterState, SnapshotTool, SnapshotTransport, TargetDevice,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +22,6 @@ pub const MAX_BODY: usize = 512 * 1024;
 // Bus reset to protocol-ready takes about 22 s on a 2x4 HD.
 pub const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
-const FIR_READ_CHUNK: usize = 14;
 const CAPTURE_ATTEMPTS: usize = 2;
 
 pub struct Reply {
@@ -27,9 +29,11 @@ pub struct Reply {
     pub body: String,
 }
 
-pub struct RestoreInterrupted {
-    pub next: usize,
-    pub error: UsbHidError,
+struct Interrupted {
+    next: usize,
+    error: UsbHidError,
+    /// This run has written nothing of its own yet.
+    is_refused: bool,
 }
 
 pub fn export(dev: &DeviceState) -> Reply {
@@ -40,11 +44,7 @@ pub fn export(dev: &DeviceState) -> Reply {
 }
 
 pub fn learn(dev: &DeviceState) -> Reply {
-    let learned = dev.learn_device_snapshot();
-    if !matches!(&learned, Err(UsbHidError::Protocol(message)) if message == DEVICE_BUSY) {
-        persist_if_connected(dev);
-    }
-    match learned {
+    match dev.learn_device_snapshot() {
         Ok(snapshot) => strictness_reply(&snapshot),
         Err(error) => device_failure("snapshot learn failed", &error),
     }
@@ -55,43 +55,83 @@ pub fn restore(
     wait_for_device: impl FnOnce(Arc<DeviceState>) -> Result<Arc<DeviceState>, String>,
     body: &[u8],
 ) -> Reply {
-    let Ok(mut snapshot) = serde_json::from_slice::<DeviceSnapshot>(body) else {
+    let Ok(mut snapshot) = parse_json::<DeviceSnapshot>(body) else {
         return error_reply(400, "invalid snapshot JSON");
     };
     snapshot.master.volume = crate::settings::SETTINGS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clamp_db(snapshot.master.volume);
-    if let Err(error) = dev.validate_restore(&snapshot) {
-        let status = match error {
-            SnapshotError::Incomplete => 409,
-            SnapshotError::Invalid(_) => 400,
-        };
-        return error_reply(status, &format!("snapshot restore failed: {error}"));
-    }
-    let dev = match restore_surviving_stall(dev, wait_for_device, &snapshot) {
-        Ok(dev) => dev,
-        Err(error) => return error,
+    let checked = dev.validate_restore(&snapshot);
+    let master = match checked.and_then(|()| MasterSettings::of(dev.profile(), &snapshot.master)) {
+        Ok(master) => master,
+        Err(error) => {
+            let message = format!("snapshot restore failed: {error}");
+            return error_reply(snapshot_status(&error), &message);
+        }
     };
-    drop(snapshot);
-    dev.persist_peq_shadow();
+    let mut presets = snapshot.presets;
+    presets.sort_unstable_by_key(|preset| preset.slot);
+    let written =
+        restore_surviving_stall(dev, wait_for_device, &presets, &master, "snapshot restore");
+    let dev = match written {
+        Ok(dev) => dev,
+        Err(stopped) => return stopped,
+    };
     match dev.capture_device_snapshot() {
         Ok(verified) => snapshot_reply(200, &verified),
-        Err(error) => device_failure("snapshot verification export failed", &error),
+        Err(error) => error_reply(
+            500,
+            &format!("the snapshot is restored, but it could not be exported to compare: {error}"),
+        ),
     }
+}
+
+/// Copy the active preset to all others. The MiniDSP itself can only copy its first
+/// one, which takes 23 s; where presets can be read, writing the settings that differ
+/// is faster.
+pub fn copy_active_preset(
+    dev: Arc<DeviceState>,
+    wait_for_device: impl FnOnce(Arc<DeviceState>) -> Result<Arc<DeviceState>, String>,
+) -> Result<(), Reply> {
+    let refused = |error| device_failure("preset copy failed", &error);
+    let backup = {
+        let guard = dev.begin_operation_with_wait(OPERATION_WAIT);
+        let _guard = guard.ok_or_else(|| refused(busy()))?;
+        let active = dev.get_master_status().map_err(refused)?.preset;
+        dev.refuse_to_load(active).map_err(refused)?;
+        if active == COPIED_PRESET && !dev.reads_stored_presets().map_err(refused)? {
+            return dev.copy_first_preset().map_err(refused);
+        }
+        dev.refuse_while_measuring(|_| true).map_err(refused)?;
+        let others: Vec<u8> = (0..dev.profile().presets)
+            .filter(|&slot| slot != active)
+            .collect();
+        dev.prepare_presets(&others).map_err(refused)?;
+        dev.capture_device_snapshot_locked().map_err(refused)?
+    };
+    let (copies, master) = backup
+        .copies_of_active_preset()
+        .map_err(|error| error_reply(snapshot_status(&error), &error.to_string()))?;
+    let dev = restore_surviving_stall(dev, wait_for_device, &copies, &master, "preset copy")?;
+    for copy in &copies {
+        dev.note_replaced(copy.slot, Some(master.preset));
+    }
+    Ok(())
 }
 
 fn restore_surviving_stall(
     mut dev: Arc<DeviceState>,
     wait_for_device: impl FnOnce(Arc<DeviceState>) -> Result<Arc<DeviceState>, String>,
-    snapshot: &DeviceSnapshot,
+    presets: &[PresetSnapshot],
+    master: &MasterSettings,
+    what: &str,
 ) -> Result<Arc<DeviceState>, Reply> {
-    const FAILED: &str = "snapshot restore failed, the device stays muted";
     let serial = dev.serial();
     let keep_muted = || {
-        restore_on_reattach(
+        restores::on_reattach(
             serial,
-            PendingRestore {
+            Restore {
                 mute: Some(true),
                 ..Default::default()
             },
@@ -100,46 +140,45 @@ fn restore_surviving_stall(
     let mut wait_for_device = Some(wait_for_device);
     let mut start = 0;
     loop {
-        let stopped = match dev.restore_device_snapshot_from(snapshot, start) {
+        let stopped = match dev.write_presets_from(presets, master, start) {
             Ok(()) => return Ok(dev),
             Err(stopped) => stopped,
         };
-        let nothing_written = start == 0 && wait_for_device.is_some();
-        if nothing_written
-            && matches!(&stopped.error, UsbHidError::Protocol(message) if message == DEVICE_BUSY)
-        {
-            return Err(error_reply(409, DEVICE_BUSY));
-        }
         let lost = matches!(
             stopped.error,
             UsbHidError::Timeout | UsbHidError::Disconnected
         );
+        let is_first_run = wait_for_device.is_some();
+        if stopped.is_refused && is_first_run && !lost {
+            return Err(device_failure(&format!("{what} failed"), &stopped.error));
+        }
+        let failed = |reason: &dyn std::fmt::Display| {
+            let message = format!("{what} failed, the device stays muted: {reason}");
+            error_reply(500, &message)
+        };
         let Some(wait) = wait_for_device.take().filter(|_| lost) else {
             if dev.set_mute(true).is_err() {
                 keep_muted();
             }
-            persist_if_connected(&dev);
-            return Err(error_reply(500, &format!("{FAILED}: {}", stopped.error)));
+            return Err(failed(&stopped.error));
         };
         warn!(
-            "snapshot restore stopped at preset {} of {} ({}); resuming when the MiniDSP answers",
+            "{what} stopped after {} of {} presets ({}); resuming when the MiniDSP answers",
             stopped.next,
-            snapshot.presets.len(),
+            presets.len(),
             stopped.error
         );
         if dev.assert_connection_current().is_err() {
             dev = wait(dev).map_err(|error| {
                 keep_muted();
-                error_reply(500, &format!("{FAILED}: {error}"))
+                failed(&error)
             })?;
         }
+        if dev.serial() != serial {
+            keep_muted();
+            return Err(failed(&"another MiniDSP is connected now"));
+        }
         start = stopped.next;
-    }
-}
-
-fn persist_if_connected(dev: &DeviceState) {
-    if dev.assert_connection_current().is_ok() {
-        dev.persist_peq_shadow();
     }
 }
 
@@ -170,7 +209,14 @@ fn device_failure(context: &str, error: &UsbHidError) -> Reply {
     match error {
         UsbHidError::Protocol(message) if message == DEVICE_BUSY => error_reply(409, DEVICE_BUSY),
         UsbHidError::Conflict(message) => error_reply(409, message),
-        _ => error_reply(500, &format!("{context}: {error}")),
+        _ => error_reply(usb_status(error), &format!("{context}: {error}")),
+    }
+}
+
+fn snapshot_status(error: &SnapshotError) -> u16 {
+    match error {
+        SnapshotError::Incomplete | SnapshotError::UnknownPreset(_) => 409,
+        SnapshotError::Invalid(_) => 400,
     }
 }
 
@@ -180,21 +226,6 @@ fn busy() -> UsbHidError {
 
 fn protocol_error(error: SnapshotError) -> UsbHidError {
     UsbHidError::Protocol(error.to_string())
-}
-
-fn recorded_shadow(preset: &PresetSnapshot) -> Result<PresetShadowState, UsbHidError> {
-    let mut shadow = preset.shadow.clone().ok_or_else(|| {
-        UsbHidError::Protocol(format!(
-            "preset {} has no restorable shadow payload",
-            preset.slot
-        ))
-    })?;
-    shadow.fir_blocks = preset
-        .fir_blocks
-        .iter()
-        .map(|block| (block.data_start, block.coefficients.clone()))
-        .collect();
-    Ok(shadow)
 }
 
 impl DeviceState {
@@ -211,21 +242,13 @@ impl DeviceState {
             .begin_operation_with_wait(OPERATION_WAIT)
             .ok_or_else(busy)?;
         self.refuse_while_measuring(|_| true)?;
+        if self.reads_stored_presets()? {
+            return self.capture_device_snapshot_locked();
+        }
+        for slot in 0..self.profile().presets {
+            self.refuse_to_load(slot)?;
+        }
         self.learn_device_snapshot_locked()
-    }
-
-    pub fn restore_device_snapshot_from(
-        &self,
-        snapshot: &DeviceSnapshot,
-        start: usize,
-    ) -> Result<(), RestoreInterrupted> {
-        let _guard = self
-            .begin_operation_with_wait(OPERATION_WAIT)
-            .ok_or_else(|| RestoreInterrupted {
-                next: start,
-                error: busy(),
-            })?;
-        self.restore_device_snapshot_locked(snapshot, start)
     }
 
     fn validate_restore(&self, snapshot: &DeviceSnapshot) -> Result<(), SnapshotError> {
@@ -252,13 +275,9 @@ impl DeviceState {
     }
 
     fn capture_once(&self) -> Result<DeviceSnapshot, UsbHidError> {
-        let config = self.read_device_config()?;
+        let config = self.read_device(reading::preset_settings)?.0;
         let profile = self.profile();
         let tokens = self.read_modification_tokens()?;
-        let mut shadows = self.export_shadow_snapshots();
-        let trusted = self.trusted_snapshot_slots();
-        let invalidated = self.invalidated_snapshot_slots();
-        info!("snapshot export trusted presets: {trusted:?}");
 
         let master_issues = match &config.readback {
             Some(readback) => readback
@@ -269,42 +288,26 @@ impl DeviceState {
             None => vec!["live master config readback provenance is unavailable".into()],
         };
 
-        let presets = (0..profile.presets)
-            .map(|slot| {
-                let token = tokens.get(&slot).copied();
-                let source = if trusted.contains(&slot) {
-                    match shadows.remove(&slot) {
-                        Some(shadow) => PresetSource::from_shadow(profile, &shadow),
-                        None => PresetSource::unavailable(format!(
-                            "preset {slot} is marked trusted but no controller shadow is cached"
-                        )),
-                    }
-                } else if token == Some(RECOVERY_MODIFICATION_TOKEN) && !invalidated.contains(&slot)
-                {
-                    PresetSource::from_default_image(profile)
-                } else {
-                    PresetSource::unavailable(
-                        "no trusted controller snapshot for this preset on the ESP32 target",
-                    )
-                };
-                source.into_preset(slot, token)
-            })
-            .collect();
-        drop(shadows);
-
-        let mut notes = vec![
-            "ESP32 snapshot export is controller-shadow-backed and will refuse strict export for presets the board has not learned truthfully.".to_string(),
-        ];
-        if !trusted.is_empty() {
-            notes.push(
-                "Trusted preset snapshots came from prior snapshot import/restore, explicit snapshot learning, or device-default rebuilds on this board.".to_string(),
-            );
+        let mut presets = Vec::new();
+        for slot in 0..profile.presets {
+            let source = self.preset_source(slot)?;
+            presets.push(source.into_preset(slot, tokens.get(&slot).copied()));
+        }
+        let mut notes = Vec::new();
+        if self.reads_stored_presets()? {
+            notes.push("The presets were read from the device's own memory.".to_string());
+        } else {
+            notes.push("ESP32 snapshot export is controller-shadow-backed and will refuse strict export for presets the board has not learned truthfully.".to_string());
+            if (0..profile.presets).any(|slot| self.is_trusted(slot)) {
+                notes.push(
+                    "Trusted preset snapshots came from prior snapshot import/restore, explicit snapshot learning, or device-default rebuilds on this board.".to_string(),
+                );
+            }
         }
 
         let master = self.get_master_status()?;
         self.assert_connection_current()?;
         Ok(DeviceSnapshot::assemble(
-            profile,
             SnapshotTool {
                 name: "minidsp-open".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -336,46 +339,40 @@ impl DeviceState {
         ))
     }
 
-    fn live_preset_shadow(&self) -> Result<(PresetShadowState, Vec<String>), UsbHidError> {
-        let config = self.read_device_config()?;
-        let profile = self.profile();
-        let mut issues = match &config.readback {
-            Some(readback) => readback.issues(),
-            None => vec!["config readback provenance missing".into()],
-        };
-        let mut shadow = shadow_from_device_config(profile, &config);
-        drop(config);
-        let known = self.cached_selectors();
-        for (path, addr) in selectors_missing_from_config(profile) {
-            if profile.has_unreliable_selector_readback {
-                if let Some(&value) = known.get(&addr) {
-                    shadow.selector.insert(addr, value);
-                    continue;
-                }
-            }
-            let value = if path.ends_with(".invert") {
-                self.read_channel_invert(addr).map(u16::from)
-            } else {
-                self.read_dsp_words(addr, 1).and_then(|words| {
-                    words
-                        .first()
-                        .map(|&word| u16::try_from(word).unwrap_or(u16::MAX))
-                        .ok_or_else(|| UsbHidError::Protocol("empty read".into()))
-                })
-            };
-            match value {
-                Ok(value) => {
-                    shadow.selector.insert(addr, value);
-                }
-                Err(error) => issues.push(format!("{path}: {error}")),
-            }
+    fn preset_source(&self, slot: u8) -> Result<PresetSource, UsbHidError> {
+        let is_in_pieces = unfinished().is_in_pieces(slot);
+        if is_in_pieces {
+            return Ok(PresetSource::unavailable(
+                "a program hasn't finished writing this preset",
+            ));
         }
-        for fir in snapshot_addresses(profile).fir {
+        if let Some(contents) = self.read_stored_preset(slot, true)? {
+            return Ok(PresetSource::from_live(
+                self.profile(),
+                contents,
+                Vec::new(),
+            ));
+        }
+        let known = self.is_trusted(slot).then(|| self.preset_contents(slot));
+        Ok(match known.flatten() {
+            Some(contents) => PresetSource::from_shadow(self.profile(), &contents),
+            None => PresetSource::unavailable(
+                "no trusted controller snapshot for this preset on the ESP32 target",
+            ),
+        })
+    }
+
+    /// `shadow` with the coefficients of its FIR filters, read from the device.
+    fn with_live_firs(
+        &self,
+        mut shadow: PresetShadowState,
+    ) -> Result<PresetShadowState, UsbHidError> {
+        for fir in snapshot_addresses(self.profile()).fir {
             if let Some(coefficients) = self.read_live_fir(&shadow, fir)? {
                 shadow.fir_blocks.insert(fir.data_start, coefficients);
             }
         }
-        Ok((shadow, issues))
+        Ok(shadow)
     }
 
     fn read_live_fir(
@@ -391,8 +388,8 @@ impl DeviceState {
         let mut coefficients = Vec::with_capacity(taps);
         while coefficients.len() < taps {
             let addr = fir.data_start + coefficients.len() as u16;
-            let chunk = (taps - coefficients.len()).min(FIR_READ_CHUNK);
-            let values = self.read_dsp_floats(addr, chunk as u8)?;
+            let chunk = (taps - coefficients.len()).min(usize::from(READ_WORDS_MAX));
+            let values = self.read_floats(addr, chunk as u8)?;
             if values.len() != chunk {
                 return Err(UsbHidError::Protocol(format!(
                     "short FIR read at data_start {addr}: expected {chunk} floats, got {}",
@@ -411,12 +408,16 @@ impl DeviceState {
 
         let learn_result = (|| -> Result<(), UsbHidError> {
             for slot in 0..profile.presets {
-                self.set_config_with_verify(slot, commands::PRESET_CHANGE_WITHOUT_RESET)?;
-                let (shadow, issues) = self.live_preset_shadow()?;
+                self.set_config_with_verify(slot, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)?;
+                let mut watch = self.watch_preset(Some(slot))?;
+                watch.wrote = false;
+                let (config, contents) = self.read_device(reading::preset_settings)?;
+                let shadow = self.with_live_firs(contents)?;
+                watch.unbroken()?;
+                watch.confirm()?;
+                let issues = config.readback.unwrap_or_default().issues();
                 let source = PresetSource::from_live(profile, shadow.clone(), issues);
-                let trust_live = tokens.contains_key(&slot)
-                    && !profile.has_unreliable_selector_readback
-                    && source.issues.is_empty();
+                let trust_live = tokens.contains_key(&slot) && source.issues.is_empty();
                 info!(
                     "snapshot learn slot {slot} trust_live={trust_live} issues={:?}",
                     source.issues
@@ -424,37 +425,48 @@ impl DeviceState {
                 if trust_live {
                     self.store_preset_shadow_snapshot(slot, shadow);
                     self.mark_snapshot_trusted(slot);
-                } else if !self.trusted_snapshot_slots().contains(&slot) {
+                } else if !self.is_trusted(slot) {
                     self.store_preset_shadow_snapshot(slot, shadow);
                 }
             }
             Ok(())
         })();
 
-        let restore_result =
-            self.set_config_with_verify(original_preset, commands::PRESET_CHANGE_WITHOUT_RESET);
+        let restore_result = self.set_preset(original_preset);
         learn_result?;
         restore_result?;
         self.capture_device_snapshot_locked()
     }
 
-    fn restore_device_snapshot_locked(
+    /// Write `presets` from the one at `start` on, then `master`, muted throughout.
+    /// An earlier connection wrote those before, and the MiniDSP acknowledged every
+    /// write until it stopped answering; this one only records them.
+    fn write_presets_from(
         &self,
-        snapshot: &DeviceSnapshot,
+        presets: &[PresetSnapshot],
+        master: &MasterSettings,
         start: usize,
-    ) -> Result<(), RestoreInterrupted> {
-        let stopped = |next| move |error| RestoreInterrupted { next, error };
-        self.validate_restore(snapshot)
-            .map_err(protocol_error)
-            .map_err(stopped(start))?;
+    ) -> Result<(), Interrupted> {
+        let refused = |error| Interrupted {
+            next: start,
+            error,
+            is_refused: true,
+        };
+        let stopped = |next| {
+            move |error| Interrupted {
+                next,
+                error,
+                is_refused: false,
+            }
+        };
+        let guard = self.begin_operation_with_wait(OPERATION_WAIT);
+        let _guard = guard.ok_or_else(busy).map_err(refused)?;
+        self.refuse_while_program_sends().map_err(refused)?;
+        let slots: Vec<u8> = presets.iter().map(|preset| preset.slot).collect();
+        self.prepare_presets(&slots).map_err(refused)?;
         self.set_mute(true).map_err(stopped(start))?;
-
-        let mut presets: Vec<&PresetSnapshot> = snapshot.presets.iter().collect();
-        presets.sort_by_key(|preset| preset.slot);
-        // An earlier connection wrote these, and the MiniDSP acknowledged
-        // every write before it stopped answering; this one only records them.
         for preset in presets.iter().take(start) {
-            let shadow = recorded_shadow(preset).map_err(stopped(start))?;
+            let shadow = self.shadow_after(preset).map_err(stopped(start))?;
             self.store_preset_shadow_snapshot(preset.slot, shadow);
             self.mark_snapshot_trusted(preset.slot);
         }
@@ -464,123 +476,126 @@ impl DeviceState {
         }
 
         let done = presets.len();
-        self.restore_master_state(&snapshot.master)
+        self.restore_master_state(master).map_err(stopped(done))?;
+        self.verify_restore(presets, master)
             .map_err(stopped(done))?;
-        self.verify_restore(snapshot).map_err(stopped(done))?;
-        if !snapshot.master.mute {
+        if !master.mute {
             self.set_mute(false).map_err(stopped(done))?;
         }
         Ok(())
     }
 
+    fn shadow_after(&self, preset: &PresetSnapshot) -> Result<PresetShadowState, UsbHidError> {
+        restored_shadow(self.profile(), preset).ok_or_else(|| {
+            UsbHidError::Protocol(format!(
+                "preset {} has no restorable shadow payload",
+                preset.slot
+            ))
+        })
+    }
+
     fn restore_preset_snapshot(&self, preset: &PresetSnapshot) -> Result<(), UsbHidError> {
-        let shadow = recorded_shadow(preset)?;
+        let shadow = self.shadow_after(preset)?;
 
         // Selecting the already active slot is a no-op, but the writes below
         // still replace its contents. Invalidate before either, so a partial
         // restore can't keep an earlier mute snapshot or trust.
         self.invalidate_snapshot_context();
         self.set_config_with_verify(preset.slot, commands::PRESET_CHANGE_WITHOUT_RESET)?;
+        self.note_replaced(preset.slot, None);
+        self.write_new_token(preset.slot)?;
         self.invalidate_snapshot_trust(Some(preset.slot));
         if let Err(error) = self.write_preset_contents(preset) {
-            // The last writes may have reached any preset.
-            self.invalidate_snapshot_trust(None);
+            if !matches!(error, UsbHidError::Protocol(_)) {
+                // The last writes may have reached any preset.
+                self.invalidate_snapshot_trust(None);
+            }
             return Err(error);
         }
         self.end_measurement_if(|slot| slot == preset.slot);
         self.persist_measurement_or_warn();
 
-        if let Some(token) = preset.token.as_deref() {
-            self.write_preset_token_exact(
-                preset.slot,
-                parse_hex_token(token).map_err(protocol_error)?,
-            )?;
+        if let Some(token) = restored_token(self.profile(), preset).map_err(protocol_error)? {
+            self.write_preset_token_exact(preset.slot, token)?;
         }
         self.store_preset_shadow_snapshot(preset.slot, shadow);
         self.mark_snapshot_trusted(preset.slot);
         Ok(())
     }
 
-    /// Fails if the MiniDSP leaves the preset meanwhile, as it does when
-    /// someone uses its remote.
     fn write_preset_contents(&self, preset: &PresetSnapshot) -> Result<(), UsbHidError> {
-        let left = || {
-            UsbHidError::Protocol(format!(
-                "the device left preset {} while it was being restored",
-                preset.slot
-            ))
-        };
-        let reloads = self.preset_reloads();
-        for op in restore_plan(self.profile(), preset) {
-            self.apply_restore_op(op)?;
-            if self.preset_reloads() != reloads {
-                return Err(left());
+        self.in_one_preset(Some(preset.slot), |watch| {
+            let stored = self.read_stored_preset(preset.slot, true)?;
+            for op in restore_plan(self.profile(), preset, stored.as_ref()) {
+                self.apply_restore_op(watch, op)?;
+                watch.check()?;
             }
-        }
-        let active = self.get_master_status()?.preset;
-        if active != preset.slot || self.preset_reloads() != reloads {
-            return Err(left());
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
-    fn apply_restore_op(&self, op: RestoreOp<'_>) -> Result<(), UsbHidError> {
+    fn apply_restore_op(
+        &self,
+        watch: &mut PresetWatch<'_>,
+        op: RestoreOp<'_>,
+    ) -> Result<(), UsbHidError> {
         match op {
-            RestoreOp::Gain { addr, db } => self.set_channel_gain_persisted(addr, db),
+            RestoreOp::Gain { addr, db } => self.set_channel_gain(addr, db, true),
             RestoreOp::Delay { addr, samples } => {
-                self.set_channel_delay_samples_persisted(addr, samples)
+                self.set_channel_delay_samples(addr, samples, true)
             }
             RestoreOp::Polarity { addr, inverted } => self.set_invert(addr, inverted),
             RestoreOp::Biquad { addr, coeffs } => self.write_biquad(addr, &coeffs),
             RestoreOp::FilterBypass { addr, bypass } => self.bypass_filter(addr, bypass),
-            RestoreOp::FirLoad { fir, coeffs } => self.load_fir_coefficients(fir, coeffs),
-            RestoreOp::FirClear { addr } => {
-                self.write_dsp_int_verified(addr, 0, "clear FIR tap count")
-            }
+            RestoreOp::FirLoad { fir, coeffs } => watch.load_fir_coefficients(fir, coeffs),
             RestoreOp::StatusBypass { addr, bypass } => self.set_status_bypass(addr, bypass),
-            RestoreOp::Param { addr, value } => {
-                self.write_dsp_verified(addr, value, true, "set compressor")
-            }
-            RestoreOp::Route {
-                input,
-                output,
-                enabled,
-                ..
-            } => self.set_routing_enabled(input, output, enabled),
+            RestoreOp::Param { addr, value } => self.set_compressor_value(addr, value),
+            RestoreOp::Route { addr, enabled } => self.set_route_enabled(addr, enabled, true),
             RestoreOp::Mute { addr, muted } => self.set_channel_mute(addr, muted),
         }
     }
 
-    fn restore_master_state(&self, master: &SnapshotMasterState) -> Result<(), UsbHidError> {
-        self.set_config_with_verify(master.active_preset, commands::PRESET_CHANGE_WITHOUT_RESET)?;
-        let source = source_index(self.profile(), &master.source).map_err(protocol_error)?;
-        self.set_source(source)?;
-        self.set_volume_db(master.volume)?;
+    fn restore_master_state(&self, master: &MasterSettings) -> Result<(), UsbHidError> {
+        self.set_config_with_verify(master.preset, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)?;
+        if let Some(source) = master.source {
+            self.set_source(source)?;
+        }
+        if let Some(volume) = master.volume {
+            self.set_volume_db(volume)?;
+        }
         if let Some(dirac) = master.dirac {
             self.set_dirac_bypass(!dirac)?;
         }
         Ok(())
     }
 
-    fn verify_restore(&self, snapshot: &DeviceSnapshot) -> Result<(), UsbHidError> {
-        let wanted = &snapshot.master;
+    fn verify_restore(
+        &self,
+        presets: &[PresetSnapshot],
+        wanted: &MasterSettings,
+    ) -> Result<(), UsbHidError> {
         let mut mismatches = Vec::new();
         let master = self.get_master_status()?;
-        if master.preset != wanted.active_preset {
+        if master.preset != wanted.preset {
             mismatches.push("active preset".to_string());
         }
-        if master.source != source_index(self.profile(), &wanted.source).map_err(protocol_error)? {
+        if wanted.source.is_some_and(|source| source != master.source) {
             mismatches.push("source".to_string());
         }
-        let volume = crate::settings::SETTINGS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clamp_raw(minidsp_protocol::settings::volume_to_raw(wanted.volume).unwrap_or(u8::MAX));
-        if master.volume != volume {
-            mismatches.push("volume".to_string());
+        if let Some(volume) = wanted.volume {
+            let volume = crate::settings::SETTINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clamp_raw(volume_to_raw(volume).unwrap_or(u8::MAX));
+            if master.volume != volume {
+                mismatches.push("volume".to_string());
+            }
         }
         if !master.is_muted() {
             mismatches.push("master mute".to_string());
+        }
+        if self.is_silent()? {
+            mismatches.push("the signal processor doesn't run".to_string());
         }
         if let Some(dirac) = wanted.dirac {
             if self.read_dirac_state()? != dirac {
@@ -588,28 +603,27 @@ impl DeviceState {
             }
         }
         let tokens = self.read_modification_tokens()?;
-        for preset in &snapshot.presets {
-            let token = tokens.get(&preset.slot).map(|&token| hex_token(token));
-            if token != preset.token.as_ref().map(|t| t.to_ascii_lowercase()) {
-                mismatches.push(format!("preset {} token", preset.slot));
+        for preset in presets {
+            let slot = preset.slot;
+            let restored = restored_token(self.profile(), preset).map_err(protocol_error)?;
+            if restored.is_some() && restored != tokens.get(&slot).copied() {
+                mismatches.push(format!("preset {slot} token"));
+            }
+            if let Some(found) = self.read_stored_preset(slot, true)? {
+                let wanted = self.shadow_after(preset)?;
+                let differences = reading::differences(self.profile(), &wanted, &found);
+                let paths = differences.iter();
+                mismatches.extend(paths.map(|path| format!("preset {slot} {path}")));
             }
         }
-        if !self.profile().has_unreliable_selector_readback {
-            if let Some(preset) = snapshot.preset_by_slot(wanted.active_preset) {
-                for op in restore_plan(self.profile(), preset) {
-                    if let Some((addr, count)) = op.readback() {
-                        if !op.matches(&self.read_dsp_words(addr, count)?) {
-                            mismatches.push(format!("value at {addr}"));
-                        }
-                    }
-                }
-            }
-        }
+        let reading = self.read_settings(reading::preset_settings(self.profile()), false)?;
+        self.assert_connection_current()?;
+        mismatches.extend(reading.differences());
         if mismatches.is_empty() {
             Ok(())
         } else {
             Err(UsbHidError::Protocol(format!(
-                "post-restore verification failed: {}",
+                "verification failed: {}",
                 mismatches.join("; ")
             )))
         }

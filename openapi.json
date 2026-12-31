@@ -27,7 +27,33 @@
           "200": {"description": "Saved settings"},
           "400": {"description": "Invalid settings"},
           "403": {"description": "Origin not allowed"},
+          "409": {"description": "On the board: the device is busy or plays"},
           "500": {"description": "Persistence or volume lowering failed"}
+        }
+      }
+    },
+    "/settings/beq-outputs": {
+      "x-esp32-only": true,
+      "get": {
+        "summary": "How many BEQ filters the inputs hold, and the outputs chosen for the rest",
+        "responses": {"200": {"description": "inputBands (0 to 10), outputCount and outputs, counted from 0, and the serial of the MiniDSP"}, "503": {"$ref": "#/components/responses/Unavailable"}}
+      },
+      "post": {
+        "summary": "Choose the outputs that get the BEQ filters the inputs can't hold. Loading an entry replaces the PEQ of these outputs",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"type": "object", "required": ["outputs"], "properties": {"outputs": {"type": "array", "items": {"type": "integer", "minimum": 0}}, "serial": {"type": "integer", "description": "The MiniDSP the choice is meant for, from GET"}}}
+            }
+          }
+        },
+        "responses": {
+          "200": {"description": "Saved choice, as from GET"},
+          "400": {"description": "Not an output of this MiniDSP"},
+          "409": {"description": "An entry is loaded and an output would be removed, another MiniDSP than serial is connected, or the device is busy"},
+          "500": {"description": "The choice could not be stored"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
         }
       }
     },
@@ -100,7 +126,7 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": {"type": "object", "properties": {"persist": {"type": "boolean", "default": false, "description": "Save gains, delays and routes with the preset; everything else always is. Check write_options first: older versions ignore it"}, "master_status": {"$ref": "#/components/schemas/MasterStatus"}, "inputs": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer"}, "gain": {"type": "number", "minimum": -120, "maximum": 120}, "mute": {"type": "boolean"}, "peq": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer"}, "coeff": {"type": "object", "properties": {"b0": {"type": "number"}, "b1": {"type": "number"}, "b2": {"type": "number"}, "a1": {"type": "number"}, "a2": {"type": "number"}}}, "bypass": {"type": "boolean"}}}}, "routing": {"type": "array", "items": {"type": "object", "required": ["output"], "properties": {"output": {"type": "integer"}, "enabled": {"type": "boolean"}, "gain_db": {"type": "number", "minimum": -120, "maximum": 120}, "polarity_inverted": {"type": "boolean"}}}}}}}, "outputs": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer"}, "gain": {"type": "number", "minimum": -120, "maximum": 120}, "mute": {"type": "boolean"}, "peq": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer"}, "coeff": {"type": "object", "properties": {"b0": {"type": "number"}, "b1": {"type": "number"}, "b2": {"type": "number"}, "a1": {"type": "number"}, "a2": {"type": "number"}}}, "bypass": {"type": "boolean"}}}}, "invert": {"type": "boolean"}, "delay": {"description": "{secs, nanos}, or a number of seconds; at most dsp.max_output_delay_ms of GET /devices/{id}", "oneOf": [{"type": "number", "minimum": 0}, {"type": "object", "properties": {"secs": {"type": "integer"}, "nanos": {"type": "integer"}}}]}, "crossover": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer", "description": "0 low pass, 1 high pass"}, "bypass": {"type": "boolean"}, "filters": {"type": "array", "items": {"type": "object", "properties": {"index": {"type": "integer"}, "coeff": {"type": "object", "properties": {"b0": {"type": "number"}, "b1": {"type": "number"}, "b2": {"type": "number"}, "a1": {"type": "number"}, "a2": {"type": "number"}}}}}}}}}, "fir": {"type": "object", "properties": {"bypass": {"type": "boolean"}, "coefficients": {"type": "array", "items": {"type": "number"}}}}, "compressor": {"type": "object", "properties": {"bypass": {"type": "boolean"}, "threshold": {"type": "number"}, "gain": {"type": "number"}, "ratio": {"type": "number"}, "knee": {"type": "number"}, "attack": {"type": "number"}, "release": {"type": "number"}}}}}}}}
+              "schema": {"type": "object", "properties": {"persist": {"type": "boolean", "default": true, "description": "false keeps gains, delays and routes out of the preset: they are gone after the next preset change, FIR filter load or restart of the MiniDSP. Everything else is always saved. Check write_options first: versions up to 0.2.1 ignore it and never save these three"}, "master_status": {"$ref": "#/components/schemas/MasterStatus"}, "inputs": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer"}, "gain": {"type": "number", "minimum": -120, "maximum": 120}, "mute": {"type": "boolean"}, "peq": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer", "description": "Counts backwards: 0 is the last band in Device Console"}, "coeff": {"type": "object", "description": "y = b0 x + b1 x1 + b2 x2 + a1 y1 + a2 y2; a filter that would run away is refused", "properties": {"b0": {"type": "number"}, "b1": {"type": "number"}, "b2": {"type": "number"}, "a1": {"type": "number"}, "a2": {"type": "number"}}}, "bypass": {"type": "boolean"}}}}, "routing": {"type": "array", "items": {"type": "object", "required": ["output"], "properties": {"output": {"type": "integer"}, "enabled": {"type": "boolean"}, "gain_db": {"type": "number", "minimum": -120, "maximum": 120}, "polarity_inverted": {"type": "boolean"}}}}}}}, "outputs": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer"}, "gain": {"type": "number", "minimum": -120, "maximum": 120}, "mute": {"type": "boolean"}, "peq": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer", "description": "Counts backwards: 0 is the last band in Device Console"}, "coeff": {"type": "object", "description": "y = b0 x + b1 x1 + b2 x2 + a1 y1 + a2 y2; a filter that would run away is refused", "properties": {"b0": {"type": "number"}, "b1": {"type": "number"}, "b2": {"type": "number"}, "a1": {"type": "number"}, "a2": {"type": "number"}}}, "bypass": {"type": "boolean"}}}}, "invert": {"type": "boolean"}, "delay": {"description": "{secs, nanos}, or a number of seconds; at most dsp.max_output_delay_ms of GET /devices/{id}", "oneOf": [{"type": "number", "minimum": 0}, {"type": "object", "properties": {"secs": {"type": "integer"}, "nanos": {"type": "integer"}}}]}, "crossover": {"type": "array", "items": {"type": "object", "required": ["index"], "properties": {"index": {"type": "integer", "description": "0 low pass, 1 high pass. On the Flex HT, Flex HTx and DDRC-88BM also 2 and 3, the low pass and high pass of the bass management. A group has 4 filters; 2 and 3 on the DDRC-88BM have 2"}, "bypass": {"type": "boolean"}, "filters": {"type": "array", "items": {"type": "object", "properties": {"index": {"type": "integer"}, "coeff": {"type": "object", "properties": {"b0": {"type": "number"}, "b1": {"type": "number"}, "b2": {"type": "number"}, "a1": {"type": "number"}, "a2": {"type": "number"}}}}}}}}}, "fir": {"type": "object", "properties": {"bypass": {"type": "boolean"}, "coefficients": {"type": "array", "description": "Filled up with zeros to 6; an empty list passes the signal unchanged", "items": {"type": "number"}}}}, "compressor": {"type": "object", "properties": {"bypass": {"type": "boolean"}, "threshold": {"type": "number"}, "gain": {"type": "number"}, "ratio": {"type": "number", "minimum": 1}, "knee": {"type": "number"}, "attack": {"type": "number", "minimum": 0}, "release": {"type": "number", "minimum": 0}}}}}}}}
             }
           }
         },
@@ -108,12 +134,12 @@
           "200": {"description": "Config applied"},
           "400": {"description": "A value out of range, or an unknown channel, band or preset"},
           "404": {"$ref": "#/components/responses/NotFound"},
-          "409": {"description": "Another multi-step write is running"},
+          "409": {"description": "Another multi-step write is running, the preset is only partly written, or the signal processor stands still"},
           "500": {"description": "A write failed; the error names the field"},
           "501": {"description": "This model doesn't have the setting"},
           "503": {"$ref": "#/components/responses/Unavailable"}
         },
-        "description": "The whole request is checked first; if any of it can't be written, nothing is. The writes then run to the end even if the client disconnects. An error names the field, such as outputs.2.peq.4.coeff."
+        "description": "The whole request is checked first; if any of it can't be written, nothing is. The writes then run to the end even if the client disconnects, in a fixed order that avoids loud moments on the way: mute, lower volume, preset, source, Dirac Live; channel mutes; FIR filters; routes switched off; all other values; routes switched on; channel unmutes; volume, unmute. The request stops with an error if another preset is selected meanwhile, for example by remote. An error names the field, such as outputs.2.peq.4.coeff."
       }
     },
     "/devices/{id}/config/restore-mutes": {
@@ -154,10 +180,10 @@
     "/devices/{id}/bm": {
       "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}],
       "get": {
-        "summary": "Read bass management state",
+        "summary": "Read the bass management of a Flex HT, Flex HTx or DDRC-88BM",
         "operationId": "getBassManagement",
         "responses": {
-          "200": {"description": "Bass management state"},
+          "200": {"description": "channels (what each input adds to the bass sum), mixer (rows x cols, the matrix in front of Dirac Live; the last row is the bass sum with the LFE channel) and output_mixer (the matrix to the outputs)"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/Busy"},
           "501": {"description": "Device has no bass management"},
@@ -168,10 +194,11 @@
     "/devices/{id}/bm/channel/{ch}": {
       "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}, {"name": "ch", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}],
       "post": {
-        "summary": "Change a bass management channel",
+        "summary": "Change what one input adds to the bass sum",
         "operationId": "setBassManagementChannel",
         "responses": {
           "200": {"description": "Updated channel"},
+          "400": {"description": "No such channel, or invalid JSON"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/Busy"},
           "500": {"$ref": "#/components/responses/Failed"},
@@ -189,20 +216,43 @@
     "/devices/{id}/bm/mixer/{row}/{col}": {
       "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}, {"name": "row", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}, {"name": "col", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}],
       "post": {
-        "summary": "Change a bass management mixer cell",
+        "summary": "Change a cell of the matrix in front of Dirac Live",
         "operationId": "setBassManagementMixerCell",
         "responses": {
           "200": {"description": "Updated cell"},
+          "400": {"description": "No such cell, or invalid JSON"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/Busy"},
           "500": {"$ref": "#/components/responses/Failed"},
-          "501": {"description": "Device has no bass management"},
+          "501": {"description": "Device has no bass management, or no polarity for this cell"},
           "503": {"$ref": "#/components/responses/Unavailable"}
         },
         "requestBody": {
           "required": true,
           "content": {
-            "application/json": {"schema": {"type": "object", "properties": {"muted": {"type": "boolean"}, "gain_db": {"type": "number"}}}}
+            "application/json": {"schema": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "gain_db": {"type": "number"}, "polarity_inverted": {"type": "boolean"}}}}
+          }
+        }
+      }
+    },
+    "/devices/{id}/bm/output-mixer/{row}/{col}": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}, {"name": "row", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}, {"name": "col", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}],
+      "post": {
+        "summary": "Change a cell of the matrix to the outputs",
+        "operationId": "setBassManagementOutputMixerCell",
+        "responses": {
+          "200": {"description": "Updated cell"},
+          "400": {"description": "No such cell, or invalid JSON"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Busy"},
+          "500": {"$ref": "#/components/responses/Failed"},
+          "501": {"description": "Device has no bass management, or no polarity for this cell"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {"schema": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "gain_db": {"type": "number"}, "polarity_inverted": {"type": "boolean"}}}}
           }
         }
       }
@@ -215,7 +265,7 @@
         "responses": {
           "200": {"description": "status, bands_reset and default_frequencies_hz"},
           "404": {"$ref": "#/components/responses/NotFound"},
-          "409": {"description": "Device busy"},
+          "409": {"$ref": "#/components/responses/Busy"},
           "500": {"$ref": "#/components/responses/Failed"},
           "501": {"description": "Device has no PEQ table"},
           "503": {"$ref": "#/components/responses/Unavailable"}
@@ -228,7 +278,7 @@
         "summary": "Display frequencies of the default PEQ bands",
         "operationId": "defaultPeqFrequencies",
         "responses": {
-          "200": {"description": "Frequencies in Hz"},
+          "200": {"description": "Frequencies in Hz, in the order of the band numbers"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/Busy"},
           "503": {"$ref": "#/components/responses/Unavailable"}
@@ -392,7 +442,7 @@
           },
           "400": {"description": "Invalid rattle request"},
           "404": {"$ref": "#/components/responses/NotFound"},
-          "409": {"description": "Playback or device operation already in progress"},
+          "409": {"$ref": "#/components/responses/Busy"},
           "500": {"$ref": "#/components/responses/Failed"},
           "503": {"description": "Device or audio output unavailable, or startup failed"}
         }
@@ -443,7 +493,7 @@
         "summary": "Get display settings",
         "responses": {
           "200": {"description": "Display state"},
-          "404": {"$ref": "#/components/responses/NotFound"},
+          "404": {"description": "No such device, or a model without a display"},
           "409": {"$ref": "#/components/responses/Busy"},
           "503": {"$ref": "#/components/responses/Unavailable"}
         }
@@ -452,7 +502,8 @@
         "summary": "Set display brightness/idle time",
         "responses": {
           "200": {"description": "Updated"},
-          "404": {"$ref": "#/components/responses/NotFound"},
+          "400": {"description": "Not a whole number from 0 to 255"},
+          "404": {"description": "No such device, or a model without a display"},
           "409": {"$ref": "#/components/responses/Busy"},
           "500": {"$ref": "#/components/responses/Failed"},
           "503": {"$ref": "#/components/responses/Unavailable"}
@@ -473,7 +524,7 @@
         "summary": "Get DRE state",
         "responses": {
           "200": {"description": "DRE state"},
-          "404": {"$ref": "#/components/responses/NotFound"},
+          "404": {"description": "No such device, or a model without DRE"},
           "409": {"$ref": "#/components/responses/Busy"},
           "503": {"$ref": "#/components/responses/Unavailable"}
         }
@@ -482,7 +533,8 @@
         "summary": "Set DRE enabled/disabled",
         "responses": {
           "200": {"description": "Updated"},
-          "404": {"$ref": "#/components/responses/NotFound"},
+          "400": {"description": "enabled isn't true or false"},
+          "404": {"description": "No such device, or a model without DRE"},
           "409": {"$ref": "#/components/responses/Busy"},
           "500": {"$ref": "#/components/responses/Failed"},
           "503": {"$ref": "#/components/responses/Unavailable"}
@@ -551,7 +603,7 @@
     "/devices/{id}/preset/copy": {
       "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}],
       "post": {
-        "summary": "Copy the active preset to the remaining preset slots",
+        "summary": "Copy what is stored in the active preset to all others",
         "responses": {
           "200": {"description": "Preset copied"},
           "404": {"$ref": "#/components/responses/NotFound"},
@@ -570,6 +622,7 @@
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/Busy"},
           "500": {"$ref": "#/components/responses/Failed"},
+          "501": {"description": "No default preset is known for this model"},
           "503": {"$ref": "#/components/responses/Unavailable"}
         }
       }
@@ -578,11 +631,14 @@
       "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}, {"name": "preset", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}],
       "post": {
         "summary": "Reset a specific preset slot to the official default image",
+        "description": "Loads the preset afterwards. If another one is selected meanwhile, with the remote for example, the reset is finished and that one is loaded instead.",
         "responses": {
           "200": {"description": "Preset reset"},
+          "400": {"description": "No such preset"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/Busy"},
           "500": {"$ref": "#/components/responses/Failed"},
+          "501": {"description": "No default preset is known for this model"},
           "503": {"$ref": "#/components/responses/Unavailable"}
         }
       }
@@ -590,12 +646,13 @@
     "/devices/{id}/preset/reset-all": {
       "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 0}}],
       "post": {
-        "summary": "Reset preset 1, copy it to all slots, and reboot the device",
+        "summary": "Reset every preset to the official default image, load the first one and restart the device",
         "responses": {
           "200": {"description": "All presets reset"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/Busy"},
           "500": {"$ref": "#/components/responses/Failed"},
+          "501": {"description": "No default preset is known for this model"},
           "503": {"$ref": "#/components/responses/Unavailable"}
         }
       }
@@ -648,9 +705,10 @@
         "responses": {
           "200": {"description": "Restarting"},
           "400": {"description": "Not a firmware image for this board, or the checksum doesn't match"},
-          "409": {"description": "Playback or another update is running"},
+          "409": {"description": "Playback, another update or a long job is running"},
           "411": {"description": "Content-Length required"},
-          "500": {"description": "Writing failed; the running firmware is untouched"}
+          "500": {"description": "Writing failed; the running firmware is untouched"},
+          "503": {"description": "Too little memory to take the upload"}
         }
       }
     },
@@ -707,7 +765,7 @@
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
       },
       "Busy": {
-        "description": "Another long operation or playback holds the device",
+        "description": "Another long operation or playback holds the device, a program on a bridge is writing a preset, FIR filter or firmware, the preset is only partly written, or the signal processor stands still",
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
       },
       "Failed": {
@@ -715,7 +773,7 @@
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
       },
       "Unavailable": {
-        "description": "The device isn't connected or its queue is full",
+        "description": "The device isn't connected, the connection to it broke, or its queue is full. A device that doesn't answer gives 504",
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
       }
     }

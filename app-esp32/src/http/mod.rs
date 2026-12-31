@@ -8,30 +8,34 @@
 //!   GET  /debug/log   — ring buffer log snapshot
 //!   POST /debug/level — change runtime log level
 
-use crate::device::{DeviceState, PendingRestore};
+use crate::device::{unfinished, DeviceState};
 use crate::diagnostics;
-use crate::ezbeq::PresetChange;
+use crate::operation::Operation;
 use crate::playback_cleanup;
-use crate::service_input::{setup_error_page, setup_page, setup_saved_page};
+use crate::preset_watch::PresetWatch;
+use crate::restores::{self, Restore, VolumeRestore};
+use crate::service_input::{parse_json, setup_error_page, setup_page, setup_saved_page};
 use crate::threads::Worker;
 use crate::usb_audio;
 use crate::usb_hid::UsbHidError;
 use esp_idf_svc::handle::RawHandle;
-use esp_idf_svc::http::client::{Configuration as HttpClientConfiguration, EspHttpConnection};
 use esp_idf_svc::http::server::{
     Configuration, EspHttpConnection as ServerConnection, EspHttpServer, KeepAlive, Request,
 };
 use esp_idf_svc::http::Method;
 use esp_idf_svc::io::{EspIOError, Write};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use esp_idf_svc::sys::{esp, httpd_queue_work};
 use log::{debug, info, warn};
 use minidsp_protocol::commands;
 use minidsp_protocol::config_api::{
     self, ConfigOp, ConfigWriteJson, MasterStatusPostJson, PlanErrorKind,
 };
+use minidsp_protocol::device::dsp::BmMixer;
 use minidsp_protocol::playback::{
-    BitDepth, PlayRequest, PlayResponse, PlaybackPlan, StopFade, SyncRequest, SyncResponse,
+    BitDepth, PlayRequest, PlayResponse, PlaybackPlan, SyncRequest, SyncResponse,
 };
+use minidsp_protocol::programs::BridgeProgram;
 use minidsp_protocol::rattle::{RattlePlan, RattleRequest, RattleResponse};
 use minidsp_protocol::settings::Settings;
 use minidsp_protocol::source::Source;
@@ -40,9 +44,10 @@ use minidsp_protocol::status::{
     DeviceStatus, StatusSummary,
 };
 use serde_json::json;
+use std::collections::VecDeque;
 use std::io::{Read as _, Seek as _};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 pub(crate) const OPERATION_WAIT: Duration = Duration::from_secs(1);
@@ -71,6 +76,7 @@ mod debug;
 mod device;
 mod features;
 mod firmware;
+mod gather;
 mod origin;
 mod playback;
 mod provision;
@@ -86,6 +92,7 @@ use debug::*;
 use device::*;
 use features::*;
 use firmware::*;
+use gather::*;
 use origin::*;
 use playback::*;
 use provision::*;
@@ -96,11 +103,35 @@ use stream::*;
 use ws::*;
 
 pub(crate) use body::read_request_body;
-pub(crate) use features::{write_surviving_stall, write_surviving_stall_if, StoppedWrite};
+pub(crate) use features::{
+    change_preset, write_surviving_stall, write_surviving_stall_if, StoppedWrite,
+};
+pub(crate) use gather::read_rest;
 pub(crate) use respond::{reject_hid_during_playback, send_error, send_json, usb_status};
-pub(crate) use source_switch::tcp_bridge_command_with_audio_coordination;
-pub(crate) use worker::finish_requests;
+pub(crate) use source_switch::{end_bridge_session, tcp_bridge_command_with_audio_coordination};
+pub(crate) use worker::{finish_requests, is_changing_device};
 pub(crate) use ws::refresh_catalogue_meta;
+
+/// Holds the web server's task until the routes are complete. ESP-IDF answers
+/// requests from the start and reads the list of routes while it grows: one that
+/// came in between would get a 404, or meet a half-written entry and crash.
+fn pause_server(server: &EspHttpServer) -> MutexGuard<'static, ()> {
+    static REGISTERING: Mutex<()> = Mutex::new(());
+    static PAUSED: Barrier = Barrier::new(2);
+
+    unsafe extern "C" fn wait_for_routes(_: *mut core::ffi::c_void) {
+        PAUSED.wait();
+        drop(REGISTERING.lock());
+    }
+
+    let registering = REGISTERING.lock().unwrap_or_else(|err| err.into_inner());
+    let server = server.handle();
+    match esp!(unsafe { httpd_queue_work(server, Some(wait_for_routes), core::ptr::null_mut()) }) {
+        Ok(()) => drop(PAUSED.wait()),
+        Err(err) => warn!("the web server runs while its routes are added: {err}"),
+    }
+    registering
+}
 
 /// Start the HTTP server with all routes.
 /// `port` should be 80 for SoftAP provisioning (captive portal), 5380 for normal STA mode.
@@ -136,6 +167,7 @@ pub fn start(
         ..Default::default()
     };
     let mut server = EspHttpServer::new(&config)?;
+    let _registering = pause_server(&server);
     worker::start_worker();
 
     use esp_idf_svc::handle::RawHandle;
@@ -165,12 +197,12 @@ pub fn start(
     register_source_routes(&mut server, state.clone(), audio_state.clone())?;
     register_preset_routes(&mut server, state.clone(), audio_state.clone())?;
 
-    register_firmware_routes(&mut server, audio_state.clone(), ap_ip.is_some())?;
+    register_firmware_routes(&mut server, ap_ip.is_some())?;
     register_rattle_routes(&mut server, state.clone(), audio_state.clone())?;
 
     playback::register_play_routes(&mut server, &state, &audio_state)?;
     device::register_config_routes(&mut server, &state, &audio_state)?;
-    snapshot::register_snapshot_routes(&mut server, &state, &audio_state)?;
+    snapshot::register_snapshot_routes(&mut server, &state, &audio_state, beq_state.clone())?;
 
     // Display, DRE, tokens, preset copy, measurement-mode
     register_device_feature_routes(
@@ -220,7 +252,7 @@ pub fn start(
         send_text(req, include_str!("../../../llms.txt"))
     })?;
 
-    static_files::register_asset_routes(&mut server, &nvs)?;
+    static_files::register_asset_routes(&mut server)?;
 
     // CORS preflight handler — responds to OPTIONS on any path
     // The closure supplies the higher-ranked request lifetimes required by fn_handler.
@@ -231,8 +263,8 @@ pub fn start(
         provision::register_setup_routes(&mut server, &state, &nvs)?;
         provision::register_portal_redirect(&mut server, ap_ip)?;
     } else {
-        static_files::register_ui_root(&mut server, &nvs)?;
-        static_files::register_ui_fallback(&mut server, &nvs)?;
+        static_files::register_ui_root(&mut server)?;
+        static_files::register_ui_fallback(&mut server)?;
     }
 
     // JSON fallback for unsupported /devices/* mutations. Register after all
@@ -249,7 +281,6 @@ mod tests {
     use super::{
         format_previous_source, parse_bm_channel_path, parse_bm_mixer_path, parse_device_index,
         parse_play_path, parse_query_param, parse_source_path, parse_volume_path, urldecode,
-        validate_esp32_playback_size,
     };
 
     #[test]
@@ -258,7 +289,6 @@ mod tests {
         assert_eq!(urldecode("100%25"), "100%");
         assert_eq!(urldecode("50%+off%2"), "50%+off%2".replace('+', " "));
     }
-    use minidsp_protocol::playback::{PlayRequest, PlaybackPlan};
     use minidsp_protocol::source::Source;
 
     #[test]
@@ -273,10 +303,13 @@ mod tests {
 
     #[test]
     fn parses_bm_mixer_path() {
-        assert_eq!(parse_bm_mixer_path("/devices/0/bm/mixer/8/7"), Some((8, 7)));
         assert_eq!(
-            parse_bm_mixer_path("/devices/0/bm/mixer/1/2?x=1"),
-            Some((1, 2))
+            parse_bm_mixer_path("/devices/0/bm/mixer/8/7"),
+            Some((BmMixer::Bass, 8, 7))
+        );
+        assert_eq!(
+            parse_bm_mixer_path("/devices/0/bm/output-mixer/1/2?x=1"),
+            Some((BmMixer::Output, 1, 2))
         );
         assert_eq!(parse_bm_mixer_path("/devices/0/bm/mixer/1"), None);
     }
@@ -332,18 +365,5 @@ mod tests {
     fn previous_source_stays_pascal_case() {
         assert_eq!(format_previous_source(Source::Toslink), "Toslink");
         assert_eq!(format_previous_source(Source::Usb), "Usb");
-    }
-
-    #[test]
-    fn rejects_oversized_playback_requests() {
-        let plan = PlaybackPlan::build(PlayRequest {
-            sweep_duration_sec: 20.0,
-            ..PlayRequest::default()
-        })
-        .expect("oversize request should still be a valid shared playback plan");
-
-        let err = validate_esp32_playback_size(&plan)
-            .expect_err("ESP32 should reject oversize playback buffers");
-        assert!(err.contains("ESP32 buffer limit"));
     }
 }

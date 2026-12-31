@@ -31,8 +31,10 @@ pub fn is_official_usb_device(vid: u16, pid: u16) -> bool {
 pub fn identify(hw_id: u8, dsp_version: u8) -> DeviceProfile {
     match (hw_id, dsp_version) {
         // SHARC devices — new dialect
+        (10, 99) => profile_2x4hd_48khz(),
         (10, 100) => profile_2x4hd(),
         (10, 101) => profile_ddrc24(),
+        (27, 99) => profile_flex_48khz(),
         (27, 100) => profile_flex(),
         (27, 101) => profile_flex_dl(),
         (14, _) => profile_shd(),
@@ -53,6 +55,7 @@ pub fn identify(hw_id: u8, dsp_version: u8) -> DeviceProfile {
         (2, 22) => profile_2x4_nonhd(),
 
         // Legacy devices — new dialect (SHARC despite legacy hw_id)
+        (4, 67) => profile_msharc_4x8_96khz(),
         (4, _) => profile_msharc_4x8(),
         (6, 95) => profile_ddrc_88bm(),
         (11, 97) => profile_cdsp_8x12v2(),
@@ -70,8 +73,10 @@ pub fn identify(hw_id: u8, dsp_version: u8) -> DeviceProfile {
 /// Used for probe output and device list.
 pub fn product_name(hw_id: u8, dsp_version: u8) -> &'static str {
     match (hw_id, dsp_version) {
+        (10, 99) => "2x4HD (48kHz)",
         (10, 100) => "2x4HD",
         (10, 101) => "DDRC-24",
+        (27, 99) => "Flex (48kHz)",
         (27, 100) => "Flex",
         (27, 101) => "Flex (DL)",
         (14, _) => "SHD",
@@ -118,7 +123,19 @@ fn profile_2x4hd() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: true,
-        has_unreliable_selector_readback: true,
+        hides_settings: true,
+    }
+}
+
+fn profile_2x4hd_48khz() -> DeviceProfile {
+    DeviceProfile {
+        name: "2x4HD (48kHz)",
+        hw_id: 10,
+        dsp_version: 99,
+        dsp_table: Some(&DSP_99),
+        tier: CapabilityTier::Full,
+        sample_rate: 48_000,
+        ..profile_2x4hd()
     }
 }
 
@@ -141,7 +158,7 @@ fn profile_ddrc24() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -164,7 +181,19 @@ fn profile_flex() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: true,
+        hides_settings: true,
+    }
+}
+
+fn profile_flex_48khz() -> DeviceProfile {
+    DeviceProfile {
+        name: "Flex (48kHz)",
+        hw_id: 27,
+        dsp_version: 99,
+        dsp_table: Some(&DSP_99),
+        tier: CapabilityTier::Full,
+        sample_rate: 48_000,
+        ..profile_flex()
     }
 }
 
@@ -187,7 +216,7 @@ fn profile_flex_dl() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -210,7 +239,7 @@ fn profile_shd() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -233,7 +262,7 @@ fn profile_shd_studio(hw_id: u8) -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -256,7 +285,7 @@ fn profile_shd_power() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -279,7 +308,7 @@ fn profile_flex_eight() -> DeviceProfile {
         has_dre: true,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -302,7 +331,7 @@ fn profile_flex_eight_dl() -> DeviceProfile {
         has_dre: true,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -325,7 +354,7 @@ fn profile_flex_ht_113() -> DeviceProfile {
         has_dre: true,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -342,13 +371,13 @@ fn profile_flex_ht_115() -> DeviceProfile {
         dsp_table: Some(&DSP_115),
         tier: CapabilityTier::Full,
         sample_rate: 48_000,
-        has_dirac: false,
+        has_dirac: true,
         has_fir: false,
         has_display: true,
         has_dre: true,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -371,7 +400,7 @@ fn profile_flex_htx_113() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -388,13 +417,13 @@ fn profile_flex_htx_115() -> DeviceProfile {
         dsp_table: Some(&DSP_115),
         tier: CapabilityTier::Full,
         sample_rate: 48_000,
-        has_dirac: false,
+        has_dirac: true,
         has_fir: false,
         has_display: true,
         has_dre: false,
         has_volume_offsets: true,
         has_usb_audio: true,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -419,7 +448,7 @@ fn profile_4x10hd() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -442,7 +471,7 @@ fn profile_10x10hd() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -465,7 +494,7 @@ fn profile_nanodigi_2x8() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -488,7 +517,7 @@ fn profile_2x4_nonhd() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -504,14 +533,25 @@ fn profile_msharc_4x8() -> DeviceProfile {
         presets: 4,
         dsp_table: Some(&LEGACY_MSHARC_4X8),
         tier: CapabilityTier::Full,
-        sample_rate: 96_000,
+        sample_rate: 48_000,
         has_dirac: false,
         has_fir: true,
         has_display: false,
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
+    }
+}
+
+fn profile_msharc_4x8_96khz() -> DeviceProfile {
+    DeviceProfile {
+        name: "miniSHARC 4x8",
+        hw_id: 4,
+        dsp_version: 67,
+        tier: CapabilityTier::Full,
+        sample_rate: 96_000,
+        ..profile_msharc_4x8()
     }
 }
 
@@ -521,7 +561,7 @@ fn profile_ddrc_88bm() -> DeviceProfile {
         hw_id: 6,
         dsp_version: 95,
         dialect: Dialect::NEW,
-        sources: &SOURCES_LEGACY_2,
+        sources: &SOURCES_NONE,
         inputs: 8,
         outputs: 8,
         presets: 4,
@@ -534,7 +574,7 @@ fn profile_ddrc_88bm() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -557,7 +597,7 @@ fn profile_cdsp_8x12v2() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -567,7 +607,7 @@ fn profile_nanoavr() -> DeviceProfile {
         hw_id: 7,
         dsp_version: 0,
         dialect: Dialect::OLD,
-        sources: &SOURCES_LEGACY_2,
+        sources: &SOURCES_NONE,
         inputs: 0,
         outputs: 0,
         presets: 4,
@@ -580,7 +620,7 @@ fn profile_nanoavr() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -590,7 +630,7 @@ fn profile_nanoavr_hda() -> DeviceProfile {
         hw_id: 8,
         dsp_version: 0,
         dialect: Dialect::OLD,
-        sources: &SOURCES_LEGACY_2,
+        sources: &SOURCES_NONE,
         inputs: 0,
         outputs: 0,
         presets: 4,
@@ -603,7 +643,7 @@ fn profile_nanoavr_hda() -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -611,11 +651,12 @@ fn profile_generic(hw_id: u8, dsp_version: u8) -> DeviceProfile {
     let sources = match hw_id {
         1 | 4 | 5 => &SOURCES_4X10HD,
         2 | 11 => &SOURCES_LEGACY_2,
+        10 => &SOURCES_2X4HD_OTHER,
         27 => &SOURCES_FLEX,
         30 => &SOURCES_FLEX_EIGHT,
         31 => &SOURCES_FLEX_HT,
         32 => &SOURCES_FLEX_HTX,
-        _ => &SOURCES_2X4HD,
+        _ => &SOURCES_NONE,
     };
     DeviceProfile {
         name: "Unknown MiniDSP",
@@ -635,7 +676,7 @@ fn profile_generic(hw_id: u8, dsp_version: u8) -> DeviceProfile {
         has_dre: false,
         has_volume_offsets: false,
         has_usb_audio: false,
-        has_unreliable_selector_readback: false,
+        hides_settings: false,
     }
 }
 
@@ -674,8 +715,9 @@ mod tests {
     fn identify_flex_ht_new() {
         let p = identify(31, 115);
         assert_eq!(p.name, "Flex HT");
-        assert!(!p.has_dirac); // Dirac replaced by input PEQ
-        assert!(p.dsp_table.unwrap().inputs.len() == 8); // Has input PEQ
+        assert!(p.has_dirac);
+        let inputs = p.dsp_table.unwrap().inputs;
+        assert!(inputs.len() == 8 && inputs.iter().all(|input| input.peq.len() == 10));
     }
 
     #[test]
@@ -703,8 +745,10 @@ mod tests {
     #[test]
     fn all_sharc_devices_have_full_tier() {
         let sharc_devices = [
+            (10, 99),
             (10, 100),
             (10, 101),
+            (27, 99),
             (27, 100),
             (27, 101),
             (14, 105),
@@ -734,8 +778,10 @@ mod tests {
     fn all_profiles_are_internally_consistent() {
         let all_devices: &[(u8, u8)] = &[
             // Modern SHARC
+            (10, 99),
             (10, 100),
             (10, 101),
+            (27, 99),
             (27, 100),
             (27, 101),
             (14, 105),
@@ -754,6 +800,7 @@ mod tests {
             (2, 54),
             (2, 22),
             (4, 0),
+            (4, 67),
             (6, 95),
             (11, 97),
             // Basic
@@ -774,16 +821,12 @@ mod tests {
                     p.name
                 );
             }
-            // If DSP table exists, table entries must not exceed profile channel counts.
-            // Table inputs/outputs can be fewer than profile channels (e.g. no input PEQ
-            // on DDRC-24 despite having 2 physical input channels).
             if let Some(table) = p.dsp_table {
-                assert!(
-                    table.inputs.len() <= p.inputs as usize,
-                    "({hw},{dsp}) {} has more DSP table inputs ({}) than profile channels ({})",
-                    p.name,
+                assert_eq!(
                     table.inputs.len(),
-                    p.inputs
+                    p.inputs as usize,
+                    "({hw},{dsp}) {} input count",
+                    p.name
                 );
                 assert_eq!(
                     table.outputs.len(),
@@ -805,11 +848,10 @@ mod tests {
                     p.name
                 );
             }
-            // unreliable_selector_readback should only be true for DSP100
-            if p.has_unreliable_selector_readback {
-                assert_eq!(
-                    p.dsp_version, 100,
-                    "({hw},{dsp}) {} has unreliable_selector_readback but dsp_version != 100",
+            if p.hides_settings {
+                assert!(
+                    matches!(p.dsp_version, 99 | 100),
+                    "({hw},{dsp}) {} is only known to hide settings on DSP 99 and 100",
                     p.name
                 );
             }
@@ -843,8 +885,8 @@ mod tests {
                 p.name
             );
             assert!(
-                !p.has_unreliable_selector_readback,
-                "({hw},{dsp}) {} should not have unreliable selector readback",
+                !p.hides_settings,
+                "({hw},{dsp}) {} should not hide settings",
                 p.name
             );
         }

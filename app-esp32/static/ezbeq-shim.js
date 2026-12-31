@@ -46,6 +46,28 @@
     });
   }
 
+  async function fetchFromSite(path) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60000);
+    try {
+      let base = DEFAULT_SITE_BASE;
+      try {
+        const config = await fetch(BOARD_BASE + '/debug/updater', { signal: controller.signal });
+        if (config.ok) base = (await config.json()).updaterBaseUrl || base;
+      } catch (e) { /* default published site */ }
+      const resp = await fetch(base.replace(/\/$/, '') + path, { signal: controller.signal });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      // Pages serves .gz as a file; other hosts may decode Content-Encoding.
+      const body = bytes[0] === 0x1f && bytes[1] === 0x8b
+        ? new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')))
+        : new Response(bytes);
+      return await body.json();
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   // React owns selection and receives JSON copies, so hydrate through its
   // existing catalogue update path after the offline listing has been sent.
   // Cache only summaries, keyed by the board's site version and digest/id.
@@ -58,25 +80,7 @@
       let values = cached && cached.version === version ? cached.values : null;
       if (!values) {
         if (navigator.onLine === false) return;
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 15000);
-        try {
-          let base = DEFAULT_SITE_BASE;
-          try {
-            const config = await fetch(BOARD_BASE + '/debug/updater', { signal: controller.signal });
-            if (config.ok) base = (await config.json()).updaterBaseUrl || base;
-          } catch (e) { /* default published site */ }
-          const resp = await fetch(base.replace(/\/$/, '') + '/overviews.json.gz', { signal: controller.signal });
-          if (!resp.ok) return;
-          const bytes = new Uint8Array(await resp.arrayBuffer());
-          // Pages serves .gz as a file; other hosts may decode Content-Encoding.
-          const body = bytes[0] === 0x1f && bytes[1] === 0x8b
-            ? new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')))
-            : new Response(bytes);
-          values = await body.json();
-        } finally {
-          clearTimeout(timeout);
-        }
+        values = await fetchFromSite('/overviews.json.gz');
         if (db) await idbPut(db, 'overviews', { version, values }).catch(() => {});
       }
       // A reconnect/version change may have replaced this catalogue meanwhile.
@@ -121,11 +125,7 @@
       if (!entries) {
         console.log('[ezbeq-shim] fetching database.json from ' + BOARD_BASE + '...');
         const resp = await fetch(BOARD_BASE + '/database.json');
-        if (!resp.ok) {
-          throw new Error('HTTP ' + resp.status);
-        }
-        const raw = await resp.json();
-        entries = raw;
+        entries = resp.ok ? await resp.json() : await fetchFromSite('/database.json.gz');
         const version = remoteVersion || 'unknown';
         catalogueVersion = version;
         if (db) {

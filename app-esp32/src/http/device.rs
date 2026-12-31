@@ -18,24 +18,36 @@ pub(super) fn register_master_routes(
     })?;
     {
         let st = state.clone();
+        let audio = audio_state.clone();
         let partition = nvs.clone();
-        server.fn_handler("/settings", Method::Post, move |mut req| {
+        server.fn_handler("/settings", Method::Post, move |req| {
+            let Some(mut req) = reject_hid_during_playback(req, &audio)? else {
+                return Ok(());
+            };
             let body = match read_request_body(&mut req, 512) {
                 Ok(body) => body,
                 Err((status, message)) => return send_error(req, status, message),
             };
-            let settings: Settings = match serde_json::from_slice(&body) {
+            let settings: Settings = match parse_json(&body) {
                 Ok(settings) => settings,
                 Err(err) => return send_error(req, 400, &format!("invalid settings: {err}")),
             };
-            // Match activation's lock order, including devices published during POST.
+            let dev = get_device(&st);
+            let operation = dev
+                .as_ref()
+                .map(|dev| dev.begin_operation_with_wait(OPERATION_WAIT));
             let mut current = crate::settings::SETTINGS
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
+            let connected = get_device(&st);
+            let is_replaced = dev.as_ref().map(Arc::as_ptr) != connected.as_ref().map(Arc::as_ptr);
+            if matches!(operation, Some(None)) || is_replaced {
+                return send_error(req, 409, DEVICE_BUSY);
+            }
             *current = settings;
-            let dev = get_device(&st);
             let persistence = crate::settings::save(&partition, settings);
             let lowering = dev
+                .as_ref()
                 .map(|dev| dev.enforce_volume_settings(settings))
                 .transpose();
             if let Err(err) = persistence {
@@ -126,7 +138,7 @@ pub(super) fn register_master_routes(
                 Ok(b) => b,
                 Err((status, message)) => return send_error(req, status, message),
             };
-            let request: MasterStatusPostJson = match serde_json::from_slice(&body) {
+            let request: MasterStatusPostJson = match parse_json(&body) {
                 Ok(request) => request,
                 Err(error) => {
                     return send_error(req, 400, &format!("invalid master status: {error}"))
@@ -212,7 +224,7 @@ pub(super) fn register_config_routes(
                     Err((status, message)) => return send_error(req, status, message),
                 };
 
-                let json: serde_json::Value = match serde_json::from_slice(&body) {
+                let json: serde_json::Value = match parse_json(&body) {
                     Ok(v) => v,
                     Err(_) => return send_error(req, 400, "invalid JSON"),
                 };
@@ -272,7 +284,7 @@ pub(super) fn register_config_routes(
             };
 
             info!("POST /devices/0/config start: {} bytes", body.len());
-            let request: ConfigWriteJson = match serde_json::from_slice(&body) {
+            let request: ConfigWriteJson = match parse_json(&body) {
                 Ok(request) => request,
                 Err(error) => return send_error(req, 400, &format!("invalid config: {error}")),
             };
@@ -439,13 +451,9 @@ pub(super) fn register_preset_routes(
                 Some(d) => d,
                 None => return send_json(req, 503, r#"{"error":"no device"}"#),
             };
-            let _op = try_device_operation_or_409!(req, dev);
-            if let Err(e) = dev.set_preset(preset) {
-                return send_usb_error(req, &e);
-            }
-            match dev.get_status_summary() {
+            match change_preset(&st, dev, preset, DeviceState::get_status_summary) {
                 Ok(status) => send_json(req, 200, &master_status_json(&status)),
-                Err(e) => send_usb_error(req, &e),
+                Err(stopped) => send_stopped(req, &stopped),
             }
         })?;
     }
@@ -572,10 +580,6 @@ pub(super) fn conditional_mute_patch(
 }
 
 pub(super) fn config_json(dev: &DeviceState, config: DeviceConfig) -> String {
-    let Some(table) = dev.profile().dsp_table else {
-        return "{}".into();
-    };
-
     let mut readback = config.readback.clone().unwrap_or_else(|| {
         let mut report = ConfigReadback::default();
         report.record(
@@ -631,7 +635,9 @@ pub(super) fn config_json(dev: &DeviceState, config: DeviceConfig) -> String {
                         let mut route_obj = serde_json::Map::new();
                         route_obj.insert("output".into(), json!(route.output));
                         route_obj.insert("enabled".into(), json!(route.enabled));
-                        route_obj.insert("gain_db".into(), json!(route.gain_db));
+                        if let Some(gain) = route.gain_db {
+                            route_obj.insert("gain_db".into(), json!(gain));
+                        }
                         if let Some(inverted) = route.polarity_inverted {
                             route_obj.insert("polarity_inverted".into(), json!(inverted));
                         }
@@ -647,28 +653,6 @@ pub(super) fn config_json(dev: &DeviceState, config: DeviceConfig) -> String {
         .outputs
         .into_iter()
         .map(|output| {
-            let invert = table
-                .outputs
-                .get(output.index as usize)
-                .and_then(|ch| ch.polarity)
-                .and_then(|addr| {
-                    let path = format!("outputs.{}.invert", output.index);
-                    match dev.read_channel_invert(addr) {
-                        Ok(value) => {
-                            readback.record(path, ConfigReadbackSource::Device, None);
-                            Some(value)
-                        }
-                        Err(error) => {
-                            readback.record(
-                                path,
-                                ConfigReadbackSource::Unavailable,
-                                Some(error.to_string()),
-                            );
-                            None
-                        }
-                    }
-                });
-
             let mut output_obj = serde_json::Map::new();
             output_obj.insert("index".into(), json!(output.index));
             output_obj.insert(
@@ -697,7 +681,7 @@ pub(super) fn config_json(dev: &DeviceState, config: DeviceConfig) -> String {
             );
             output_obj.insert(
                 "invert".into(),
-                invert.map_or(serde_json::Value::Null, |v| json!(v)),
+                output.invert.map_or(serde_json::Value::Null, |v| json!(v)),
             );
             if !output.crossover.is_empty() {
                 output_obj.insert(
@@ -809,14 +793,12 @@ pub(super) fn config_json(dev: &DeviceState, config: DeviceConfig) -> String {
     body
 }
 
-pub(super) fn try_begin_operation_or_busy<'a>(
-    dev: &'a Arc<DeviceState>,
-) -> Result<std::sync::MutexGuard<'a, ()>, String> {
+pub(super) fn try_begin_operation_or_busy(dev: &DeviceState) -> Result<Operation<'_>, String> {
     dev.begin_operation_with_wait(OPERATION_WAIT)
         .ok_or_else(|| DEVICE_BUSY.to_string())
 }
 
-pub(super) fn execute_config_step(dev: &DeviceState, op: ConfigOp<'_>) -> Result<(), UsbHidError> {
+fn execute_config_step(dev: &DeviceState, op: ConfigOp<'_>) -> Result<(), UsbHidError> {
     match op {
         ConfigOp::Preset(preset) => dev.set_preset(preset),
         ConfigOp::LowerVolume(db) => dev.lower_volume_db(db),
@@ -826,35 +808,28 @@ pub(super) fn execute_config_step(dev: &DeviceState, op: ConfigOp<'_>) -> Result
         ConfigOp::Dirac(enabled) => dev.set_dirac_bypass(!enabled),
         ConfigOp::Biquad { addr, coeffs } => dev.write_biquad(addr, &coeffs),
         ConfigOp::FilterBypass { addr, bypass } => dev.bypass_filter(addr, bypass),
-        ConfigOp::Gain {
-            addr,
-            db,
-            persist: true,
-        } => dev.set_channel_gain_persisted(addr, db),
-        ConfigOp::Gain { addr, db, .. } => dev.set_channel_gain(addr, db),
+        ConfigOp::Gain { addr, db, save } => dev.set_channel_gain(addr, db, save),
         ConfigOp::ChannelMute { addr, muted } => dev.set_channel_mute(addr, muted),
         ConfigOp::RouteGain {
             input,
             output,
             db,
-            persist,
-        } => dev.set_routing_gain(input, output, db, persist),
+            save,
+        } => dev.set_routing_gain(input, output, db, save),
         ConfigOp::RouteEnabled {
             input,
             output,
             enabled,
-        } => dev.set_routing_enabled(input, output, enabled),
+            save,
+        } => dev.set_routing_enabled(input, output, enabled, save),
         ConfigOp::Delay {
             addr,
             samples,
-            persist: true,
-        } => dev.set_channel_delay_samples_persisted(addr, samples),
-        ConfigOp::Delay { addr, samples, .. } => dev.set_channel_delay_samples(addr, samples),
+            save,
+        } => dev.set_channel_delay_samples(addr, samples, save),
         ConfigOp::Invert { addr, inverted } => dev.set_invert(addr, inverted),
         ConfigOp::StatusBypass { addr, bypass } => dev.set_status_bypass(addr, bypass),
-        ConfigOp::Parameter { addr, value } => {
-            dev.write_dsp_verified(addr, value, true, "set compressor")
-        }
+        ConfigOp::Parameter { addr, value } => dev.set_compressor_value(addr, value),
         ConfigOp::Fir {
             filter,
             coefficients,
@@ -877,11 +852,13 @@ fn write_config(
     dev: Arc<DeviceState>,
     steps: &[config_api::ConfigStep<'_>],
 ) -> Result<(), Failure> {
-    let has = |wanted: fn(&ConfigOp<'_>) -> bool| steps.iter().any(|step| wanted(&step.op));
-    if has(|op| matches!(op, ConfigOp::Source(_) | ConfigOp::Fir { .. })) {
+    let is_repeatable = |step: &config_api::ConfigStep<'_>| {
+        !matches!(step.op, ConfigOp::Source(_) | ConfigOp::Fir { .. })
+    };
+    if !steps.iter().all(is_repeatable) {
         return run_steps(state, audio, &dev, steps, "config master_status update").map(|_| ());
     }
-    let names_preset = has(|op| matches!(op, ConfigOp::Preset(_)));
+    let named = named_preset(steps);
     let sets_level = |step: &config_api::ConfigStep<'_>| {
         matches!(
             step.op,
@@ -896,15 +873,16 @@ fn write_config(
         "config write",
         |stopped: &StoppedStep| !steps[stopped.at..].iter().any(sets_level),
         |dev| {
-            if !names_preset {
-                active.confirm(dev).map_err(|error| StoppedStep {
+            let mut preset = match named {
+                Some(preset) => Some(preset),
+                None => Some(active.confirm(dev).map_err(|error| StoppedStep {
                     at: 0,
                     failure: (usb_status(&error), error.to_string()),
-                })?;
-            }
+                })?),
+            };
             let skip_levels = std::mem::replace(&mut levels_done, true);
             let wanted = |step: &config_api::ConfigStep<'_>| !(skip_levels && sets_level(step));
-            execute_steps(dev, steps, wanted)
+            execute_steps(dev, &mut preset, steps, wanted)
         },
     );
     result.map(|_| ()).map_err(|stopped| {
@@ -927,34 +905,96 @@ impl std::fmt::Display for StoppedStep {
     }
 }
 
+fn named_preset(steps: &[config_api::ConfigStep<'_>]) -> Option<u8> {
+    steps.iter().find_map(|step| match step.op {
+        ConfigOp::Preset(preset) => Some(preset),
+        _ => None,
+    })
+}
+
 /// The caller holds the device operation guard and handles source changes.
+/// `preset` is the one the request means, or gets the one that is active at the
+/// first write to it.
 fn execute_steps(
     dev: &DeviceState,
+    preset: &mut Option<u8>,
     steps: &[config_api::ConfigStep<'_>],
     wanted: impl Fn(&config_api::ConfigStep<'_>) -> bool,
 ) -> Result<(), StoppedStep> {
-    let mut result = Ok(());
+    let mut writes = PresetWrites {
+        dev,
+        preset,
+        for_now: false,
+        watch: None,
+    };
+    let failed = |at: usize, error: UsbHidError, may_have_written: bool| {
+        let status = usb_status(&error);
+        let status = if may_have_written {
+            status_after_writes(status)
+        } else {
+            status
+        };
+        StoppedStep {
+            at,
+            failure: (status, format!("{}: {error}", steps[at].path)),
+        }
+    };
+    let mut done = None;
     for (at, step) in steps.iter().enumerate().filter(|(_, step)| wanted(step)) {
-        match execute_config_step(dev, step.op) {
-            Ok(()) => {}
-            Err(error) if matches!(step.op, ConfigOp::Dirac(_)) && usb_status(&error) == 501 => {}
-            Err(error) => {
-                let failure = (usb_status(&error), format!("{}: {error}", step.path));
-                result = Err(StoppedStep { at, failure });
-                break;
+        match writes.step(step) {
+            Err(error) if !(matches!(step.op, ConfigOp::Dirac(_)) && usb_status(&error) == 501) => {
+                let is_refused = done.is_none() && matches!(error, UsbHidError::Conflict(_));
+                return Err(failed(at, error, !is_refused));
             }
+            _ => done = Some(at),
         }
     }
-    let saves_filters = |step: &config_api::ConfigStep<'_>| {
-        matches!(
-            step.op,
-            ConfigOp::Biquad { .. } | ConfigOp::FilterBypass { .. }
-        )
-    };
-    if steps.iter().any(saves_filters) {
-        dev.persist_peq_shadow();
+    writes
+        .finish()
+        .map_err(|error| failed(done.unwrap_or(0), error, true))
+}
+
+/// What one request writes to the preset, all of it to the same one.
+struct PresetWrites<'a> {
+    dev: &'a DeviceState,
+    preset: &'a mut Option<u8>,
+    /// The device drops some of it when it loads its preset again.
+    for_now: bool,
+    watch: Option<PresetWatch<'a>>,
+}
+
+impl PresetWrites<'_> {
+    /// The master settings after the preset's contents may make it louder, so
+    /// they only follow if all of that got there.
+    fn step(&mut self, step: &config_api::ConfigStep<'_>) -> Result<(), UsbHidError> {
+        if !step.changes_preset() {
+            self.finish()?;
+            return execute_config_step(self.dev, step.op);
+        }
+        let watch = match &mut self.watch {
+            Some(watch) => watch,
+            none => none.insert(self.dev.watch_preset(*self.preset)?),
+        };
+        *self.preset = Some(watch.preset);
+        let written = match step.op {
+            ConfigOp::Fir {
+                filter,
+                coefficients,
+            } => watch.load_fir_coefficients(filter.0, coefficients),
+            op => execute_config_step(self.dev, op),
+        };
+        written.map_err(|err| watch.reason_for(err))?;
+        self.for_now |= step.is_for_now();
+        if self.for_now {
+            watch.unbroken()
+        } else {
+            watch.check()
+        }
     }
-    result
+
+    fn finish(&mut self) -> Result<(), UsbHidError> {
+        self.watch.take().map_or(Ok(()), |watch| watch.confirm())
+    }
 }
 
 fn run_steps(
@@ -965,17 +1005,19 @@ fn run_steps(
     context: &str,
 ) -> Result<Arc<DeviceState>, Failure> {
     let mut dev = dev.clone();
+    let mut preset = named_preset(steps);
     let mut rest = steps;
     while let Some(step) = rest.first() {
         let written = rest.len() < steps.len();
-        let failed = |(status, error): Failure| {
+        let raised = |(status, error): Failure| {
             let status = if written {
                 status_after_writes(status)
             } else {
                 status
             };
-            (status, format!("{}: {error}", step.path))
+            (status, error)
         };
+        let failed = |(status, error)| raised((status, format!("{}: {error}", step.path)));
         if let ConfigOp::Source(source) = step.op {
             rest = &rest[1..];
             dev = set_source_with_audio_coordination(
@@ -998,7 +1040,8 @@ fn run_steps(
         let _op = dev
             .begin_operation_with_wait(OPERATION_WAIT)
             .ok_or_else(|| failed((409, DEVICE_BUSY.into())))?;
-        execute_steps(&dev, now, |_| true).map_err(|stopped| stopped.failure)?;
+        execute_steps(&dev, &mut preset, now, |_| true)
+            .map_err(|stopped| raised(stopped.failure))?;
         rest = later;
     }
     Ok(dev)

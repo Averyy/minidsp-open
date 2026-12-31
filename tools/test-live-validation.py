@@ -66,11 +66,22 @@ class FakeDevice:
         self.firmware = {"version": "0.1.0", "build": "fake", "runningSlot": "ota_0", "slotState": "valid"}
         self.config_post_status = 200
         self.snapshot_client_delay = 0.0
+        self.garbled_origin = False
+        self.answer_mid_way = False
+        self.answered = threading.Event()
 
     def response(self, status, data):
         return live.HttpResponse(status, {"Content-Type": "application/json"}, json.dumps(data).encode())
 
-    def request(self, method, url, *, body=None, timings=None, **kwargs):
+    def request(self, method, url, *, body=None, headers=None, timings=None, **kwargs):
+        response = self.answer(method, url, body, timings)
+        origin = (headers or {}).get("Origin")
+        if origin:
+            refused = self.garbled_origin and response.status == 409
+            response.headers["Access-Control-Allow-Origin"] = "x\x11+<" if refused else origin
+        return response
+
+    def answer(self, method, url, body, timings):
         path = live.urllib.parse.urlparse(url).path
         payload = json.loads(body) if body else None
         self.calls.append((method, path, payload))
@@ -79,6 +90,8 @@ class FakeDevice:
         response = self.handle_request(method, path, payload)
         if timings is not None:
             timings["headersAt"] = time.monotonic()
+            if path.endswith("/snapshot"):
+                self.answered.set()
         if path.endswith("/snapshot"):
             # A slow snapshot client: body read/decoding after the headers.
             time.sleep(self.snapshot_client_delay)
@@ -116,6 +129,11 @@ class FakeDevice:
                 time.sleep(0.6)
                 return self.response(409, {"error": "device busy"})
             if method == "POST":
+                if self.answer_mid_way:
+                    self.release.set()
+                    if not self.answered.wait(4):
+                        raise AssertionError("the fake export never answered")
+                    return self.response(409, {"error": "device busy"})
                 self.mutations += 1
                 if not self.board and (self.mutations == 2 or self.broken_guard):
                     self.release.set()
@@ -717,15 +735,23 @@ class LiveValidationTests(unittest.TestCase):
                     self.assertEqual(request["status"], 409)
                     self.assertLess(request["completedAt"], evidence["snapshotHeadersAt"])
                 self.assertEqual(evidence["firmware"]["status"], 200)
+        self.device.release.clear()
+        self.device.garbled_origin = True
+        with self.assertRaisesRegex(live.StepFailed, "can't read the answer to GET .*/snapshot"):
+            live.assert_snapshot_busy(harness, target, artifacts, "POST")
 
     def test_a_cached_get_snapshot_skips_but_an_unproven_post_still_fails(self):
         harness, target = self.harness("--allow-destructive", kind="esp32")
         artifacts = live.start_destructive_snapshot_guard(harness, target, self.root)
         self.device.board = True
-        harness.run_step("esp32-snapshot", "GET snapshot concurrent mutations",
-                         lambda: live.assert_snapshot_busy(harness, target, artifacts, "GET"), hard_stop=True)
-        self.assertEqual(harness.results[-1].status, "SKIP")
-        self.assertIn("POST restore checks concurrency", harness.results[-1].detail)
+        for body_delay in (0.0, 0.7):
+            with self.subTest(body_delay=body_delay):
+                self.device.snapshot_client_delay = body_delay
+                harness.run_step("esp32-snapshot", "GET snapshot concurrent mutations",
+                                 lambda: live.assert_snapshot_busy(harness, target, artifacts, "GET"), hard_stop=True)
+                self.assertEqual(harness.results[-1].status, "SKIP")
+                self.assertIn("POST restore checks concurrency", harness.results[-1].detail)
+        self.device.snapshot_client_delay = 0.0
         with self.assertRaisesRegex(live.StepFailed, "concurrency coverage is unproven"):
             live.assert_snapshot_busy(harness, target, artifacts, "POST")
 
@@ -773,8 +799,9 @@ class LiveValidationTests(unittest.TestCase):
                     live.assert_snapshot_busy(harness, target, artifacts, "GET")
                 self.assertTrue((artifacts.root / "snapshot-busy-get.json").exists())
 
-    def config_device(self, *, persists=True, refuses=True):
-        """A config route with working and saved gains, as a preset change sees them."""
+    def config_device(self, *, saves="as asked", refuses=True, backs_up=True):
+        """A config route with working and saved gains, as a preset change sees them.
+        `saves` is "as asked", or "never" or "always" for a server that ignores `persist`."""
         device = self.device
         saved = {"gain": 0.0}
         live_gain = {"gain": 0.0}
@@ -791,9 +818,13 @@ class LiveValidationTests(unittest.TestCase):
                     return device.response(400, {"error": f"{field}: not available on this device"})
                 if "gain" in outputs[0]:
                     live_gain["gain"] = outputs[0]["gain"]
-                    if persists and payload.get("persist"):
+                    if {"never": False, "always": True}.get(saves, payload.get("persist", True)):
                         saved["gain"] = outputs[0]["gain"]
                 return device.response(200, {})
+            if path == "/devices/0/snapshot" and method == "GET" and backs_up:
+                state = copy.deepcopy(device.state)
+                state["presets"][0]["shadow"]["scalar"]["1"] = saved["gain"]
+                return device.response(200, state)
             if path == "/devices/0" and method == "POST" and payload.get("preset") == 200:
                 return device.response(400, {"error": "master_status.preset: 200 is not below 4"})
             if path.startswith("/devices/0/preset/"):
@@ -817,16 +848,16 @@ class LiveValidationTests(unittest.TestCase):
                 self.assertEqual(harness.failures, 0 if refuses else 1)
                 self.assertEqual(gains["gain"], 0.0)
 
-    def test_persisted_gain_check_restores_the_preset_and_the_saved_gain(self):
-        for persists in (True, False):
-            with self.subTest(persists=persists):
+    def test_saved_gain_check_restores_the_preset_and_the_saved_gain(self):
+        for saves, backs_up in (("as asked", True), ("never", True), ("always", True), ("as asked", False)):
+            with self.subTest(saves=saves, backs_up=backs_up):
                 self.device = FakeDevice()
-                gains, saved = self.config_device(persists=persists)
+                gains, saved = self.config_device(saves=saves, backs_up=backs_up)
                 harness, target = self.harness("--allow-destructive", "--continue-on-fail")
                 with patch.object(live, "http_request", side_effect=self.device.request), \
-                        self.only_steps(harness, "persisted gain survives a preset change"):
+                        self.only_steps(harness, "a gain survives a preset change unless it is temporary"):
                     live.run_common_http_suite(harness, target)
-                self.assertEqual(harness.failures, 0 if persists else 1)
+                self.assertEqual(harness.failures, 0 if saves == "as asked" and backs_up else 1)
                 self.assertEqual((gains["gain"], saved["gain"]), (0.0, 0.0))
                 self.assertEqual(self.device.state["master"]["activePreset"], 0)
 
@@ -854,6 +885,347 @@ class LiveValidationTests(unittest.TestCase):
                     live.run_common_http_suite(harness, target)
                 self.assertEqual(harness.failures, failures)
                 self.assertEqual(len(restores), 1 if enter == 200 else 0)
+
+    def ezbeq_board(self, *, writes=True, clears=True):
+        """Four presets with their own output filters; a film load or clear selects its slot."""
+        device = self.device
+        flat = {"b0": 1.0, "b1": 0.0, "b2": 0.0, "a1": 0.0, "a2": 0.0}
+        film = {**flat, "b0": 1.5}
+        presets = [[{"index": band, "bypass": False, "coeff": {**flat, "b0": 1.0 + (preset + 1) / 100}}
+                    for band in range(2)] for preset in range(4)]
+        original = device.handle_request
+
+        def slots(last):
+            active = device.state["master"]["activePreset"]
+            return device.response(200, {"master": {"slots": [
+                {"id": str(n + 1), "active": n == active, "last": last if n == active else "Empty"}
+                for n in range(4)]}})
+
+        def handle(method, path, payload):
+            if path == "/devices/0/config":
+                bands = presets[device.state["master"]["activePreset"]]
+                return device.response(200, {"inputs": [], "outputs": [{"index": 0, "gain": 0.0, "peq": bands}]})
+            if path.startswith("/api/1/devices/master/config/"):
+                device.state["master"]["activePreset"] = int(path.split("/")[-2]) - 1
+                return slots("Empty")
+            if path.startswith("/api/1/devices/master/filter/"):
+                preset = int(path.rsplit("/", 1)[1]) - 1
+                device.state["master"]["activePreset"] = preset
+                if method == "PUT" and writes:
+                    presets[preset] = [{"index": 0, "bypass": False, "coeff": film},
+                                       {"index": 1, "bypass": True, "coeff": flat}]
+                if method == "DELETE" and writes and clears:
+                    presets[preset] = [{"index": band, "bypass": True, "coeff": flat} for band in range(2)]
+                return slots("Film" if method == "PUT" else "Empty")
+            return original(method, path, payload)
+
+        device.handle_request = handle
+
+    def run_film_step(self, *extra):
+        harness, target = self.harness("--continue-on-fail", *extra, kind="esp32")
+        name = "PUT/DELETE /api/1/devices/master/filter/{slot}"
+        with patch.object(live, "http_request", side_effect=self.device.request), \
+                self.only_steps(harness, name), \
+                patch.object(live, "find_catalogue_entry", return_value={"id": "fake"}):
+            live.run_ezbeq_suite(harness, target)
+        return harness, [result for result in harness.results if result.name == name]
+
+    def test_film_load_and_clear_only_runs_with_allow_destructive(self):
+        self.ezbeq_board()
+        _, results = self.run_film_step()
+        self.assertEqual([result.status for result in results], ["SKIP"])
+        harness, target = self.harness("--continue-on-fail", kind="esp32")
+        target.cli_bin = Path("fake-cli")
+        with patch.object(live, "ensure_cli_available"), patch.object(live, "cleanup_spawned_ezbeq"), \
+                patch.object(live, "spawn_upstream_ezbeq",
+                             return_value=live.SpawnedEzbeq(None, "http://upstream.invalid", self.root)), \
+                self.only_steps(harness, "PUT/DELETE filter through real upstream ezBEQ"):
+            live.run_upstream_ezbeq_suite(harness, target)
+        self.assertEqual([result.status for result in harness.results], ["SKIP"])
+        self.assertFalse(any("/filter/" in p for _, p, _ in self.device.calls))
+
+    def test_film_step_fails_when_nothing_is_written_or_the_film_stays_after_clear(self):
+        for writes, clears, status in ((True, True, "PASS"), (False, True, "FAIL"), (True, False, "FAIL")):
+            with self.subTest(writes=writes, clears=clears):
+                self.device = FakeDevice()
+                self.ezbeq_board(writes=writes, clears=clears)
+                _, results = self.run_film_step("--allow-destructive")
+                self.assertEqual([result.status for result in results], [status], results[0].detail)
+                self.assertEqual(self.device.state["master"]["activePreset"], 0)
+
+    def changing_device(self, *, breaks="read", sources=True):
+        """Master state with every route that changes it. After the first change, either
+        the next status read fails once, or every later change is refused."""
+        device = self.device
+        master = device.state["master"]
+        original = device.handle_request
+        changes = []
+        failed_reads = []
+
+        def handle(method, path, payload):
+            if path == "/devices/0" and method == "GET" and breaks == "read" and changes and not failed_reads:
+                failed_reads.append(path)
+                return device.response(500, {"error": "fake read failed"})
+            change = method in ("POST", "PUT", "PATCH") and path != "/sync"
+            if change:
+                changes.append(path)
+                if breaks == "writes" and len(changes) > 1:
+                    return device.response(500, {"error": "fake write failed"})
+            if path == "/api/2/devices":
+                return device.response(200, {"master": {"slots": [{"id": str(n), "last": "Empty"} for n in range(1, 5)]}})
+            if path.endswith("/volume/toggle_mute"):
+                master["mute"] = not master["mute"]
+                return device.response(200, {})
+            if path.startswith("/devices/0/preset/"):
+                master["activePreset"] = int(path.rsplit("/", 1)[1])
+                return device.response(200, {})
+            if path.startswith("/devices/0/source/"):
+                if sources:
+                    master["source"] = path.rsplit("/", 1)[1].capitalize()
+                return device.response(200, {})
+            if path.startswith("/api/1/devices/master/config/"):
+                master["activePreset"] = int(path.split("/")[-2]) - 1
+                shown = path.split("/")[-2] if len(changes) > 1 or breaks == "writes" else "none"
+                return device.response(200, {"master": {"slots": [{"id": shown, "active": True}]}})
+            return original(method, path, payload)
+
+        device.handle_request = handle
+
+    def run_one_change_step(self, name):
+        harness, target = self.harness("--continue-on-fail", kind="esp32")
+        with patch.object(live, "http_request", side_effect=self.device.request), \
+                self.only_steps(harness, name), \
+                patch.object(live, "find_catalogue_entry", return_value={"id": "fake"}):
+            ezbeq = "/api/" in name
+            (live.run_ezbeq_suite if ezbeq else live.run_common_http_suite)(harness, target)
+        return harness
+
+    CHANGE_STEPS = ("POST /devices/{id} volume change + restore",
+                    "POST /devices/{id} mute change + restore",
+                    "POST /devices/{id}/volume/toggle_mute",
+                    "POST /devices/{id}/preset/{preset}",
+                    "POST /devices/{id}/source/{source}",
+                    "PUT /api/1/devices/master/config/{slot}/active",
+                    "PATCH /api/3/devices/master masterVolume")
+
+    def test_a_step_that_fails_after_its_change_puts_the_old_value_back(self):
+        for name in self.CHANGE_STEPS:
+            with self.subTest(name=name):
+                self.device = FakeDevice()
+                self.changing_device()
+                harness = self.run_one_change_step(name)
+                self.assertEqual(harness.failures, 1)
+                self.assertEqual(self.device.state["master"], snapshot()["master"])
+
+    def test_a_change_that_cannot_be_put_back_stops_the_run(self):
+        for name in self.CHANGE_STEPS:
+            with self.subTest(name=name):
+                self.device = FakeDevice()
+                self.changing_device(breaks="writes")
+                with self.assertRaisesRegex(live.SafetyStop, "could not be put back"):
+                    self.run_one_change_step(name)
+
+    def test_source_step_fails_when_the_source_never_changes(self):
+        self.changing_device(breaks="nothing", sources=False)
+        harness = self.run_one_change_step("POST /devices/{id}/source/{source}")
+        self.assertEqual(harness.failures, 1)
+
+    def test_measurement_mode_that_cannot_be_left_stops_the_run(self):
+        original = self.device.handle_request
+
+        def handle(method, path, payload):
+            if path.endswith("/measurement-mode/restore"):
+                return self.device.response(500, {"error": "fake restore failed"})
+            if path.endswith("/measurement-mode"):
+                return self.device.response(200, {"status": "measurement_mode_active"})
+            return original(method, path, payload)
+
+        self.device.handle_request = handle
+        harness, target = self.harness("--continue-on-fail")
+        with self.only_steps(harness, "measurement-mode enter/restore"), \
+                self.assertRaisesRegex(live.SafetyStop, "could not be put back"):
+            live.run_common_http_suite(harness, target)
+
+    def test_config_gains_are_put_back_when_the_check_fails(self):
+        gains = {"inputs": 0.0, "outputs": 0.0}
+        original = self.device.handle_request
+
+        def handle(method, path, payload):
+            if path != "/devices/0/config":
+                return original(method, path, payload)
+            if method == "POST":
+                for side in gains:
+                    gains[side] = payload[side][0]["gain"]
+                if not payload.get("persist") and gains["inputs"]:
+                    return self.device.response(500, {"error": "fake failure after writing"})
+                return self.device.response(200, {})
+            return self.device.response(200, {side: [{"index": 0, "gain": gain}] for side, gain in gains.items()})
+
+        self.device.handle_request = handle
+        harness, target = self.harness("--continue-on-fail")
+        with self.only_steps(harness, "POST /devices/{id}/config gain change + restore"):
+            live.run_common_http_suite(harness, target)
+        self.assertEqual(harness.failures, 1)
+        self.assertEqual(gains, {"inputs": 0.0, "outputs": 0.0})
+
+    def test_cli_file_check_puts_the_volume_back_when_the_command_fails(self):
+        def stops_halfway(*args, **kwargs):
+            self.device.state["master"]["volume"] = -17.5
+            raise live.StepFailed("fake CLI failed")
+
+        harness, target = self.harness("--continue-on-fail")
+        harness.args.skip_cli = False
+        target.cli_bin = Path("fake-cli")
+        with patch.object(live, "ensure_cli_available"), patch.object(live, "run_command", side_effect=stops_halfway), \
+                self.only_steps(harness, "minidsp -f <file>"):
+            live.run_cli_suite(harness, target)
+        self.assertEqual(harness.failures, 1)
+        self.assertEqual(self.device.state["master"]["volume"], -18)
+
+    def test_measurement_mode_that_failed_while_entering_is_left(self):
+        for status, left, expected in ((500, 200, 1), (500, 404, 1), (409, 200, 0)):
+            with self.subTest(status=status, left=left):
+                self.device = FakeDevice()
+                original = self.device.handle_request
+                restores = []
+
+                def handle(method, path, payload):
+                    if path.endswith("/measurement-mode/restore"):
+                        restores.append(path)
+                        return self.device.response(left, {"error": "measurement mode is not active"} if left == 404
+                                                    else {"status": "measurement_mode_restored"})
+                    if path.endswith("/measurement-mode"):
+                        return self.device.response(status, {"error": "fake enter failure"})
+                    return original(method, path, payload)
+
+                self.device.handle_request = handle
+                harness, target = self.harness("--continue-on-fail")
+                with patch.object(live, "http_request", side_effect=self.device.request), \
+                        self.only_steps(harness, "measurement-mode enter/restore"):
+                    live.run_common_http_suite(harness, target)
+                self.assertEqual((harness.failures, len(restores)), (1, expected))
+
+    def test_upstream_ezbeq_film_step_reactivates_the_previous_preset(self):
+        original = self.device.handle_request
+
+        def handle(method, path, payload):
+            if path.startswith("/devices/0/preset/"):
+                self.device.state["master"]["activePreset"] = int(path.rsplit("/", 1)[1])
+                return self.device.response(200, {})
+            if path == "/api/1/search":
+                return self.device.response(200, [{"id": "fake", "title": "10 Cloverfield Lane"}])
+            if path.startswith("/api/1/devices/master/filter/"):
+                self.device.state["master"]["activePreset"] = 1
+                return self.device.response(500, {"error": "fake load failed"})
+            return original(method, path, payload)
+
+        self.device.handle_request = handle
+        harness, target = self.harness("--continue-on-fail", "--allow-destructive", kind="esp32")
+        target.cli_bin = Path("fake-cli")
+        with patch.object(live, "ensure_cli_available"), patch.object(live, "cleanup_spawned_ezbeq"), \
+                patch.object(live, "spawn_upstream_ezbeq",
+                             return_value=live.SpawnedEzbeq(None, "http://upstream.invalid", self.root)), \
+                self.only_steps(harness, "PUT/DELETE filter through real upstream ezBEQ"):
+            live.run_upstream_ezbeq_suite(harness, target)
+        self.assertEqual(harness.failures, 1)
+        self.assertEqual(self.device.state["master"]["activePreset"], 0)
+
+    def test_saved_gain_check_stops_the_run_when_the_preset_cannot_be_put_back(self):
+        self.config_device()
+        original = self.device.handle_request
+
+        def handle(method, path, payload):
+            if path == "/devices/0/preset/0":
+                return self.device.response(500, {"error": "fake preset failure"})
+            return original(method, path, payload)
+
+        self.device.handle_request = handle
+        harness, target = self.harness("--allow-destructive", "--continue-on-fail")
+        with self.only_steps(harness, "a gain survives a preset change unless it is temporary"), \
+                self.assertRaisesRegex(live.SafetyStop, "could not be put back"):
+            live.run_common_http_suite(harness, target)
+
+    def test_a_bad_request_that_muted_the_device_is_undone(self):
+        original = self.device.handle_request
+
+        def handle(method, path, payload):
+            if path == "/devices/999":
+                self.device.state["master"]["mute"] = True
+                return self.device.response(200, {})
+            return original(method, path, payload)
+
+        self.device.handle_request = handle
+        harness, target = self.harness("--continue-on-fail", kind="esp32")
+
+        def answer(method, url, **kwargs):
+            if kwargs.get("body") == b"{bad":
+                return self.device.response(400, {"error": "invalid JSON"})
+            return self.device.request(method, url, **kwargs)
+
+        with patch.object(live, "http_request", side_effect=answer), self.only_steps(harness, "negative HTTP paths"):
+            live.run_common_http_suite(harness, target)
+        self.assertEqual(harness.failures, 1)
+        self.assertFalse(self.device.state["master"]["mute"])
+
+    def test_refused_write_that_changed_preset_does_not_write_gains_into_the_other_preset(self):
+        device = self.device
+        gains = [0.0, -6.0]
+        original = device.handle_request
+
+        def handle(method, path, payload):
+            preset = device.state["master"]["activePreset"]
+            if path == "/devices/0/config":
+                if method == "GET":
+                    return device.response(200, {"write_options": ["persist"], "master_status": {"preset": preset},
+                                                 "inputs": [], "outputs": [{"index": 0, "gain": gains[preset]}]})
+                rows = payload["outputs"]
+                if any(row["index"] == 200 or "peq" in row for row in rows):
+                    field = "outputs.0.peq.200.coeff" if "peq" in rows[0] else "outputs.200"
+                    return device.response(400, {"error": f"{field}: not available"})
+                gains[preset] = rows[0]["gain"]
+                return device.response(200, {})
+            if path == "/devices/0" and payload == {"preset": 200}:
+                device.state["master"]["activePreset"] = 1
+                return device.response(200, {})
+            if path.startswith("/devices/0/preset/"):
+                device.state["master"]["activePreset"] = int(path.rsplit("/", 1)[1])
+                return device.response(200, {})
+            return original(method, path, payload)
+
+        device.handle_request = handle
+        harness, target = self.harness("--continue-on-fail")
+        with self.only_steps(harness, "refused writes name the field and write nothing"):
+            live.run_common_http_suite(harness, target)
+        self.assertEqual(harness.failures, 1)
+        self.assertEqual(gains, [0.0, -6.0])
+        self.assertEqual(device.state["master"]["activePreset"], 0)
+
+    def test_bundle_check_reads_the_catalogue_anew(self):
+        original = self.device.handle_request
+
+        def handle(method, path, payload):
+            if path == "/database.json":
+                return self.device.response(200, [{"title": "new"}, {"title": "newer"}])
+            if path in ("/", "/version.txt"):
+                return self.device.response(200, "ezbeq")
+            return original(method, path, payload)
+
+        self.device.handle_request = handle
+        harness, target = self.harness(kind="esp32")
+        with patch.dict(live.CATALOGUE_CACHE, {target.base_url: [{"title": "old"}]}), \
+                self.only_steps(harness, "hosted bundle endpoints"):
+            live.run_esp32_specific_suite(harness, target)
+        self.assertIn("entries=2", harness.results[-1].detail)
+
+    def test_get_snapshot_that_answers_between_the_concurrent_requests_skips(self):
+        harness, target = self.harness("--allow-destructive", kind="esp32")
+        artifacts = live.start_destructive_snapshot_guard(harness, target, self.root)
+        self.device.board = True
+        self.device.hold_snapshot = True
+        self.device.answer_mid_way = True
+        self.device.answered.clear()
+        with self.assertRaises(live.StepSkipped):
+            live.assert_snapshot_busy(harness, target, artifacts, "GET")
 
     def test_reconnect_identity_and_timeout(self):
         harness, target = self.harness()

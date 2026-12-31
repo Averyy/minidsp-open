@@ -1,57 +1,55 @@
-# Firmware Updates (ESP32 OTA)
+# Firmware Updates on the ESP32
 
-How the ESP32 firmware gets updated after the first USB flash: over WiFi, from a GitHub release or an uploaded build. The ezBEQ UI/catalogue bundle on the `storage` partition has its own updater; see `docs/ref-esp32-boot.md`.
+How to update the board's firmware over WiFi, what happens when an update fails, and how to make a release. The ezBEQ page and catalogue update separately ([how](ref-ezbeq.md#how-an-update-is-applied)).
 
-## Flash layout
+## What an update changes
 
-`app-esp32/partitions.csv`, 16 MB flash:
+An update over WiFi (OTA) replaces the firmware and nothing else. It never changes the bootloader, the partition table, the settings or the `storage` partition ([partitions](ref-esp32-boot.md#partitions)).
 
-| Partition | Offset | Size | Use |
-|-----------|--------|------|-----|
-| nvs | `0x9000` | `0x6000` | WiFi credentials, settings |
-| phy_init | `0xf000` | `0x1000` | RF calibration |
-| otadata | `0x10000` | `0x2000` | which app slot boots, and its verify state |
-| ota_0 | `0x20000` | `0x300000` | app slot A (3 MB) |
-| ota_1 | `0x320000` | `0x300000` | app slot B (3 MB) |
-| storage | `0x620000` | `0x9E0000` | LittleFS: ezBEQ UI + catalogue (~9.9 MB) |
+The board has two 3 MB app slots, `ota_0` and `ota_1`. The new image goes to the slot that isn't running. The boot slot switches only after ESP-IDF's `esp_ota_end()` has validated the whole image (header, segments, appended SHA-256). A failed or interrupted update leaves the running firmware untouched.
 
-A release image is ~2.5 MB and a size-optimised debug image ~2.7 MB (`[profile.dev] opt-level = "s"` in `app-esp32/Cargo.toml`; unoptimised debug builds are 4.7 MB and don't fit a slot).
+A slot holds 3,145,728 bytes. A release image takes about 2,790,000 and a debug image about 2,900,000, because `[profile.dev]` in `app-esp32/Cargo.toml` sets `opt-level = "s"` and leaves the checks out of third-party crates. An unoptimised one is 4.7 MB and doesn't fit. The board refuses an image that is too big, and so does `tools/release-firmware-manifest.py`.
 
-`nvs` and `phy_init` kept their pre-OTA offsets, so WiFi credentials survive the switch. The storage partition moved, so the first OTA-layout flash rewrites the bundle (`tools/flash-esp32.sh` does that), or the updater downloads it after boot.
+These need USB:
 
-Moving a board to this layout takes one USB flash, because OTA can't change the partition table or bootloader. Every flash script erases `otadata`, so the bootloader starts `ota_0`, the slot the script just wrote, even if the board had last OTA-updated into `ota_1`.
+- the first installation
+- a new bootloader or partition table
+- a board last flashed before version 0.2.0, which has no second app slot
 
-## Bootloader compatibility
+| Way | WiFi and settings (`nvs`) | `storage` |
+|-----|---------------------------|-----------|
+| `tools/flash-esp32.sh --port PORT`, from a checkout | kept | Rewritten with the current ezBEQ bundle. The board's [preset files](ref-esp32-boot.md#preset-files) are lost. `--skip-storage-flash` leaves it alone |
+| A release's `-full.bin` at `0x0` ([first install](../README.md#first-install)) | erased, because the merged image covers them | not touched |
 
-OTA never updates the bootloader. A board flashed with a bootloader from an ESP-IDF 5.4 build keeps that bootloader through OTA updates, even if the app uses a newer IDF.
+Both erase `otadata`, so the bootloader starts `ota_0`, the slot just written, even if the board had last updated itself into `ota_1`.
 
-Use `tools/flash-esp32.sh --port <serial-port>` for the first move to ESP-IDF 6.x so the bootloader and app come from the same build. Later 6.x builds can go over OTA, provided the partition table and bootloader do not need to change.
+### Bootloader compatibility
 
-## Update paths
+A board keeps the bootloader of its last USB flash. If that was an ESP-IDF 5.4 build, it stays through every update over WiFi, even if the app uses a newer ESP-IDF.
 
-Both stream the image into the slot that isn't running. Nothing changes until ESP-IDF's `esp_ota_end()` has validated the whole image (header, segments, appended SHA-256); only then does the boot slot switch. A failed or interrupted update leaves the running firmware untouched.
+Use `tools/flash-esp32.sh` for the first move to ESP-IDF 6.x, so that the bootloader and the app come from the same build. Later 6.x builds can go over WiFi, as long as the partition table and the bootloader don't have to change.
 
-### Uploaded build
+## Installing an image
 
 ```bash
-tools/ota-push.sh --board http://BOARD:5380             # release build, upload, wait for reboot
-tools/ota-push.sh --board http://BOARD:5380 --debug     # debug build
+tools/ota-push.sh --board http://BOARD:5380                  # build a release image, upload it, wait for the restart
+tools/ota-push.sh --board http://BOARD:5380 --debug          # the same with a debug image
+tools/ota-push.sh --board http://BOARD:5380 --bin app.bin    # an image you have, such as one from a release
 curl --data-binary @app.bin "http://BOARD:5380/firmware?sha256=$(shasum -a 256 app.bin | cut -d' ' -f1)"
 ```
 
-`ota-push.sh` waits for the board to come back on the other slot. If the upload's reply is lost, it reports a failed upload only when the board is still up on the same slot and not rebooting; otherwise it waits as usual and reports what comes up, including a rollback. A password-protected board needs `--password-file` or `MINIDSP_PASSWORD`, and the script says so.
+The board's page `/update` does the same in a browser. It shows the status, takes an image, and checks for and installs the latest release.
 
-The upload must be the `elf2image` app image (`minidsp-open-esp32-X.Y.Z.bin` from a release), not the ELF and not the `-full` merged image. The board rejects anything that isn't an ESP-IDF app image for an ESP32-S3 (chip id 9), anything bigger than a slot, and anything whose SHA-256 doesn't match the optional `sha256` query parameter (or `X-Firmware-SHA256` header).
+- Upload the app image: `minidsp-open-esp32-X.Y.Z.bin` from a release, or what `elf2image` makes from a build.
+- The board refuses a file without the header of an ESP32-S3 app (chip id 9), such as an ELF or the `-full.bin` image for USB, a file bigger than a slot, and one whose SHA-256 differs from the one given. The SHA-256 is optional: query parameter `sha256` or header `X-Firmware-SHA256`.
+- `ota-push.sh` waits up to 120 s for the board to come back on the other slot. If the answer to the upload is lost, it reports a failed upload only when the board is still up on the same slot and not restarting. Otherwise it waits as usual and reports what comes up, including a rollback.
+- If the board has a password, give `ota-push.sh` `--password-file FILE` or `MINIDSP_PASSWORD`.
 
-Firmware upload and download SHA-256 checks use the pure-Rust `sha2` crate. ESP-IDF still validates the app image through `esp_ota_end()`.
+## Installing a release
 
-The board also serves a small page at `/update` with status, an upload form, and the GitHub check/install buttons.
+The board reads `https://github.com/Averyy/minidsp-open/releases/latest/download/firmware.json` two minutes after boot and then once a day. It only records the result. Someone has to start the installation, with `POST /firmware/update` or on `/update`.
 
-### GitHub release
-
-The board checks `https://github.com/Averyy/minidsp-open/releases/latest/download/firmware.json` two minutes after boot and then daily. It only records the result; installing is a deliberate action (`POST /firmware/update` or the `/update` page). Pre-releases are never "latest", so boards don't see them.
-
-`firmware.json` is produced by `tools/release-firmware-manifest.py` in the release workflow:
+`tools/release-firmware-manifest.py` writes `firmware.json` in the release workflow:
 
 ```json
 {
@@ -63,42 +61,53 @@ The board checks `https://github.com/Averyy/minidsp-open/releases/latest/downloa
 }
 ```
 
-An install downloads `app` from the same release over HTTPS (ESP-IDF certificate bundle) and checks its size and SHA-256 against the manifest. It only installs a version newer than the running one (semver; a pre-release sorts before its release).
+The board downloads `app` from the same release over HTTPS (ESP-IDF certificate bundle) and checks its size and SHA-256 against this file. It installs only a version newer than the running one. Versions compare as in semver, and a pre-release sorts before its release. GitHub never returns a pre-release as the latest release, so boards don't see them.
 
 ## Rollback
 
-`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`. A freshly installed image boots as `pendingVerify`. `ota::start_health_check` confirms it once the board has been up 30 s and is reachable: the HTTP server carrying `/firmware` is listening (`ota::mark_http_ready`), and either STA WiFi is connected or the board has no saved WiFi credentials and is legitimately in SoftAP provisioning mode. If that doesn't happen within 3 minutes, it marks the image invalid and reboots into the previous slot. A crash or watchdog reset before confirmation also lands back on the previous slot.
+`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`. A new image starts as `pendingVerify`. `ota::start_health_check` confirms it after 30 s, once the board can be reached:
 
-So a build that breaks WiFi, the HTTP server, or boot rolls itself back, and you can push a fix without touching USB. A build that's reachable but broken in some other way stays installed. Push a fixed build, or install the previous release `.bin` by hand.
+- the HTTP server with the `/firmware` routes is listening, and
+- WiFi is connected, or no WiFi is saved and the board is on its setup AP.
+
+If that doesn't happen within 3 minutes, the board marks the image as invalid and restarts into the previous slot. A crash or a watchdog reset before the confirmation also ends in the previous slot.
+
+So a build that breaks WiFi, the HTTP server or the start undoes itself, and a fix can go over WiFi. A build that can be reached but is broken in another way stays. Install a fixed build or the image of an earlier release.
 
 ## HTTP API
 
-| Method | Path | Notes |
-|--------|------|-------|
-| `GET` | `/firmware` | `{version, build, runningSlot, slotState, uptimeSec, lastInvalidSlot?, latest?, progress?}` |
-| `POST` | `/firmware` | STA mode only; raw app image body; `?sha256=`; `200 {"status":"rebooting"}`, then reboots after ~1.5 s |
-| `POST` | `/firmware/check` | `202`; poll `GET /firmware` for `latest`; `409` while a check is pending or during the 30 s cooldown |
-| `POST` | `/firmware/update` | `202`; installs the latest release in the background; poll `progress` |
-| `GET` | `/update` | HTML page |
+| Route | Answer |
+|-------|--------|
+| `GET /firmware` | the status below |
+| `POST /firmware` | Takes the raw app image as the body. 200 `{"status":"rebooting","from":"<version>"}`. The restart follows after about 2.5 s, or when running requests have finished. Not available on the setup AP |
+| `POST /firmware/check` | 202, then the result is in `latest`. 409 while a check is pending and for 30 s after one, also a failed one |
+| `POST /firmware/update` | 202, then the result is in `progress`, also a refusal such as a release that isn't newer |
+| `GET /update` | the web page |
 
-`version` is the Cargo package version. `build` is `MINIDSP_BUILD_REV` (`vX.Y.Z` in release builds) or `git describe --always --dirty` for local builds. `slotState` is `valid` or `pendingVerify`. `lastInvalidSlot` names the slot whose image was rolled back, until another image is written there; `/update` uses it to say so. Uploads and installs answer `409` during `/play` playback or while another update runs, and `400` for an unacceptable image.
+An upload gets 400 for an image that the board refuses, 411 without `Content-Length`, and 500 when writing fails. An upload or `/firmware/update` gets 409 while audio plays, another update runs or a program sends the MiniDSP a new firmware of its own, an upload also during a long job such as a snapshot restore. An upload takes about 22 s, the first 10 s for erasing the slot. While an update runs, pages and reads are answered, usually within a second, but nothing can be played.
 
-Without the optional password these endpoints are unauthenticated, like the rest of the board's API: anything on the LAN that can reach port 5380 can install firmware. With a password set they need a login session, Basic `admin` credentials or a Bearer token, and `tools/ota-push.sh --password-file PATH` (or `MINIDSP_PASSWORD`) sends Basic on every call. Firmware is unsigned and HTTP is unencrypted either way, so treat the board as a trusted-LAN device.
+Fields of `GET /firmware`:
 
-## Catalogue source overrides for development
+| Field | Meaning |
+|-------|---------|
+| `version` | the version in `app-esp32/Cargo.toml` |
+| `build` | `vX.Y.Z` in a release build (`MINIDSP_BUILD_REV`), else the output of `git describe --always --dirty` |
+| `runningSlot`, `slotState` | `ota_0` or `ota_1`; `valid`, `pendingVerify` or `unknown` |
+| `uptimeSec` | seconds since boot |
+| `lastInvalidSlot` | the slot whose image was rolled back, until another image is written there. `/update` uses it to say so |
+| `latest` | the last check: `version`, `updateAvailable`, `releaseNotesUrl`, `checkedAtUptimeSec`, `error` |
+| `progress` | the last update: `source` (`upload`, `release`), `state` (`checking`, `writing`, `rebooting`, `failed`), `bytesWritten`, `totalBytes`, `error` |
 
-Release firmware always uses `https://averyy.github.io/minidsp-open` for the UI/catalogue source and ignores any saved `updaterBaseUrl` NVS override. `POST /debug/updater` is available only in STA mode in builds made with `tools/esp-cargo build --features dev-updater-override`. The feature is off by default and is not enabled by CI or release builds. `tools/flash-esp32-with-site.sh` enables it for its temporary local site workflow; when skipping its build/flash steps, the installed firmware must already have the feature. A development override persists across reboot until cleared, but a release build ignores it.
+Fields without a value are left out.
 
-Provisioning mode does not register firmware uploads or the source-override route. WiFi credentials can only be changed through the provisioning form, not through the STA API. No STA page or API caller uses `/api/wifi/connect`; its only caller is that form. If saved credentials fail at startup, the board starts `miniDSP-Open-XXXXXX` automatically. A board that loses its network keeps retrying and restarts after ten minutes without it. Saved credentials are never cleared by a failed connection: while no phone has joined the setup AP, the board tries them again every five minutes, so it comes back by itself after a router outage. To move to a different network, make the saved one unavailable and restart the board, join its setup AP, and pick the new network at `http://192.168.100.1/` (or the captive portal).
-
-Manual and daily firmware checks share one persistent worker, with at most one outstanding check and a 30 s cooldown after completion (including failures).
-
-See [SECURITY.md](../SECURITY.md) for the LAN trust model and unsigned-OTA limits.
+Images aren't signed, and HTTP isn't encrypted. Without the optional password anyone who can reach port 5380 can install firmware ([security](../SECURITY.md)).
 
 ## Cutting a release
 
-1. Bump `version` in the root `Cargo.toml` (`[workspace.package]`) and `app-esp32/Cargo.toml`. Keep it above `0.1.12`: ezBEQ reads `minidsp -V` (see `docs/ref-compatibility.md`).
-2. Pin `averyy/usb_host_uac2` in `app-esp32/Cargo.toml` to the exact ESP Component Registry version the firmware was tested against (currently `0.2.0`). Build in registry mode with `tools/esp-cargo build --release` and include the updated `app-esp32/components_esp32s3.lock`; both workflows cache against that lockfile.
-3. In `CHANGELOG.md`, rename `## Unreleased` to `## [X.Y.Z] - YYYY-MM-DD`, start a new empty `## Unreleased` above it, and add the `[X.Y.Z]:` release link at the bottom. `tools/release-notes.py X.Y.Z` prints what the release page will show: that section, with relative links pointed at the tag, plus a list of the downloads.
-4. Optionally run the Release workflow by hand (workflow_dispatch) for a dry run that uploads artifacts without publishing. It falls back to the Unreleased section for notes.
-5. Tag `vX.Y.Z` and push the tag. The workflow checks the tag against both Cargo versions and the changelog section before building, builds the firmware and desktop binaries, and publishes a GitHub release on the [Releases page](https://github.com/Averyy/minidsp-open/releases) with the changelog section as its notes and the archives, firmware images, `firmware.json` and `SHA256SUMS` as assets. A version without a `-` suffix becomes the latest release, which is what boards check; a `-rc` style version is published as a pre-release that boards never see.
+1. Set `version` in the root `Cargo.toml` (`[workspace.package]`) and in `app-esp32/Cargo.toml`. It must stay above `0.1.12`, because ezBEQ reads `minidsp -V` ([CLI contract](ref-compatibility.md#cli-contract)).
+2. Pin `averyy/usb_host_uac2` in `app-esp32/Cargo.toml` to the exact version in the ESP Component Registry that the firmware was tested with, now `0.3.0`. Build with `tools/esp-cargo build --release` against the registry and commit the updated `app-esp32/components_esp32s3.lock`. Both workflows cache against that file.
+3. In `CHANGELOG.md`, rename `## Unreleased` to `## [X.Y.Z] - YYYY-MM-DD`, put a new empty `## Unreleased` above it and add the `[X.Y.Z]:` link at the bottom. `tools/release-notes.py X.Y.Z` prints what the release page will show: that section, with relative links pointed at the tag, and a list of the downloads.
+4. Optional dry run: start the Release workflow by hand (`workflow_dispatch`). It uploads the artifacts without publishing, and takes the Unreleased section if the version has none.
+5. Tag `vX.Y.Z` and push the tag. The workflow checks the tag against both Cargo versions and the changelog, tests, builds the firmware and the desktop programs, and publishes them on the [releases page](https://github.com/Averyy/minidsp-open/releases) with `firmware.json`, `SHA256SUMS` and the changelog section as notes.
+
+A version without a `-` becomes the latest release, which boards look for. One such as `X.Y.Z-rc.1` is published as a pre-release.

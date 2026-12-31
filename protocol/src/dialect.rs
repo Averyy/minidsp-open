@@ -101,57 +101,17 @@ pub fn decode_value(data: &[u8; 4], dialect: &Dialect) -> f32 {
 
 /// Convert IEEE float32 to 5.23 fixed-point (u32 big-endian on wire).
 ///
-/// The DSP word is 28 bits: range [-16.0, +16.0). Out-of-range values
-/// saturate; negative words are sign extended to 32 bits.
+/// The DSP word is 28 bits, rounded down: range [-16.0, +16.0). Out-of-range
+/// values saturate.
 pub fn float_to_fixed_point(value: f32) -> u32 {
-    ((value * (1 << 23) as f32) as i32).clamp(-(1 << 27), (1 << 27) - 1) as u32
+    let word = (value * (1 << 23) as f32).floor() as i32;
+    word.clamp(-(1 << 27), (1 << 27) - 1) as u32 & 0x0FFF_FFFF
 }
 
 /// Convert 5.23 fixed-point to IEEE float32. The sign is bit 27, so words
 /// with and without sign extension decode alike.
 pub fn fixed_point_to_float(raw: u32) -> f32 {
     (((raw << 4) as i32) >> 4) as f32 / (1 << 23) as f32
-}
-
-/// Encode mute value for the wire.
-pub fn encode_mute(muted: bool, dialect: &Dialect) -> Vec<u8> {
-    match dialect.value_format {
-        ValueFormat::Float32 => {
-            // New dialect on the live DSP100 / 2x4 HD uses 1=muted, 2=unmuted.
-            let val: u16 = if muted { 1 } else { 2 };
-            val.to_le_bytes().to_vec()
-        }
-        ValueFormat::FixedPoint => {
-            // Old dialect: 4 bytes fixed-point, 0x00800000=unmute, 0x00000000=mute
-            if muted {
-                0x00000000u32.to_be_bytes().to_vec()
-            } else {
-                0x00800000u32.to_be_bytes().to_vec()
-            }
-        }
-    }
-}
-
-/// Get the float value to pass to write_dsp for polarity inversion.
-/// New (SHARC): 1.0 = inverted, 0.0 = normal.
-/// Old (ADAU1445): -1.0 = inverted, 1.0 = normal (gain multiplier).
-pub fn polarity_value(inverted: bool, dialect: &Dialect) -> f32 {
-    match dialect.value_format {
-        ValueFormat::Float32 => {
-            if inverted {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        ValueFormat::FixedPoint => {
-            if inverted {
-                -1.0
-            } else {
-                1.0
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -164,10 +124,13 @@ mod tests {
             let back = fixed_point_to_float(float_to_fixed_point(v));
             assert!((v - back).abs() < 0.0001, "{v} became {back}");
         }
-        assert_eq!(float_to_fixed_point(-1.0), 0xFF80_0000);
+        assert_eq!(float_to_fixed_point(0.05), 0x0006_6666);
+        assert_eq!(float_to_fixed_point(-1.0), 0x0F80_0000);
+        assert_eq!(float_to_fixed_point(-0.05), 0x0FF9_9999);
         assert_eq!(float_to_fixed_point(20.0), 0x07FF_FFFF);
-        assert_eq!(float_to_fixed_point(-20.0), 0xF800_0000);
+        assert_eq!(float_to_fixed_point(-20.0), 0x0800_0000);
         assert_eq!(fixed_point_to_float(0x0F80_0000), -1.0);
+        assert_eq!(fixed_point_to_float(0xFF80_0000), -1.0);
     }
 
     #[test]
@@ -195,21 +158,6 @@ mod tests {
             assert_eq!(addr, 0x0100);
             assert!(!write);
         }
-    }
-
-    #[test]
-    fn mute_encoding() {
-        // New dialect
-        let muted = encode_mute(true, &Dialect::NEW);
-        assert_eq!(muted, vec![0x01, 0x00]);
-        let unmuted = encode_mute(false, &Dialect::NEW);
-        assert_eq!(unmuted, vec![0x02, 0x00]);
-
-        // Old dialect
-        let muted = encode_mute(true, &Dialect::OLD);
-        assert_eq!(muted, vec![0x00, 0x00, 0x00, 0x00]);
-        let unmuted = encode_mute(false, &Dialect::OLD);
-        assert_eq!(unmuted, vec![0x00, 0x80, 0x00, 0x00]);
     }
 
     #[test]

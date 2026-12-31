@@ -4,7 +4,6 @@ pub(super) const FIRMWARE_PAGE_HTML: &str = include_str!("../../static/firmware.
 
 pub(super) fn register_firmware_routes(
     server: &mut EspHttpServer<'static>,
-    audio_state: usb_audio::SharedAudioState,
     provisioning: bool,
 ) -> Result<(), esp_idf_svc::sys::EspError> {
     const FIRMWARE_TASK_STACK_BYTES: usize = 12 * 1024;
@@ -24,14 +23,7 @@ pub(super) fn register_firmware_routes(
     // 'http://BOARD/firmware?sha256=<hex>'`. The image streams straight into
     // the inactive slot; the board reboots into it once ESP-IDF verifies it.
     if !provisioning {
-        let audio = audio_state.clone();
-        server.fn_handler("/firmware", Method::Post, move |mut req| {
-            if audio.is_playing() {
-                return send_error(req, 409, "playback in progress; retry when it finishes");
-            }
-            // httpd's 5 s limit aborts an upload on a short WiFi stall.
-            let socket = socket_of(&mut req);
-            unsafe { set_socket_timeout(socket, esp_idf_svc::sys::SO_RCVTIMEO, 30) };
+        server.fn_handler("/firmware", Method::Post, |mut req| {
             let Some(total) = req
                 .header("Content-Length")
                 .and_then(|value| value.parse::<usize>().ok())
@@ -53,11 +45,7 @@ pub(super) fn register_firmware_routes(
                             .to_string(),
                     )
                 }
-                Err(err @ crate::ota::OtaError::Busy) => send_error(req, 409, &err.to_string()),
-                Err(err @ crate::ota::OtaError::Rejected(_)) => {
-                    send_error(req, 400, &err.to_string())
-                }
-                Err(err) => send_error(req, 500, &err.to_string()),
+                Err(err) => send_ota_error(req, &err),
             }
         })?;
     }
@@ -73,19 +61,25 @@ pub(super) fn register_firmware_routes(
     )?;
 
     // Install the latest GitHub release; poll GET /firmware for `progress`.
-    {
-        let audio = audio_state;
-        server.fn_handler("/firmware/update", Method::Post, move |req| {
-            if audio.is_playing() {
-                return send_error(req, 409, "playback in progress; retry when it finishes");
-            }
-            match crate::ota::spawn_release_install(FIRMWARE_TASK_STACK_BYTES) {
-                Ok(()) => send_json(req, 202, r#"{"status":"installing"}"#),
-                Err(err @ crate::ota::OtaError::Busy) => send_error(req, 409, &err.to_string()),
-                Err(err) => send_error(req, 500, &err.to_string()),
-            }
-        })?;
-    }
+    server.fn_handler("/firmware/update", Method::Post, |req| {
+        match crate::ota::spawn_release_install(FIRMWARE_TASK_STACK_BYTES) {
+            Ok(()) => send_json(req, 202, r#"{"status":"installing"}"#),
+            Err(err) => send_ota_error(req, &err),
+        }
+    })?;
 
     Ok(())
+}
+
+fn send_ota_error<C: esp_idf_svc::http::server::Connection>(
+    req: esp_idf_svc::http::server::Request<C>,
+    err: &crate::ota::OtaError,
+) -> Result<(), C::Error> {
+    use crate::ota::OtaError;
+    let status = match err {
+        OtaError::Busy | OtaError::Playing | OtaError::DeviceUpdating => 409,
+        OtaError::Rejected(_) => 400,
+        OtaError::Failed(_) => 500,
+    };
+    send_error(req, status, &err.to_string())
 }

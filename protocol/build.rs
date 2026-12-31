@@ -1,10 +1,9 @@
-use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const FAST_SIN_TABLE_SIZE: usize = 512;
-const DEFAULT_PRESET_DSPS: &[u8] = &[100, 101, 105, 110, 111, 113, 115];
+const DEFAULT_PRESET_DSPS: &[u8] = &[99, 100, 101, 105, 110, 111, 113, 115];
 
 fn main() {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR missing"));
@@ -96,7 +95,10 @@ fn write_default_preset_images(out_dir: &Path) {
         "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
          pub struct DefaultPresetImage {\n\
              pub dsp_version: u8,\n\
-             pub params: &'static [u8],\n\
+             /// How many words the values are.\n\
+             pub words: u16,\n\
+             /// The word at which each run of equal ones begins, and what they are.\n\
+             pub runs: &'static [(u16, u32)],\n\
              pub bypass: &'static [u8],\n\
          }\n\n",
     );
@@ -107,27 +109,14 @@ fn write_default_preset_images(out_dir: &Path) {
             .join("DSP_default_parameters.xml");
         println!("cargo:rerun-if-changed={}", xml_path.display());
         let (params, bypass) = parse_default_preset_xml(&xml_path);
-        let params_file = format!("dsp_{dsp_version}_params.bin");
-        let bypass_file = format!("dsp_{dsp_version}_bypass.bin");
-        fs::write(out_dir.join(&params_file), &params)
-            .unwrap_or_else(|err| panic!("failed to write {params_file}: {err}"));
-        fs::write(out_dir.join(&bypass_file), &bypass)
-            .unwrap_or_else(|err| panic!("failed to write {bypass_file}: {err}"));
-
-        source.push_str(&format!(
-            "static DSP_{dsp_version}_PARAMS: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{params_file}\"));\n"
-        ));
-        source.push('\n');
-        source.push_str(&format!(
-            "static DSP_{dsp_version}_BYPASS: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{bypass_file}\"));\n"
-        ));
-        source.push('\n');
-
+        let words = u16::try_from(params.len() / 4).expect("an address has 16 bits");
+        let runs = runs_of(&params);
         source.push_str(&format!(
             "static DSP_{dsp_version}_IMAGE: DefaultPresetImage = DefaultPresetImage {{\n\
                  dsp_version: {dsp_version},\n\
-                 params: DSP_{dsp_version}_PARAMS,\n\
-                 bypass: DSP_{dsp_version}_BYPASS,\n\
+                 words: {words},\n\
+                 runs: &{runs:?},\n\
+                 bypass: &{bypass:?},\n\
              }};\n\n"
         ));
     }
@@ -147,13 +136,26 @@ fn write_default_preset_images(out_dir: &Path) {
         .expect("failed to write default_preset_generated.rs");
 }
 
+/// An image is mostly flat filters and unused taps. As runs it takes a tenth of the space.
+fn runs_of(params: &[u8]) -> Vec<(u16, u32)> {
+    let (words, rest) = params.as_chunks::<4>();
+    assert!(rest.is_empty(), "the values are whole words");
+    let mut runs: Vec<(u16, u32)> = Vec::new();
+    for (at, word) in (0u16..).zip(words.iter().copied().map(u32::from_le_bytes)) {
+        if runs.last().is_none_or(|&(_, last)| last != word) {
+            runs.push((at, word));
+        }
+    }
+    runs
+}
+
 fn parse_default_preset_xml(path: &Path) -> (Vec<u8>, Vec<u8>) {
     let content = fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     let lines: Vec<&str> = content.lines().collect();
     let mut params: Vec<u8> = Vec::new();
-    let mut fir_status: HashMap<String, u32> = HashMap::new();
     let mut bypass_records = Vec::new();
+    let mut coefficients: Vec<(u16, Vec<u32>)> = Vec::new();
     let mut dirac_defaults: Option<DiracDefaults> = None;
 
     enum Block {
@@ -165,7 +167,6 @@ fn parse_default_preset_xml(path: &Path) -> (Vec<u8>, Vec<u8>) {
         },
         Fir {
             addr: u16,
-            channel: String,
             words: Vec<u32>,
         },
     }
@@ -224,7 +225,7 @@ fn parse_default_preset_xml(path: &Path) -> (Vec<u8>, Vec<u8>) {
                             path.display()
                         )
                     });
-                    write_words_le(&mut params, *addr, &filter_words, path);
+                    coefficients.push((*addr, filter_words));
                     bypass_records.push(BypassRecord {
                         type_byte: bypass_type_byte(type_name),
                         addr: *addr,
@@ -235,29 +236,14 @@ fn parse_default_preset_xml(path: &Path) -> (Vec<u8>, Vec<u8>) {
                 line_idx += 1;
                 continue;
             }
-            Some(Block::Fir {
-                addr,
-                channel,
-                words,
-            }) => {
+            Some(Block::Fir { addr, words }) => {
                 if let Some(hex) = extract_tag_text(line, "subpara") {
                     words.extend(parse_hex_csv(hex));
                     line_idx += 1;
                     continue;
                 }
                 if line.starts_with("</fir>") {
-                    write_words_le(&mut params, *addr, words, path);
-                    let status_key = format!("FIR_{}_0_status", channel);
-                    let bypassed = fir_status
-                        .get(&status_key)
-                        .copied()
-                        .map(|value| value == 3)
-                        .unwrap_or(false);
-                    bypass_records.push(BypassRecord {
-                        type_byte: 0x04,
-                        addr: *addr,
-                        bypassed,
-                    });
+                    coefficients.push((*addr, std::mem::take(words)));
                     current_block = None;
                 }
                 line_idx += 1;
@@ -270,15 +256,10 @@ fn parse_default_preset_xml(path: &Path) -> (Vec<u8>, Vec<u8>) {
             let idx = extract_attr(line, "idx")
                 .and_then(|value| value.parse::<u16>().ok())
                 .unwrap_or_else(|| panic!("item idx missing in {}", path.display()));
-            let name = extract_attr(line, "name").unwrap_or_default();
             let hex = extract_tag_text(line, "item").unwrap_or_else(|| {
                 panic!("item payload missing for idx {idx} in {}", path.display())
             });
-            let value = parse_hex_u32(hex, path);
-            write_words_le(&mut params, idx, &[value], path);
-            if name.starts_with("FIR_") && name.ends_with("_status") {
-                fir_status.insert(name, value);
-            }
+            write_words_le(&mut params, idx, &[parse_hex_u32(hex, path)], path);
             line_idx += 1;
             continue;
         }
@@ -303,11 +284,8 @@ fn parse_default_preset_xml(path: &Path) -> (Vec<u8>, Vec<u8>) {
             let addr = extract_attr(line, "idx")
                 .and_then(|value| value.parse::<u16>().ok())
                 .unwrap_or_else(|| panic!("fir idx missing in {}", path.display()));
-            let channel = extract_attr(line, "chn")
-                .unwrap_or_else(|| panic!("fir channel missing in {}", path.display()));
             current_block = Some(Block::Fir {
                 addr,
-                channel,
                 words: Vec::new(),
             });
             line_idx += 1;
@@ -317,6 +295,9 @@ fn parse_default_preset_xml(path: &Path) -> (Vec<u8>, Vec<u8>) {
         line_idx += 1;
     }
 
+    for (addr, words) in &coefficients {
+        write_words_le(&mut params, *addr, words, path);
+    }
     if let Some(dirac) = &dirac_defaults {
         append_dirac_defaults(&mut params, dirac, path);
     }

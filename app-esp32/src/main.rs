@@ -8,6 +8,8 @@
 
 use esp_idf_svc::sys;
 use log::{error, info, warn};
+use minidsp_protocol::preset_care::PresetCare;
+use minidsp_protocol::programs::BridgeProgram;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,28 +30,62 @@ const HALT_DUMP_AFTER_MS: u32 = 2_000;
 
 /// Longer than a snapshot restore that has to wait for the MiniDSP once.
 const RESTART_WAIT: Duration = Duration::from_secs(180);
-const WIFI_RETRY: Duration = Duration::from_secs(5 * 60);
+const LAST_ANSWER_TIME: Duration = Duration::from_secs(1);
+const NETWORK_RETRY: Duration = Duration::from_secs(5 * 60);
+const NVS_RETRY: Duration = Duration::from_secs(10);
+const USB_OPEN_FAILURES_BEFORE_RESTART: u32 = 4;
 
-static RUNTIME: OnceLock<(http::SharedDeviceState, usb_audio::SharedAudioState)> = OnceLock::new();
+static RUNTIME: OnceLock<(
+    http::SharedDeviceState,
+    usb_audio::SharedAudioState,
+    ezbeq::SharedEzBeqState,
+)> = OnceLock::new();
 static USB_HOST_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn usb_host_started() -> bool {
     USB_HOST_STARTED.load(Ordering::Acquire)
 }
 
+static MAIN_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+
+pub(crate) fn wake_main_loop() {
+    if let Some(main) = MAIN_THREAD.get() {
+        main.unpark();
+    }
+}
+
+pub(crate) fn is_playing() -> bool {
+    RUNTIME
+        .get()
+        .is_some_and(|(_, audio, _)| audio.is_playing())
+}
+
+pub(crate) fn wait_until_silent() {
+    while is_playing() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub(crate) fn restart_when_idle() -> ! {
     let deadline = Instant::now() + RESTART_WAIT;
     let mut device = None;
     http::finish_requests(deadline);
-    if let Some((devices, audio)) = RUNTIME.get() {
+    if let Some((devices, audio, _)) = RUNTIME.get() {
         while audio.is_playing() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
         device = http::get_device(devices);
     }
     let _operation = device.as_ref().and_then(|dev| {
-        dev.begin_operation_with_wait(deadline.saturating_duration_since(Instant::now()))
+        dev.begin_operation_after_programs(deadline.saturating_duration_since(Instant::now()))
     });
+    if let Some(dev) = &device {
+        psram::external(|| dev.save_changed_presets());
+    }
+    if let Some((_, _, beq)) = RUNTIME.get() {
+        psram::external(|| ezbeq::save_films(beq));
+    }
+    std::thread::sleep(LAST_ANSWER_TIME);
     unsafe { sys::esp_restart() };
 }
 
@@ -60,31 +96,42 @@ fn uptime_secs() -> u32 {
 fn current_stall() -> Option<(&'static str, u32)> {
     let now = uptime_secs();
     let cleanup_since = USB_CLEANUP_SINCE.load(Ordering::Relaxed);
-    if cleanup_since != 0 && now - cleanup_since > USB_CLEANUP_STALL_SECS {
-        return Some(("USB cleanup", now - cleanup_since));
+    let cleanup_secs = now.saturating_sub(cleanup_since);
+    if cleanup_since != 0 && cleanup_secs > USB_CLEANUP_STALL_SECS {
+        return Some(("USB cleanup", cleanup_secs));
     }
-    // A halt can hang on any task that holds the bus lock, not only in the
-    // main loop's cleanup: an HTTP handler stuck there takes the server down.
-    if let Some(started) = usb_hid::halt_started_ms() {
-        let now_ms = (unsafe { sys::esp_timer_get_time() } / 1000) as u32;
-        let secs = now_ms.wrapping_sub(started) / 1000;
+    // Either can hang on any task, not only in the main loop's cleanup: an
+    // HTTP handler stuck in a halt takes the server down, and a playback
+    // stuck in one keeps the board busy.
+    for (what, started) in pending_usb_calls() {
+        let secs = started.map_or(0, ms_since) / 1000;
         if secs > USB_CLEANUP_STALL_SECS {
-            return Some(("a USB endpoint halt", secs));
+            return Some((what, secs));
         }
     }
-    let alive = MAIN_LOOP_ALIVE.load(Ordering::Relaxed);
-    (now - alive > MAIN_LOOP_STALL_SECS).then_some(("the main loop", now - alive))
+    let secs = now.saturating_sub(MAIN_LOOP_ALIVE.load(Ordering::Relaxed));
+    (secs > MAIN_LOOP_STALL_SECS).then_some(("the main loop", secs))
 }
 
-/// Log the controller registers once per endpoint halt that outlives a healthy one.
-fn dump_pending_halt(dumped: &mut u32) {
-    let Some(started) = usb_hid::halt_started_ms() else {
-        return;
-    };
-    let now_ms = (unsafe { sys::esp_timer_get_time() } / 1000) as u32;
-    if started != *dumped && now_ms.wrapping_sub(started) >= HALT_DUMP_AFTER_MS {
-        *dumped = started;
-        usb_dwc::log_controller_state("halt pending");
+fn pending_usb_calls() -> [(&'static str, Option<u32>); 2] {
+    [
+        ("a USB endpoint halt", usb_hid::halt_started_ms()),
+        ("closing USB audio", usb_audio::teardown_started_ms()),
+    ]
+}
+
+fn ms_since(started: u32) -> u32 {
+    ((unsafe { sys::esp_timer_get_time() } / 1000) as u32).wrapping_sub(started)
+}
+
+/// Log the controller registers once per USB call that outlives a healthy one.
+fn dump_pending_halt(dumped: &mut [u32; 2]) {
+    for ((what, started), dumped) in pending_usb_calls().into_iter().zip(dumped) {
+        let Some(started) = started else { continue };
+        if started != *dumped && ms_since(started) >= HALT_DUMP_AFTER_MS {
+            *dumped = started;
+            usb_dwc::log_controller_state(&format!("{what} pending"));
+        }
     }
 }
 
@@ -97,7 +144,7 @@ fn start_stall_supervisor() -> std::io::Result<()> {
         .name("stall_sup".into())
         .stack_size(4 * 1024)
         .spawn(|| {
-            let mut halt_dumped = 0;
+            let mut halt_dumped = [0; 2];
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 dump_pending_halt(&mut halt_dumped);
@@ -115,21 +162,29 @@ mod auth;
 mod device;
 mod diagnostics;
 mod ezbeq;
+mod fir;
 mod http;
+mod known_presets;
 mod led;
+mod operation;
 mod ota;
 mod playback_cleanup;
+mod preset_care;
+mod preset_watch;
 mod psram;
+mod restores;
 mod resume;
 mod service_input;
 mod settings;
 mod snapshot;
 mod storage;
+mod tcp_bridge;
 mod threads;
 mod updater;
 mod usb_audio;
 mod usb_dwc;
 mod usb_hid;
+mod usb_schedule;
 mod wifi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,12 +221,8 @@ fn main() {
     // Initialize ring buffer logger (before EspLogger so we capture everything)
     diagnostics::init_logger();
 
-    match led::start_global_controller() {
-        Ok(controller) => {
-            controller.set_mode(led::LedMode::Booting);
-            controller.set_device_ready(false);
-        }
-        Err(e) => warn!("LED init failed: {e}"),
+    if let Err(e) = led::start() {
+        warn!("LED thread not started: {e}");
     }
 
     let reset_reason = unsafe { sys::esp_reset_reason() };
@@ -234,14 +285,12 @@ fn main() {
     let audio_state = usb_audio::AudioState::new();
 
     // Shared ezBEQ slot state (initialized when device is probed, used in STA mode only)
-    let beq_state: ezbeq::SharedEzBeqState = Arc::new(Mutex::new(
-        ezbeq::EzBeqState::new(2, 4), // Default 2-in/4-out, updated on device probe
-    ));
+    let beq_state: ezbeq::SharedEzBeqState = Arc::new(Mutex::new(ezbeq::EzBeqState::new()));
 
-    let _ = RUNTIME.set((device_state.clone(), audio_state.clone()));
+    let _ = RUNTIME.set((device_state.clone(), audio_state.clone(), beq_state.clone()));
     let setup_ap = wifi_handle.as_ref().is_some_and(|h| !h.is_sta);
     let retry_from_setup_ap = setup_ap && wifi::has_saved_credentials(&nvs);
-    let wifi_failed = wifi_handle.is_none();
+    let mut network_failed = wifi_handle.is_none();
 
     // HTTP server, before USB init: phone captive portal detection has
     // a ~5s timeout, and USB discovery can block far longer.
@@ -272,7 +321,10 @@ fn main() {
                 Box::leak(Box::new(server));
                 ota::mark_http_ready();
             }
-            Err(e) => error!("HTTP server failed: {e}"),
+            Err(e) => {
+                error!("HTTP server failed: {e}");
+                network_failed = true;
+            }
         }
     }
 
@@ -289,6 +341,10 @@ fn main() {
     // USB Host HID initialization (sets up host library + background threads)
     diagnostics::log_internal_heap("after HTTP");
     info!("USB Host HID setup");
+    MAIN_LOOP_ALIVE.store(uptime_secs(), Ordering::Relaxed);
+    if let Err(e) = start_stall_supervisor() {
+        error!("failed to spawn the stall supervisor: {e}");
+    }
     let bus = match usb_hid::UsbHidBus::init() {
         Ok(bus) => {
             USB_HOST_STARTED.store(true, Ordering::Release);
@@ -302,6 +358,7 @@ fn main() {
     };
     // Wait for MiniDSP device (up to 30s)
     let mut usb_state = UsbState::Absent;
+    let mut care = PresetCare::default();
     if bus.is_some() {
         // Register the UAC2 client before the first HID attach/probe pass so
         // a MiniDSP already present at boot still delivers the audio connect
@@ -310,12 +367,16 @@ fn main() {
     }
     if let Some(ref bus) = bus {
         usb_hid::register_global_bus(bus.clone());
-        match discover_and_activate_device(bus, Duration::from_secs(30))
-            .and_then(|state| recover_interrupted_stream(bus, state, &nvs))
-        {
-            Ok(state) => {
+        match attach_device(
+            bus,
+            Duration::from_secs(30),
+            &device_state,
+            &beq_state,
+            &nvs,
+            &mut care,
+        ) {
+            Ok(()) => {
                 usb_state = UsbState::ProtocolReady;
-                on_device_activated(state, &device_state, &beq_state, &nvs);
                 ensure_audio_driver_installed(&audio_state);
                 audio_state.resume_opening("initial HID attach complete");
                 led::set_device_ready(true);
@@ -347,9 +408,9 @@ fn main() {
         let tcp_audio = audio_state.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("tcp_brg".into())
-            .stack_size(16384)
+            .stack_size(8 * 1024)
             .spawn(move || {
-                tcp_bridge(tcp_state, tcp_audio);
+                psram::external(|| run_tcp_bridge(tcp_state, tcp_audio));
             })
         {
             error!("failed to spawn TCP bridge: {e}");
@@ -386,32 +447,42 @@ fn main() {
     auth::recovery_ready();
     // Main loop: diagnostics tick + USB device detection/reconnection
     let mut usb_backoff = Duration::from_secs(5);
+    let mut usb_open_failures = 0;
+    let mut scanned_attach = bus.as_ref().map_or(0, |bus| bus.attach_generation());
+    let mut device_worked = device_state.lock().unwrap().is_some();
     let mut next_diagnostics = Instant::now();
     let mut next_usb_scan = Instant::now();
     let mut setup_ap_idle_since = Instant::now();
     let mut audio_close_pending = false;
     let mut audio_closed_with_hid = false;
-    MAIN_LOOP_ALIVE.store(uptime_secs(), Ordering::Relaxed);
-    if let Err(e) = start_stall_supervisor() {
-        error!("failed to spawn the stall supervisor: {e}");
-    }
+    let mut next_nvs_save = Instant::now();
+    let _ = MAIN_THREAD.set(std::thread::current());
     loop {
         MAIN_LOOP_ALIVE.store(uptime_secs(), Ordering::Relaxed);
         auth::maintenance();
-        usb_audio::persist_stream_flag(&nvs);
+        if Instant::now() >= next_nvs_save {
+            let saved = usb_audio::persist_stream_flag(&nvs) & restores::save(&nvs);
+            if !saved {
+                next_nvs_save = Instant::now() + NVS_RETRY;
+            }
+        }
+        #[cfg(any(esp_idf_comp_mdns_enabled, esp_idf_comp_espressif__mdns_enabled))]
+        if let Some(mdns) = mdns.as_mut() {
+            mdns.advertise(&device_state);
+        }
         if Instant::now() >= next_diagnostics {
             diagnostics::tick();
             next_diagnostics = Instant::now() + Duration::from_secs(5);
         }
 
-        if wifi_failed && uptime_secs() >= WIFI_RETRY.as_secs() as u32 {
-            warn!("WiFi did not start; restarting to try again");
+        if network_failed && uptime_secs() >= NETWORK_RETRY.as_secs() as u32 {
+            warn!("WiFi or the web server did not start; restarting to try again");
             restart_when_idle();
         }
         if retry_from_setup_ap {
             if wifi::softap_station_count() > 0 {
                 setup_ap_idle_since = Instant::now();
-            } else if setup_ap_idle_since.elapsed() >= WIFI_RETRY {
+            } else if setup_ap_idle_since.elapsed() >= NETWORK_RETRY {
                 info!("WiFi: nobody on the setup AP; restarting to retry the saved network");
                 restart_when_idle();
             }
@@ -438,6 +509,10 @@ fn main() {
                 USB_CLEANUP_SINCE.store(uptime_secs().max(1), Ordering::Relaxed);
                 bus.cleanup_after_expected_disconnect("main loop device loss");
                 USB_CLEANUP_SINCE.store(0, Ordering::Relaxed);
+                if let Some(dev) = http::get_device(&device_state) {
+                    let _operation = dev.begin_operation_after_programs(http::OPERATION_WAIT);
+                    psram::external(|| dev.save_changed_presets());
+                }
                 *device_state.lock().unwrap() = None;
                 // Until here a request could still find the device and resume.
                 audio_state.pause_opening("HID session lost");
@@ -448,57 +523,76 @@ fn main() {
 
             if !audio_state.is_playing() {
                 if let Some(dev) = http::get_device(&device_state) {
-                    psram::external(|| dev.poll_active_preset());
+                    psram::external(|| {
+                        dev.poll_active_preset();
+                        preset_care::look_after(&mut care, &dev);
+                        if dev.save_changed_presets_when_due() || dev.has_replaced_presets() {
+                            ezbeq::show_known_presets(&beq_state, &dev);
+                        }
+                    });
                 }
+                psram::external(|| ezbeq::save_films(&beq_state));
             }
 
             // Scan if we don't have a working device (regardless of is_connected,
             // since non-MiniDSP devices can set the flag)
-            if device_state.lock().unwrap().is_none() && Instant::now() >= next_usb_scan {
+            let new_attach = bus.attach_generation() != scanned_attach;
+            if device_state.lock().unwrap().is_none()
+                && (new_attach || Instant::now() >= next_usb_scan)
+            {
+                scanned_attach = bus.attach_generation();
+                if new_attach {
+                    usb_backoff = Duration::from_secs(5);
+                }
                 log_usb_state_transition(&mut usb_state, UsbState::Absent, "device missing");
                 info!("USB: scanning for device (timeout: {usb_backoff:?})");
                 let scan_started = Instant::now();
-                // The device state lives as long as the connection; keep it,
-                // and the NVS shadow load's temporaries, out of internal RAM.
-                match psram::external(|| {
-                    discover_and_activate_device(bus, usb_backoff)
-                        .and_then(|state| recover_interrupted_stream(bus, state, &nvs))
-                }) {
-                    Ok(state) => {
+                let attached =
+                    attach_device(bus, usb_backoff, &device_state, &beq_state, &nvs, &mut care);
+                match attached {
+                    Ok(()) => {
                         usb_backoff = Duration::from_secs(5);
+                        usb_open_failures = 0;
+                        device_worked = true;
                         next_usb_scan = Instant::now();
                         usb_state = UsbState::ProtocolReady;
-                        psram::external(|| {
-                            on_device_activated(state, &device_state, &beq_state, &nvs)
-                        });
                         ensure_audio_driver_installed(&audio_state);
                         audio_state.resume_opening("HID protocol ready");
                         audio_close_pending = false;
                         if std::mem::take(&mut audio_closed_with_hid) {
                             audio_state.reopen_last_known("HID protocol ready");
                         }
-                        #[cfg(any(
-                            esp_idf_comp_mdns_enabled,
-                            esp_idf_comp_espressif__mdns_enabled
-                        ))]
-                        if let Some(mdns) = mdns.as_mut() {
-                            mdns.advertise(&device_state);
-                        }
                         led::set_device_ready(true);
                     }
-                    Err(_) => {
+                    Err(err) => {
                         // No device found within timeout — back off
                         audio_state.pause_opening("HID scan failed");
                         led::set_device_ready(false);
                         let retry_wait = usb_backoff.saturating_sub(scan_started.elapsed());
                         next_usb_scan = Instant::now() + retry_wait;
                         usb_backoff = (usb_backoff * 2).min(Duration::from_secs(60));
+                        let found_nothing = matches!(err, usb_hid::UsbHidError::DeviceNotFound);
+                        if matches!(err, usb_hid::UsbHidError::Init(_))
+                            || found_nothing && bus.has_present_device().unwrap_or(false)
+                        {
+                            usb_open_failures += 1;
+                            warn!("USB: can't open the MiniDSP ({usb_open_failures}): {err}");
+                        } else {
+                            usb_open_failures = 0;
+                        }
+                        if matches!(err, usb_hid::UsbHidError::Unreadable) {
+                            warn!("USB: {err}");
+                        }
+                        if device_worked && usb_open_failures >= USB_OPEN_FAILURES_BEFORE_RESTART {
+                            error!("USB: restarting the board to open the MiniDSP again");
+                            restart_when_idle();
+                        }
                     }
                 }
             }
         }
 
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::park_timeout(Duration::from_millis(250));
     }
 }
 
@@ -508,7 +602,7 @@ fn ensure_audio_driver_installed(audio_state: &usb_audio::SharedAudioState) {
     }
 }
 
-fn probe_error_is_root_port_recoverable(err: &usb_hid::UsbHidError) -> bool {
+fn open_error_is_root_port_recoverable(err: &usb_hid::UsbHidError) -> bool {
     match err {
         usb_hid::UsbHidError::Timeout | usb_hid::UsbHidError::Transfer(_) => true,
         usb_hid::UsbHidError::Init(message) => {
@@ -523,18 +617,23 @@ fn probe_error_is_root_port_recoverable(err: &usb_hid::UsbHidError) -> bool {
 /// clears that, so reboot it before publishing it or opening audio.
 fn recover_interrupted_stream(
     bus: &Arc<usb_hid::UsbHidBus>,
-    state: device::DeviceState,
+    state: Arc<device::DeviceState>,
     nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition,
-) -> Result<device::DeviceState, usb_hid::UsbHidError> {
+) -> Result<Arc<device::DeviceState>, usb_hid::UsbHidError> {
     if !usb_audio::stream_was_interrupted() {
         return Ok(state);
     }
+    const MOST_ATTEMPTS: u32 = 3;
+    static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
     warn!("USB audio: the previous run reset mid-stream; rebooting the MiniDSP to clear a silent output");
-    if let Err(e) = state.reboot_device() {
-        warn!("USB audio: MiniDSP reboot after an interrupted stream failed: {e}");
-        return Ok(state);
+    let rebooted = state.reboot_device();
+    if rebooted.is_ok() || ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1 >= MOST_ATTEMPTS {
+        usb_audio::clear_interrupted_stream(nvs);
     }
-    usb_audio::clear_interrupted_stream(nvs);
+    if let Err(e) = rebooted {
+        warn!("USB audio: MiniDSP reboot after an interrupted stream failed: {e}");
+        return state.assert_connection_current().map(|()| state);
+    }
     drop(state);
     // Let the reboot's disconnect land before looking for the device again.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -544,54 +643,78 @@ fn recover_interrupted_stream(
     discover_and_activate_device(bus, Duration::from_secs(60))
 }
 
+/// Nobody changes a preset before it is known that all are in order.
+fn attach_device(
+    bus: &Arc<usb_hid::UsbHidBus>,
+    timeout: Duration,
+    device_state: &http::SharedDeviceState,
+    beq_state: &ezbeq::SharedEzBeqState,
+    nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition,
+    care: &mut PresetCare,
+) -> Result<(), usb_hid::UsbHidError> {
+    psram::external(|| {
+        let state = discover_and_activate_device(bus, timeout)
+            .and_then(|state| recover_interrupted_stream(bus, state, nvs))?;
+        restores::load_once(nvs);
+        state.apply_pending_restore();
+        let operation = state.try_begin_operation();
+        activate_device(&state, device_state, beq_state, nvs)?;
+        if operation.is_some() && preset_care::is_due(care, &state) {
+            preset_care::check(care, &state);
+        }
+        Ok(())
+    })
+}
+
 fn discover_and_activate_device(
     bus: &Arc<usb_hid::UsbHidBus>,
     timeout: Duration,
-) -> Result<device::DeviceState, usb_hid::UsbHidError> {
-    const ATTACH_SETTLE: Duration = Duration::from_secs(10);
-
+) -> Result<Arc<device::DeviceState>, usb_hid::UsbHidError> {
     info!("USB state: waiting for HID attach");
-    bus.wait_for_device(timeout)?;
-    info!("USB state: HID session ready");
-    if let Some(age) = bus.last_attach_age() {
-        if age < ATTACH_SETTLE {
-            let wait = ATTACH_SETTLE - age;
-            info!("USB state: waiting {wait:?} for device firmware warmup after attach");
-            auth::responsive_sleep(wait);
+    match open_and_probe(bus, timeout) {
+        Err(usb_hid::UsbHidError::Unreadable) => {
+            bus.expect_device_start();
+            bus.recycle_root_port("unreadable device")?;
+            open_and_probe(bus, timeout)
         }
-    }
-
-    match probe_device_with_retries(bus.clone(), Duration::from_secs(20)) {
-        Ok(state) => Ok(state),
         Err(err)
-            if probe_error_is_root_port_recoverable(&err)
+            if open_error_is_root_port_recoverable(&err)
                 && bus.has_present_device().unwrap_or(false) =>
         {
-            warn!(
-                "USB state: probe failed while a device is still present ({err}); recycling root port"
-            );
-            bus.recycle_root_port("probe recovery")?;
+            warn!("USB state: {err} with a device still present; recycling root port");
+            bus.recycle_root_port("open recovery")?;
             info!("USB state: waiting for HID attach after root-port recycle");
-            bus.wait_for_device(timeout)?;
-            if let Some(age) = bus.last_attach_age() {
-                if age < ATTACH_SETTLE {
-                    let wait = ATTACH_SETTLE - age;
-                    info!(
-                        "USB state: waiting {wait:?} for device firmware warmup after root-port recycle"
-                    );
-                    auth::responsive_sleep(wait);
-                }
-            }
-            probe_device_with_retries(bus.clone(), Duration::from_secs(20))
+            open_and_probe(bus, timeout)
         }
-        Err(err) => Err(err),
+        result => result,
     }
+}
+
+fn open_and_probe(
+    bus: &Arc<usb_hid::UsbHidBus>,
+    timeout: Duration,
+) -> Result<Arc<device::DeviceState>, usb_hid::UsbHidError> {
+    bus.wait_for_device(timeout)?;
+    info!("USB state: HID session ready");
+    if usb_hid::restart_is_due() {
+        bus.restart_device()?;
+        return Err(usb_hid::UsbHidError::Disconnected);
+    }
+    let result = probe_device_with_retries(bus.clone(), Duration::from_secs(20));
+    let start = bus.device_started_at().filter(|_| result.is_ok());
+    if let Some(start) = start {
+        device::unfinished().note_start_at(start);
+    }
+    if result.is_ok() || !device::unfinished().is_updating(Instant::now()) {
+        bus.note_probe(result.as_ref().map(|_| ()));
+    }
+    result
 }
 
 fn probe_device_with_retries(
     bus: Arc<usb_hid::UsbHidBus>,
     warmup_window: Duration,
-) -> Result<device::DeviceState, usb_hid::UsbHidError> {
+) -> Result<Arc<device::DeviceState>, usb_hid::UsbHidError> {
     const PROBE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
     const RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -635,7 +758,7 @@ fn probe_device_with_retries(
             Err(err) => return Err(err),
         };
 
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || usb_hid::restart_is_due() {
             break err;
         }
         if !(bus.is_connected() || bus.has_present_device().unwrap_or(false)) {
@@ -647,12 +770,14 @@ fn probe_device_with_retries(
     Err(final_err)
 }
 
-fn on_device_activated(
-    state: device::DeviceState,
+/// The settings stay locked until the device can be found, so whoever changes them
+/// next applies them to it.
+fn activate_device(
+    state: &Arc<device::DeviceState>,
     device_state: &http::SharedDeviceState,
     beq_state: &ezbeq::SharedEzBeqState,
     nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition,
-) {
+) -> Result<(), usb_hid::UsbHidError> {
     info!(
         "device: {} (hw_id={}, dsp={})",
         state.product_name(),
@@ -660,29 +785,18 @@ fn on_device_activated(
         state.dsp_version()
     );
 
-    if let Some(table) = state.profile().dsp_table {
-        let inputs = table.inputs.len() as u8;
-        let outputs = table.outputs.len() as u8;
-        beq_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .device_connected(state.serial(), inputs, outputs);
-    }
-
-    // Restore any persisted PEQ shadow from NVS before publishing the device
-    // into shared state, so the first /devices/0/config read after a reboot
-    // reflects the last committed biquads (saved at /config POST and
-    // measurement-mode commit boundaries).
-    state.load_peq_shadow_from_nvs(nvs);
+    state.load_known_presets(nvs);
+    ezbeq::device_connected(beq_state, state);
 
     let settings = settings::SETTINGS
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     if let Err(err) = state.enforce_volume_settings(*settings) {
         error!("cannot enforce maximum volume on connected device: {err}");
-        return;
+        return Err(err);
     }
-    *device_state.lock().unwrap() = Some(Arc::new(state));
+    *device_state.lock().unwrap() = Some(state.clone());
+    Ok(())
 }
 
 fn log_usb_state_transition(current: &mut UsbState, next: UsbState, reason: &str) {
@@ -696,6 +810,7 @@ fn log_usb_state_transition(current: &mut UsbState, next: UsbState, reason: &str
 struct Mdns {
     mdns: esp_idf_svc::mdns::EspMdns,
     hostname: String,
+    advertised_at: Instant,
 }
 
 #[cfg(any(esp_idf_comp_mdns_enabled, esp_idf_comp_espressif__mdns_enabled))]
@@ -705,6 +820,7 @@ impl Mdns {
             Ok(mdns) => Some(Self {
                 mdns,
                 hostname: String::new(),
+                advertised_at: Instant::now(),
             }),
             Err(e) => {
                 warn!("mDNS init failed: {e}");
@@ -714,32 +830,36 @@ impl Mdns {
     }
 
     fn advertise(&mut self, device_state: &http::SharedDeviceState) {
-        let (hostname, txt_records) = match http::get_device(device_state) {
-            Some(dev) => {
-                let serial = dev.serial();
-                let txt = vec![
-                    ("hw_id", dev.hw_id().hw_id.to_string()),
-                    ("dsp_version", dev.dsp_version().to_string()),
-                    ("serial", serial.to_string()),
-                    ("product", dev.product_name().to_string()),
-                ];
-                (format!("minidsp-{serial}"), txt)
-            }
-            None if self.hostname.is_empty() => ("minidsp".to_string(), vec![]),
+        const ANNOUNCED_AFTER: Duration = Duration::from_secs(6);
+        let device = http::get_device(device_state);
+        let hostname = match &device {
+            Some(dev) => format!("minidsp-{}", dev.serial()),
+            None if self.hostname.is_empty() => "minidsp".to_string(),
             None => return,
         };
         if hostname == self.hostname {
             return;
         }
-        if let Err(e) = self.mdns.set_hostname(&hostname) {
-            warn!("mDNS set_hostname failed: {e}");
-            return;
-        }
         if !self.hostname.is_empty() {
+            if self.advertised_at.elapsed() < ANNOUNCED_AFTER {
+                return;
+            }
             if let Err(e) = self.mdns.remove_service("_minidsp", "_tcp") {
                 warn!("mDNS remove_service failed: {e}");
             }
         }
+        if let Err(e) = self.mdns.set_hostname(&hostname) {
+            warn!("mDNS set_hostname failed: {e}");
+            return;
+        }
+        let txt_records = device.map_or(vec![], |dev| {
+            vec![
+                ("hw_id", dev.hw_id().hw_id.to_string()),
+                ("dsp_version", dev.dsp_version().to_string()),
+                ("serial", dev.serial().to_string()),
+                ("product", dev.product_name().to_string()),
+            ]
+        });
         let txt: Vec<(&str, &str)> = txt_records.iter().map(|(k, v)| (*k, v.as_str())).collect();
         match self.mdns.add_service(
             Some(&format!("{hostname}-http")),
@@ -752,138 +872,86 @@ impl Mdns {
             Err(e) => warn!("mDNS add_service failed: {e}"),
         }
         self.hostname = hostname;
+        self.advertised_at = Instant::now();
     }
 }
 
-/// TCP bridge server on port 5333 — Device Console compatibility.
-/// Accepts one connection at a time, forwards length-prefixed frames to/from the device.
-/// Wire format: client sends [len][payload][checksum], server responds [len][payload] (no checksum).
-fn tcp_bridge(state: http::SharedDeviceState, audio_state: usb_audio::SharedAudioState) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
+fn run_tcp_bridge(state: http::SharedDeviceState, audio_state: usb_audio::SharedAudioState) {
     const ERROR_REPLY: [u8; 1] = [minidsp_protocol::commands::RESP_ERROR];
 
+    let answer = |program: &mut BridgeProgram, payload: &[u8]| {
+        if audio_state.is_playing() {
+            warn!("TCP bridge: rejecting command during playback");
+            return ERROR_REPLY.to_vec();
+        }
+        let Some(dev) = http::get_device(&state) else {
+            warn!("TCP bridge: no device connected");
+            return ERROR_REPLY.to_vec();
+        };
+        http::tcp_bridge_command_with_audio_coordination(
+            &state,
+            &audio_state,
+            &dev,
+            program,
+            payload,
+        )
+        .unwrap_or_else(|err| {
+            warn!("TCP bridge: device error: {err}");
+            ERROR_REPLY.to_vec()
+        })
+    };
     // The optional password has no TCP equivalent, so the bridge stops
-    // listening while one is set and the listener polls to notice changes.
+    // listening while one is set.
     loop {
         while auth::protected() {
             std::thread::sleep(Duration::from_millis(250));
         }
-        let listener = match TcpListener::bind("0.0.0.0:5333") {
-            Ok(l) => l,
+        let listener = std::net::TcpListener::bind("0.0.0.0:5333").and_then(|listener| {
+            listener.set_nonblocking(true)?;
+            Ok(listener)
+        });
+        match listener {
+            Ok(listener) => {
+                info!("TCP bridge listening on port 5333");
+                tcp_bridge::serve(
+                    &listener,
+                    auth::protected,
+                    configure_bridge_client,
+                    answer,
+                    |program| http::end_bridge_session(&state, program),
+                );
+                info!("TCP bridge: stopped while password protection is on");
+            }
             Err(e) => {
-                log::error!("TCP bridge: failed to bind port 5333: {e}");
+                error!("TCP bridge: failed to bind port 5333: {e}");
                 std::thread::sleep(Duration::from_secs(5));
-                continue;
             }
+        }
+    }
+}
+
+fn configure_bridge_client(stream: &std::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    let _ = stream.set_nodelay(true);
+    for (level, option, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 10),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+    ] {
+        let value: libc::c_int = value;
+        let result = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                level,
+                option,
+                (&raw const value).cast(),
+                core::mem::size_of_val(&value) as libc::socklen_t,
+            )
         };
-        log::info!("TCP bridge listening on port 5333");
-
-        let _ = listener.set_nonblocking(true);
-        loop {
-            if auth::protected() {
-                log::info!("TCP bridge: stopped while password protection is on");
-                break;
-            }
-            let mut stream = match listener.accept() {
-                Ok((s, _)) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                Err(e) => {
-                    log::warn!("TCP bridge: accept error: {e}");
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-            };
-            use std::os::fd::AsRawFd;
-            auth::tcp_connected(stream.as_raw_fd());
-            let _ = stream.set_nonblocking(false);
-            log::info!("TCP bridge: client connected from {:?}", stream.peer_addr());
-
-            // Timeouts drop a client that went away or stopped reading; the
-            // bridge serves only one.
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-            // Persistent read buffer for TCP stream reassembly (handles zero-padding from WI-DG)
-            let mut read_buf = Vec::with_capacity(256);
-            let mut tmp = [0u8; 128];
-
-            loop {
-                if auth::protected() {
-                    break;
-                }
-                // Try to decode a frame from buffered data first
-                let decoded = minidsp_protocol::packet::decode_tcp_frame(&read_buf);
-                if let minidsp_protocol::packet::TcpDecode::Discard(count) = decoded {
-                    read_buf.drain(..count);
-                    continue;
-                }
-                if let minidsp_protocol::packet::TcpDecode::Frame(payload, consumed) = decoded {
-                    read_buf.drain(..consumed);
-
-                    if audio_state.is_playing() {
-                        log::warn!("TCP bridge: rejecting command during playback");
-                        if stream.write_all(&ERROR_REPLY).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    // Forward to device
-                    let dev = match http::get_device(&state) {
-                        Some(d) => d,
-                        None => {
-                            log::warn!("TCP bridge: no device connected");
-                            // Keep the connection, the device may reconnect.
-                            if stream.write_all(&ERROR_REPLY).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-                    let response = http::tcp_bridge_command_with_audio_coordination(
-                        &state,
-                        &audio_state,
-                        &dev,
-                        &payload,
-                    );
-
-                    match response {
-                        Ok(resp_frame) => {
-                            if stream.write_all(&resp_frame).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            log::warn!("TCP bridge: device error: {e}");
-                            if stream.write_all(&ERROR_REPLY).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                // Need more data — read from socket
-                match stream.read(&mut tmp) {
-                    Ok(0) => break, // Client disconnected
-                    Ok(n) => {
-                        read_buf.extend_from_slice(&tmp[..n]);
-                        // Cap buffer to prevent OOM on malformed/malicious input
-                        if read_buf.len() > 1024 {
-                            log::warn!("TCP bridge: oversized buffer, dropping connection");
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            auth::tcp_disconnected();
-            log::info!("TCP bridge: client disconnected");
+        if result != 0 {
+            warn!("TCP bridge: cannot set socket option {option}");
         }
     }
 }

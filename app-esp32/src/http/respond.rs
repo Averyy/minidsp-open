@@ -55,9 +55,10 @@ pub(crate) fn usb_status(err: &UsbHidError) -> u16 {
     match err {
         _ if is_device_busy_error(err) => 409,
         UsbHidError::Conflict(_) => 409,
+        UsbHidError::OutOfRange(_) => 400,
         UsbHidError::Protocol(message) if message.contains("unsupported") => 501,
         UsbHidError::Timeout => 504,
-        UsbHidError::Disconnected | UsbHidError::DeviceNotFound => 503,
+        UsbHidError::Disconnected | UsbHidError::DeviceNotFound | UsbHidError::Transfer(_) => 503,
         _ => 500,
     }
 }

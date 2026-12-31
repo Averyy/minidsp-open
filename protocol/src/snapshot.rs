@@ -1,28 +1,58 @@
 //! Device snapshots (backup and restore): the JSON both builds read and write,
 //! its validation, and the ordered writes a restore makes.
 
+use crate::biquad;
 use crate::default_preset::{DefaultPresetImage, default_preset_image_for_dsp};
 use crate::device::DeviceProfile;
-use crate::device::dsp::{FirFilter, InputChannel, OutputChannel};
+use crate::device::dsp::{BIQUAD_WORDS, DspTable, FirFilter};
 use crate::dialect::ValueFormat;
-use crate::source::Source;
-use crate::status::DeviceConfig;
+use crate::harmful::{self, MIN_FIR_TAPS, loadable_fir};
+use crate::source::{NOT_INSTALLED, Source};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const FORMAT_VERSION: u32 = 1;
 /// The token a preset carries after a reset to the default image.
 pub const RECOVERY_MODIFICATION_TOKEN: [u8; 4] = [0xFE, 0xEF, 0x8F, 0xCF];
+/// The same after Device Console's "Initialize All Presets to Default".
+const DEVICE_CONSOLE_RESET_TOKEN: [u8; 4] = [0xFE, 0xED, 0xBE, 0xAF];
+/// The token of a preset while the default image is being written to it. Found
+/// later, it means that the reset broke off.
+pub const UNFINISHED_RESET_TOKEN: [u8; 4] = [0xFE, 0xEF, 0x8F, 0xC0];
+/// The same while the first preset is being copied to it.
+pub const UNFINISHED_COPY_TOKEN: [u8; 4] = [0xFE, 0xEF, 0x8F, 0xC1];
+/// The same while a program writes it as a whole. Only that program knows what it
+/// was to hold.
+pub const UNFINISHED_SAVE_TOKEN: [u8; 4] = [0xFE, 0xEF, 0x8F, 0xC2];
+/// The token of a preset that stays written only in part until someone saves, restores
+/// or resets it.
+pub const PARTLY_WRITTEN_TOKEN: [u8; 4] = [0xFE, 0xEF, 0x8F, 0xC3];
 
-const CROSSOVER_FILTERS: u16 = 4;
-const BIQUAD_WORDS: u16 = 5;
-const BASS_MANAGEMENT_NOTE: &str = "Bass management settings are not part of snapshots.";
+/// Whether a preset with this token may be written only in part.
+pub fn is_unfinished(token: [u8; 4]) -> bool {
+    needs_mending(token) || token == PARTLY_WRITTEN_TOKEN
+}
+
+/// Whether something can still be done about a preset with this token.
+pub fn needs_mending(token: [u8; 4]) -> bool {
+    [
+        UNFINISHED_RESET_TOKEN,
+        UNFINISHED_COPY_TOKEN,
+        UNFINISHED_SAVE_TOKEN,
+    ]
+    .contains(&token)
+}
+
+/// Whether a preset with this token was reset to the default image.
+pub fn is_reset_token(token: [u8; 4]) -> bool {
+    [RECOVERY_MODIFICATION_TOKEN, DEVICE_CONSOLE_RESET_TOKEN].contains(&token)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CachedPeqShadow {
@@ -93,6 +123,31 @@ pub struct SnapshotMasterState {
     pub dirac: Option<bool>,
 }
 
+/// What a device is set to once its presets are written. The rest is left as it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MasterSettings {
+    pub preset: u8,
+    pub mute: bool,
+    pub source: Option<u8>,
+    pub volume: Option<f32>,
+    pub dirac: Option<bool>,
+}
+
+impl MasterSettings {
+    pub fn of(
+        profile: &DeviceProfile,
+        master: &SnapshotMasterState,
+    ) -> Result<Self, SnapshotError> {
+        Ok(Self {
+            preset: master.active_preset,
+            mute: master.mute,
+            source: source_index(profile, &master.source)?,
+            volume: Some(master.volume),
+            dirac: master.dirac,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PresetSnapshot {
@@ -108,14 +163,14 @@ pub struct PresetSnapshot {
     pub fir_blocks: Vec<SnapshotFirBlock>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotFirBlock {
     pub data_start: u16,
     pub coefficients: Vec<f32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SnapshotProvenance {
     ControllerShadow,
@@ -132,11 +187,13 @@ pub struct SnapshotCompleteness {
     pub issues: Vec<String>,
 }
 
-/// Why a snapshot is refused. Both are the client's error.
+/// Why a snapshot or a copy is refused, before anything is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotError {
     Incomplete,
     Invalid(String),
+    /// Not all settings of the preset to copy are known.
+    UnknownPreset(u8),
 }
 
 impl fmt::Display for SnapshotError {
@@ -144,6 +201,10 @@ impl fmt::Display for SnapshotError {
         match self {
             Self::Incomplete => f.write_str("refusing to import an incomplete snapshot"),
             Self::Invalid(message) => f.write_str(message),
+            Self::UnknownPreset(preset) => write!(
+                f,
+                "preset {preset} can't be copied, because not all of its settings are known"
+            ),
         }
     }
 }
@@ -159,14 +220,13 @@ impl DeviceSnapshot {
     /// issues are added to them.
     #[allow(clippy::too_many_arguments)]
     pub fn assemble(
-        profile: &DeviceProfile,
         tool: SnapshotTool,
         device: SnapshotDevice,
         transport: SnapshotTransport,
         master: SnapshotMasterState,
         presets: Vec<PresetSnapshot>,
         master_issues: Vec<String>,
-        mut notes: Vec<String>,
+        notes: Vec<String>,
     ) -> Self {
         let mut issues = master_issues;
         for preset in &presets {
@@ -177,12 +237,6 @@ impl DeviceSnapshot {
                     .iter()
                     .map(|issue| format!("preset {}: {issue}", preset.slot)),
             );
-        }
-        if profile
-            .dsp_table
-            .is_some_and(|table| table.bass_management.is_some())
-        {
-            notes.push(BASS_MANAGEMENT_NOTE.into());
         }
         Self {
             format_version: FORMAT_VERSION,
@@ -206,6 +260,32 @@ impl DeviceSnapshot {
 
     pub fn preset_by_slot(&self, slot: u8) -> Option<&PresetSnapshot> {
         self.presets.iter().find(|preset| preset.slot == slot)
+    }
+
+    /// What to write so that every other preset becomes the same as the active one.
+    pub fn copies_of_active_preset(
+        self,
+    ) -> Result<(Vec<PresetSnapshot>, MasterSettings), SnapshotError> {
+        let active = self.master.active_preset;
+        let mut presets = self.presets.into_iter();
+        let copied = presets
+            .find(|preset| preset.slot == active && preset.complete)
+            .ok_or(SnapshotError::UnknownPreset(active))?;
+        drop(presets);
+        let others = (0..self.device.preset_count).filter(|&slot| slot != active);
+        let copies = others.map(|slot| PresetSnapshot {
+            slot,
+            token: None,
+            ..copied.clone()
+        });
+        let settings = MasterSettings {
+            preset: active,
+            mute: self.master.mute,
+            source: None,
+            volume: None,
+            dirac: None,
+        };
+        Ok((copies.collect(), settings))
     }
 
     pub fn semantically_matches(&self, other: &Self) -> Result<(), Vec<String>> {
@@ -334,9 +414,9 @@ pub struct SnapshotAddresses {
     pub selector: BTreeSet<u16>,
     /// The members of `selector` that hold 0 or 1.
     pub polarity: BTreeSet<u16>,
-    /// The members of `scalar` that hold a sample count, not a float.
-    pub delays: BTreeSet<u16>,
     pub fir: Vec<FirFilter>,
+    /// The members of the sets above that belong to bass management.
+    pub bass_management: BTreeSet<u16>,
 }
 
 impl SnapshotAddresses {
@@ -349,11 +429,35 @@ impl SnapshotAddresses {
     }
 }
 
-fn crossover_bases(output: &OutputChannel) -> impl Iterator<Item = u16> {
-    output
-        .crossover
-        .into_iter()
-        .flat_map(|crossover| [crossover.lpf_addr, crossover.hpf_addr])
+/// These addresses in order. `collect` would sort them in a 4 KB buffer on the
+/// stack, too much for the main task of an ESP32.
+pub(crate) fn in_order(addresses: impl IntoIterator<Item = u16>) -> BTreeSet<u16> {
+    let mut ordered = BTreeSet::new();
+    ordered.extend(addresses);
+    ordered
+}
+
+fn bass_management_addresses(table: &DspTable) -> BTreeSet<u16> {
+    if table.output_mixer.is_none() {
+        return BTreeSet::new();
+    }
+    let levels = table
+        .inputs
+        .iter()
+        .flat_map(|input| [input.mute, input.gain]);
+    let routes = table
+        .routes()
+        .flat_map(|route| [Some(route.status), route.gain, route.polarity]);
+    let groups = table
+        .outputs
+        .iter()
+        .flat_map(|output| output.crossover.iter().skip(2));
+    in_order(
+        levels
+            .chain(routes)
+            .flatten()
+            .chain(groups.flat_map(|group| group.biquads())),
+    )
 }
 
 pub fn snapshot_addresses(profile: &DeviceProfile) -> SnapshotAddresses {
@@ -365,85 +469,47 @@ pub fn snapshot_addresses(profile: &DeviceProfile) -> SnapshotAddresses {
         addresses.selector.extend(input.mute);
         addresses.scalar.extend(input.gain);
         addresses.polarity.extend(input.polarity);
-        addresses.peq.extend(input.peq.iter().map(|band| band.addr));
         addresses.fir.extend(input.fir);
     }
     for output in table.outputs {
         addresses.selector.insert(output.mute);
         addresses.scalar.insert(output.gain);
-        addresses.delays.extend(output.delay);
+        addresses.scalar.extend(output.delay);
         addresses.polarity.extend(output.polarity);
-        addresses
-            .peq
-            .extend(output.peq.iter().map(|band| band.addr));
         addresses.fir.extend(output.fir);
-        for base in crossover_bases(output) {
-            addresses
-                .peq
-                .extend((0..CROSSOVER_FILTERS).map(|index| base + index * BIQUAD_WORDS));
-        }
         if let Some(comp) = output.compressor {
             addresses.selector.insert(comp.bypass);
-            addresses.scalar.extend([
-                comp.threshold,
-                comp.gain,
-                comp.ratio,
-                comp.knee,
-                comp.attack,
-                comp.release,
-            ]);
+            addresses.scalar.extend(comp.values());
         }
     }
-    let routing = table.routing;
-    for offset in 0..u16::from(routing.rows) * u16::from(routing.cols) {
-        addresses.selector.insert(routing.status_base + offset);
-        addresses.scalar.insert(routing.gain_base + offset);
-        if let Some(base) = routing.polarity_base {
-            addresses.polarity.insert(base + offset);
-        }
+    for route in table.routes() {
+        addresses.selector.insert(route.status);
+        addresses.scalar.extend(route.gain);
+        addresses.polarity.extend(route.polarity);
     }
+    addresses.peq.extend(table.biquads());
+    addresses.bass_management = bass_management_addresses(table);
     addresses.selector.extend(&addresses.polarity);
-    addresses.scalar.extend(&addresses.delays);
     for fir in &addresses.fir {
         addresses.selector.extend([fir.bypass, fir.taps_count]);
     }
     addresses
 }
 
-/// Selector words a `/config` read doesn't report, so a capture has to read
-/// them itself: channel polarity and input FIR state.
-pub fn selectors_missing_from_config(profile: &DeviceProfile) -> Vec<(String, u16)> {
-    let mut words = Vec::new();
-    let Some(table) = profile.dsp_table else {
-        return words;
-    };
-    for (index, input) in table.inputs.iter().enumerate() {
-        if let Some(addr) = input.polarity {
-            words.push((format!("inputs.{index}.invert"), addr));
-        }
-        if let Some(fir) = input.fir {
-            words.push((format!("inputs.{index}.fir.bypass"), fir.bypass));
-            words.push((format!("inputs.{index}.fir.active_taps"), fir.taps_count));
-        }
-    }
-    for (index, output) in table.outputs.iter().enumerate() {
-        if let Some(addr) = output.polarity {
-            words.push((format!("outputs.{index}.invert"), addr));
-        }
-    }
-    words
-}
-
 /// What is wrong with a preset's values; empty means a restore accepts them.
+/// Values at `may_lack` can be missing.
 fn payload_issues(
+    profile: &DeviceProfile,
     addresses: &SnapshotAddresses,
+    may_lack: &BTreeSet<u16>,
     shadow: &PresetShadowState,
     fir_blocks: &[SnapshotFirBlock],
 ) -> Vec<String> {
     let mut issues = Vec::new();
     let mut coverage = |kind: &str, wanted: &BTreeSet<u16>, held: Vec<u16>| {
-        let held: BTreeSet<u16> = held.into_iter().collect();
-        let missing: Vec<u16> = wanted.difference(&held).copied().collect();
+        let held = in_order(held);
+        let missing = wanted.difference(&held).copied();
+        let missing: Vec<u16> = missing.filter(|addr| !may_lack.contains(addr)).collect();
         let unknown: Vec<u16> = held.difference(wanted).copied().collect();
         if !missing.is_empty() {
             issues.push(format!("missing {kind} values at {missing:?}"));
@@ -468,15 +534,20 @@ fn payload_issues(
         shadow.selector.keys().copied().collect(),
     );
 
-    if shadow
+    let filters = shadow
         .peq
-        .values()
-        .any(|entry| entry.coeffs.iter().any(|value| !value.is_finite()))
-        || shadow.scalar.iter().any(|(addr, raw)| {
-            !addresses.delays.contains(addr) && !f32::from_bits(*raw).is_finite()
-        })
-    {
-        issues.push("non-finite DSP value".into());
+        .iter()
+        .filter_map(|(addr, entry)| Some((biquad::refusal(&entry.coeffs)?, *addr)));
+    let values = shadow.scalar.iter().filter_map(|(addr, &raw)| {
+        let reason = harmful::refused_value(profile, *addr, f32::from_bits(raw))?;
+        Some((reason, *addr))
+    });
+    let mut refused: BTreeMap<&str, BTreeSet<u16>> = BTreeMap::new();
+    for (reason, addr) in filters.chain(values) {
+        refused.entry(reason).or_default().insert(addr);
+    }
+    for (reason, held) in refused {
+        issues.push(format!("{reason}, at {held:?}"));
     }
     for addr in &addresses.selector {
         let Some(&value) = shadow.selector.get(addr) else {
@@ -564,14 +635,8 @@ impl PresetSource {
     pub fn from_live(
         profile: &DeviceProfile,
         shadow: PresetShadowState,
-        mut readback_issues: Vec<String>,
+        readback_issues: Vec<String>,
     ) -> Self {
-        if profile.has_unreliable_selector_readback {
-            readback_issues.push(
-                "live readback is not authoritative on this device family without prior shadow truth"
-                    .into(),
-            );
-        }
         Self::build(
             profile,
             shadow,
@@ -617,7 +682,14 @@ impl PresetSource {
                 });
             }
         }
-        issues.extend(payload_issues(&addresses, &shadow, &fir_blocks));
+        let none = BTreeSet::new();
+        issues.extend(payload_issues(
+            profile,
+            &addresses,
+            &none,
+            &shadow,
+            &fir_blocks,
+        ));
         Self {
             shadow: Some(shadow),
             fir_blocks,
@@ -628,8 +700,12 @@ impl PresetSource {
 
     pub fn into_preset(self, slot: u8, token: Option<[u8; 4]>) -> PresetSnapshot {
         let mut issues = Vec::new();
-        if token.is_none() {
-            issues.push("missing modification token".to_string());
+        match token {
+            None => issues.push("missing modification token".to_string()),
+            Some(token) if is_unfinished(token) => {
+                issues.push("it is only partly written".to_string());
+            }
+            Some(_) => {}
         }
         issues.extend(self.issues);
         PresetSnapshot {
@@ -647,187 +723,102 @@ impl PresetSource {
     }
 }
 
-/// The values of a `/config` read as shadow state. Channel polarity and input
-/// FIR state aren't in it: see [`selectors_missing_from_config`].
-pub fn shadow_from_device_config(
-    profile: &DeviceProfile,
-    config: &DeviceConfig,
-) -> PresetShadowState {
-    let mut shadow = PresetShadowState::default();
-    let Some(table) = profile.dsp_table else {
-        return shadow;
-    };
-    let routing = table.routing;
-    let float = profile.dialect.value_format == ValueFormat::Float32;
-
-    for input_cfg in &config.inputs {
-        let Some(input): Option<&InputChannel> = table.inputs.get(usize::from(input_cfg.index))
-        else {
-            continue;
-        };
-        if let (Some(addr), Some(gain)) = (input.gain, input_cfg.gain) {
-            shadow.scalar.insert(addr, gain.to_bits());
-        }
-        if let (Some(addr), Some(mute)) = (input.mute, input_cfg.mute) {
-            shadow.selector.insert(addr, if mute { 1 } else { 2 });
-        }
-        for band in &input_cfg.peq {
-            if let Some(def) = input.peq.get(usize::from(band.index)) {
-                shadow.peq.insert(
-                    def.addr,
-                    CachedPeqShadow {
-                        coeffs: band.coeff.to_array(),
-                        bypass: band.bypass,
-                    },
-                );
-            }
-        }
-        for route in &input_cfg.routing {
-            let cell =
-                u16::from(input_cfg.index) * u16::from(routing.cols) + u16::from(route.output);
-            let status = match (route.enabled, float) {
-                (true, true) => 2,
-                (true, false) | (false, true) => 1,
-                (false, false) => 0,
-            };
-            shadow.selector.insert(routing.status_base + cell, status);
-            shadow
-                .scalar
-                .insert(routing.gain_base + cell, route.gain_db.to_bits());
-            if let (Some(base), Some(inverted)) = (routing.polarity_base, route.polarity_inverted) {
-                shadow.selector.insert(base + cell, u16::from(inverted));
-            }
-        }
-    }
-
-    for output_cfg in &config.outputs {
-        let Some(output) = table.outputs.get(usize::from(output_cfg.index)) else {
-            continue;
-        };
-        shadow
-            .selector
-            .insert(output.mute, if output_cfg.mute { 1 } else { 2 });
-        shadow.scalar.insert(output.gain, output_cfg.gain.to_bits());
-        if let Some(addr) = output.delay {
-            shadow
-                .scalar
-                .insert(addr, profile.delay_ms_to_samples(output_cfg.delay));
-        }
-        for band in &output_cfg.peq {
-            if let Some(def) = output.peq.get(usize::from(band.index)) {
-                shadow.peq.insert(
-                    def.addr,
-                    CachedPeqShadow {
-                        coeffs: band.coeff.to_array(),
-                        bypass: band.bypass,
-                    },
-                );
-            }
-        }
-        for group in &output_cfg.crossover {
-            let Some(crossover) = output.crossover else {
-                continue;
-            };
-            let base = match group.index {
-                0 => crossover.lpf_addr,
-                1 => crossover.hpf_addr,
-                _ => continue,
-            };
-            for filter in &group.filters {
-                shadow.peq.insert(
-                    base + u16::from(filter.index) * BIQUAD_WORDS,
-                    CachedPeqShadow {
-                        coeffs: filter.coeff.to_array(),
-                        bypass: group.bypass,
-                    },
-                );
-            }
-        }
-        if let (Some(fir), Some(state)) = (output.fir, &output_cfg.fir) {
-            shadow
-                .selector
-                .insert(fir.bypass, if state.bypass { 3 } else { 2 });
-            shadow.selector.insert(fir.taps_count, state.active_taps);
-        }
-        if let (Some(comp), Some(state)) = (output.compressor, &output_cfg.compressor) {
-            shadow
-                .selector
-                .insert(comp.bypass, if state.bypass { 3 } else { 2 });
-            for (addr, value) in [
-                (comp.threshold, state.threshold),
-                (comp.gain, state.gain),
-                (comp.ratio, state.ratio),
-                (comp.knee, state.knee),
-                (comp.attack, state.attack),
-                (comp.release, state.release),
-            ] {
-                shadow.scalar.insert(addr, value.to_bits());
-            }
-        }
-    }
-    shadow
-}
-
-fn default_param_word(image: &DefaultPresetImage, addr: u16) -> Option<u32> {
-    let offset = usize::from(addr) * 4;
-    let bytes: [u8; 4] = image.params.get(offset..offset + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
 /// What the bundled default preset image holds, FIR blocks included.
 pub fn default_preset_shadow(
     profile: &DeviceProfile,
     image: &DefaultPresetImage,
 ) -> PresetShadowState {
+    let switches = bypass_switches(image.bypass);
+    contents_of(
+        profile,
+        |addr| image.word(addr),
+        |addr| switches.get(&addr).copied(),
+    )
+}
+
+/// The bypass switches of filters, from the records a preset has them in.
+pub(crate) fn bypass_switches(records: &[u8]) -> HashMap<u16, bool> {
+    let records = records.as_chunks().0.iter();
+    records
+        .map(|&[kind, hi, lo]| (u16::from_be_bytes([hi, lo]), kind & 0x80 != 0))
+        .collect()
+}
+
+/// The settings in a preset as a device stores it, FIR blocks included: `word`
+/// gives its words as little-endian numbers, `bypassed` its bypass switches.
+pub(crate) fn contents_of(
+    profile: &DeviceProfile,
+    word: impl Fn(u16) -> Option<u32>,
+    bypassed: impl Fn(u16) -> Option<bool>,
+) -> PresetShadowState {
     let mut shadow = PresetShadowState::default();
     let addresses = snapshot_addresses(profile);
-    let bypassed: HashMap<u16, bool> = image
-        .bypass
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|chunk| {
-            (
-                u16::from_be_bytes([chunk[1], chunk[2]]),
-                chunk[0] & 0x80 != 0,
-            )
-        })
-        .collect();
-
+    let floats = |first: u16, count: u16| -> Option<Vec<f32>> {
+        let words = (first..first + count).map(&word);
+        words.map(|word| word.map(f32::from_bits)).collect()
+    };
     for &addr in &addresses.peq {
-        let words: Option<Vec<u32>> = (0..BIQUAD_WORDS)
-            .map(|index| default_param_word(image, addr + index))
-            .collect();
-        if let Some(words) = words {
-            shadow.peq.insert(
-                addr,
-                CachedPeqShadow {
-                    coeffs: core::array::from_fn(|index| f32::from_bits(words[index])),
-                    bypass: bypassed.get(&addr).copied().unwrap_or(false),
-                },
-            );
+        let coeffs = floats(addr, BIQUAD_WORDS).and_then(|words| words.try_into().ok());
+        if let Some(coeffs) = coeffs {
+            let bypass = bypassed(addr).unwrap_or(false);
+            shadow.peq.insert(addr, CachedPeqShadow { coeffs, bypass });
         }
     }
     for &addr in &addresses.selector {
-        if let Some(value) = default_param_word(image, addr) {
+        if let Some(value) = word(addr) {
             shadow.selector.insert(addr, value as u16);
         }
     }
     for &addr in &addresses.scalar {
-        if let Some(value) = default_param_word(image, addr) {
+        if let Some(value) = word(addr) {
             shadow.scalar.insert(addr, value);
         }
     }
     for fir in &addresses.fir {
         let taps = shadow.selector.get(&fir.taps_count).copied().unwrap_or(0);
-        let coefficients: Option<Vec<f32>> = (0..taps)
-            .map(|offset| default_param_word(image, fir.data_start + offset).map(f32::from_bits))
-            .collect();
-        if let Some(coefficients) = coefficients.filter(|list| !list.is_empty()) {
+        if let Some(coefficients) = floats(fir.data_start, taps).filter(|list| !list.is_empty()) {
             shadow.fir_blocks.insert(fir.data_start, coefficients);
         }
     }
     shadow
+}
+
+pub fn default_presets(
+    profile: &DeviceProfile,
+    tokens: &HashMap<u8, [u8; 4]>,
+) -> HashMap<u8, PresetShadowState> {
+    let reset: Vec<u8> = tokens
+        .iter()
+        .filter(|&(&slot, &token)| slot < profile.presets && is_reset_token(token))
+        .map(|(&slot, _)| slot)
+        .collect();
+    let image = default_preset_image_for_dsp(profile.dsp_version).filter(|_| !reset.is_empty());
+    let Some(image) = image else {
+        return HashMap::new();
+    };
+    let contents = default_preset_shadow(profile, image);
+    reset
+        .into_iter()
+        .map(|slot| (slot, contents.clone()))
+        .collect()
+}
+
+pub fn restored_token(
+    profile: &DeviceProfile,
+    preset: &PresetSnapshot,
+) -> Result<Option<[u8; 4]>, SnapshotError> {
+    let Some(token) = preset.token.as_deref().map(parse_hex_token).transpose()? else {
+        return Ok(None);
+    };
+    if is_unfinished(token) {
+        return Ok(None);
+    }
+    if !is_reset_token(token) {
+        return Ok(Some(token));
+    }
+    let default = PresetSource::from_default_image(profile);
+    let unchanged = preset.shadow == default.shadow && preset.fir_blocks == default.fir_blocks;
+    Ok(unchanged.then_some(token))
 }
 
 /// The unit a restore is about to write to.
@@ -838,19 +829,25 @@ pub struct TargetDevice {
     pub dsp_version: u8,
 }
 
-/// The device's index for a snapshot's source name.
-pub fn source_index(profile: &DeviceProfile, name: &str) -> Result<u8, SnapshotError> {
+/// The device's index for a snapshot's source name, `None` on a model without
+/// sources to choose from.
+pub fn source_index(profile: &DeviceProfile, name: &str) -> Result<Option<u8>, SnapshotError> {
+    if name == NOT_INSTALLED || profile.sources.count() == 0 {
+        return Ok(None);
+    }
     let source = Source::from_str_pascal(name)
         .or_else(|| Source::from_str_lowercase(name))
         .ok_or_else(|| invalid(format!("unknown snapshot source '{name}'")))?;
-    profile.sources.index_for_source(source).ok_or_else(|| {
+    let index = profile.sources.index_for_source(source).ok_or_else(|| {
         invalid(format!(
             "snapshot source '{name}' is not available on this device"
         ))
-    })
+    })?;
+    Ok(Some(index))
 }
 
-/// Everything that must hold before a restore writes anything.
+/// Everything that must hold before a restore writes anything. Bass management
+/// can be missing: version 0.2 left it out and called its backups complete.
 pub fn validate(
     profile: &DeviceProfile,
     target: &TargetDevice,
@@ -915,8 +912,16 @@ pub fn validate(
             .shadow
             .as_ref()
             .ok_or_else(|| invalid("missing snapshot shadow"))?;
-        if let Some(issue) = payload_issues(&addresses, shadow, &preset.fir_blocks).first() {
-            return Err(invalid(format!("preset {slot}: {issue}")));
+        let may_lack = &addresses.bass_management;
+        let issues = payload_issues(profile, &addresses, may_lack, shadow, &preset.fir_blocks);
+        if let Some(issue) = issues.first() {
+            let from_xml = SnapshotProvenance::TokenMatchedOfficialXml;
+            let hint = if preset.provenance.contains(&from_xml) {
+                ". Version 0.2 left out crossover filters it read from Device Console's files, so make a new backup"
+            } else {
+                ""
+            };
+            return Err(invalid(format!("preset {slot}: {issue}{hint}")));
         }
     }
     Ok(())
@@ -949,10 +954,6 @@ pub enum RestoreOp<'a> {
         fir: FirFilter,
         coeffs: &'a [f32],
     },
-    /// Set a FIR's tap count to zero.
-    FirClear {
-        addr: u16,
-    },
     /// FIR or compressor bypass.
     StatusBypass {
         addr: u16,
@@ -964,8 +965,6 @@ pub enum RestoreOp<'a> {
         value: f32,
     },
     Route {
-        input: u8,
-        output: u8,
         addr: u16,
         enabled: bool,
     },
@@ -976,69 +975,45 @@ pub enum RestoreOp<'a> {
 }
 
 impl RestoreOp<'_> {
-    /// The words a float32 device can be asked for to check this write, as
-    /// (address, count). Filter bypass can't be read, and FIR coefficients are
-    /// not compared, only the tap count.
-    pub fn readback(&self) -> Option<(u16, u8)> {
-        match *self {
-            Self::Gain { addr, .. }
-            | Self::Delay { addr, .. }
-            | Self::Polarity { addr, .. }
-            | Self::FirClear { addr }
-            | Self::StatusBypass { addr, .. }
-            | Self::Param { addr, .. }
-            | Self::Route { addr, .. }
-            | Self::Mute { addr, .. } => Some((addr, 1)),
-            Self::Biquad { addr, .. } => Some((addr, BIQUAD_WORDS as u8)),
-            Self::FirLoad { fir, .. } => Some((fir.taps_count, 1)),
-            Self::FilterBypass { .. } => None,
-        }
-    }
-
-    /// Whether the words named by [`Self::readback`] show this write.
-    pub fn matches(&self, words: &[u32]) -> bool {
-        let Some(&word) = words.first() else {
-            return false;
-        };
-        match *self {
-            Self::Gain { db, .. } => word == db.to_bits(),
-            Self::Param { value, .. } => word == value.to_bits(),
-            Self::Delay { samples, .. } => word == samples,
-            Self::Polarity { inverted, .. } => word == u32::from(inverted),
-            Self::Biquad { coeffs, .. } => {
-                words.len() >= coeffs.len()
-                    && coeffs
-                        .iter()
-                        .zip(words)
-                        .all(|(value, &raw)| approx_equal(*value, f32::from_bits(raw), 1e-6))
+    /// Whether `preset` already holds what this writes.
+    fn is_done_in(&self, preset: &PresetShadowState) -> bool {
+        let scalar = |addr: &u16| preset.scalar.get(addr).copied();
+        let selector = |addr: &u16| preset.selector.get(addr).copied();
+        let filter = |addr: &u16| preset.peq.get(addr);
+        match self {
+            Self::Gain { addr, db } => scalar(addr) == Some(db.to_bits()),
+            Self::Param { addr, value } => scalar(addr) == Some(value.to_bits()),
+            Self::Delay { addr, samples } => scalar(addr) == Some(*samples),
+            Self::Biquad { addr, coeffs } => filter(addr).is_some_and(|is| is.coeffs == *coeffs),
+            Self::FilterBypass { addr, bypass } => {
+                filter(addr).is_some_and(|is| is.bypass == *bypass)
             }
-            Self::FirLoad { coeffs, .. } => word as usize == coeffs.len(),
-            Self::FirClear { .. } => word == 0,
-            Self::StatusBypass { bypass, .. } => {
-                if bypass {
-                    matches!(word, 1 | 3)
-                } else {
-                    word == 2
-                }
+            Self::FirLoad { fir, coeffs } => {
+                let coeffs = loadable_fir(coeffs);
+                let block = preset.fir_blocks.get(&fir.data_start);
+                selector(&fir.taps_count) == Some(coeffs.len() as u16)
+                    && block.is_some_and(|block| block[..] == coeffs[..])
             }
-            // A route that is off can read 1 like one that is on.
-            Self::Route { enabled, .. } => {
-                if enabled {
-                    word != 0
-                } else {
-                    word != 2
-                }
+            Self::StatusBypass { addr, bypass } => {
+                selector(addr).is_some_and(|word| (word != 2) == *bypass)
             }
-            Self::Mute { muted, .. } => word == if muted { 1 } else { 2 },
-            Self::FilterBypass { .. } => true,
+            Self::Polarity { addr, inverted } => selector(addr) == Some(u16::from(*inverted)),
+            Self::Route { addr, enabled } => selector(addr) == Some(1 + u16::from(*enabled)),
+            Self::Mute { addr, muted } => selector(addr) == Some(2 - u16::from(*muted)),
         }
     }
 }
 
 /// The writes that make the active preset equal `preset`, in order. Levels,
 /// delays, polarity and filters come first, then routes, and channel mutes
-/// last. `preset` must have passed [`validate`]; values it lacks are skipped.
-pub fn restore_plan<'a>(profile: &DeviceProfile, preset: &'a PresetSnapshot) -> Vec<RestoreOp<'a>> {
+/// last. `preset` must have passed [`validate`]; values it lacks are skipped,
+/// and so is what the device has already `stored`. The preset must be loaded
+/// afterwards: what plays can differ from what is stored.
+pub fn restore_plan<'a>(
+    profile: &DeviceProfile,
+    preset: &'a PresetSnapshot,
+    stored: Option<&PresetShadowState>,
+) -> Vec<RestoreOp<'a>> {
     let mut ops = Vec::new();
     let (Some(table), Some(shadow)) = (profile.dsp_table, preset.shadow.as_ref()) else {
         return ops;
@@ -1103,42 +1078,25 @@ pub fn restore_plan<'a>(profile: &DeviceProfile, preset: &'a PresetSnapshot) -> 
         ops.extend(biquad(band.addr));
         ops.extend(bypass(band.addr));
     }
-    for base in outputs.iter().flat_map(crossover_bases) {
-        ops.extend((0..CROSSOVER_FILTERS).filter_map(|index| biquad(base + index * BIQUAD_WORDS)));
-        ops.extend(bypass(base));
+    for group in outputs.iter().flat_map(|output| output.crossover) {
+        ops.extend(group.biquads().filter_map(biquad));
+        ops.extend(bypass(group.addr));
     }
-    for fir in inputs
-        .iter()
-        .filter_map(|input| input.fir)
-        .chain(outputs.iter().filter_map(|output| output.fir))
-    {
-        match selector(fir.taps_count) {
-            Some(0) => ops.push(RestoreOp::FirClear {
-                addr: fir.taps_count,
-            }),
-            Some(_) => ops.extend(
-                preset
-                    .fir_blocks
-                    .iter()
-                    .find(|block| block.data_start == fir.data_start)
-                    .map(|block| RestoreOp::FirLoad {
-                        fir,
-                        coeffs: &block.coefficients,
-                    }),
-            ),
-            None => {}
-        }
+    for fir in table.firs() {
+        let block = preset
+            .fir_blocks
+            .iter()
+            .find(|block| block.data_start == fir.data_start);
+        let coeffs = match (selector(fir.taps_count), block) {
+            (Some(0), _) => Some(&[][..]),
+            (Some(_), Some(block)) => Some(&block.coefficients[..]),
+            _ => None,
+        };
+        ops.extend(coeffs.map(|coeffs| RestoreOp::FirLoad { fir, coeffs }));
         ops.extend(status_bypass(fir.bypass));
     }
     for comp in outputs.iter().filter_map(|output| output.compressor) {
-        for addr in [
-            comp.threshold,
-            comp.gain,
-            comp.ratio,
-            comp.knee,
-            comp.attack,
-            comp.release,
-        ] {
+        for addr in comp.values() {
             ops.extend(scalar(addr).map(|raw| RestoreOp::Param {
                 addr,
                 value: f32::from_bits(raw),
@@ -1146,26 +1104,20 @@ pub fn restore_plan<'a>(profile: &DeviceProfile, preset: &'a PresetSnapshot) -> 
         }
         ops.extend(status_bypass(comp.bypass));
     }
-    let routing = table.routing;
-    for input in 0..routing.rows {
-        for output in 0..routing.cols {
-            let cell = u16::from(input) * u16::from(routing.cols) + u16::from(output);
-            let addr = routing.status_base + cell;
-            let route = selector(addr).map(|value| RestoreOp::Route {
-                input,
-                output,
-                addr,
-                enabled: value == 2,
-            });
-            let off = matches!(route, Some(RestoreOp::Route { enabled: false, .. }));
-            if off {
-                ops.extend(route.clone());
-            }
-            ops.extend(gain(routing.gain_base + cell));
-            ops.extend(routing.polarity_base.and_then(|base| polarity(base + cell)));
-            if !off {
-                ops.extend(route);
-            }
+    for route in table.routes() {
+        let addr = route.status;
+        let switch = selector(addr).map(|value| RestoreOp::Route {
+            addr,
+            enabled: value == 2,
+        });
+        let off = matches!(switch, Some(RestoreOp::Route { enabled: false, .. }));
+        if off {
+            ops.extend(switch.clone());
+        }
+        ops.extend(route.gain.and_then(gain));
+        ops.extend(route.polarity.and_then(polarity));
+        if !off {
+            ops.extend(switch);
         }
     }
     for addr in inputs
@@ -1178,7 +1130,33 @@ pub fn restore_plan<'a>(profile: &DeviceProfile, preset: &'a PresetSnapshot) -> 
             muted: value == 1,
         }));
     }
+    if let Some(stored) = stored {
+        ops.retain(|op| !op.is_done_in(stored));
+    }
     ops
+}
+
+/// What the active preset holds once [`restore_plan`] has been carried out.
+pub fn restored_shadow(
+    profile: &DeviceProfile,
+    preset: &PresetSnapshot,
+) -> Option<PresetShadowState> {
+    let mut shadow = preset.shadow.clone()?;
+    shadow.fir_blocks = preset
+        .fir_blocks
+        .iter()
+        .map(|block| (block.data_start, block.coefficients.clone()))
+        .collect();
+    for fir in profile.dsp_table.iter().flat_map(|table| table.firs()) {
+        if let Some(taps) = shadow.selector.get_mut(&fir.taps_count)
+            && usize::from(*taps) < MIN_FIR_TAPS
+        {
+            let block = shadow.fir_blocks.entry(fir.data_start).or_default();
+            *block = loadable_fir(block).into_owned();
+            *taps = block.len() as u16;
+        }
+    }
+    Some(shadow)
 }
 
 #[cfg(test)]
@@ -1198,6 +1176,7 @@ mod tests {
     #[test]
     fn a_preset_reset_to_defaults_exports_completely() {
         for (hw_id, dsp_version) in [
+            (10, 99),
             (10, 100),
             (10, 101),
             (14, 105),

@@ -1,14 +1,18 @@
 # ezBEQ Integration
 
+How ezBEQ and minidsp-open work together. Read this to configure ezBEQ for a
+model, or to work on the board's ezBEQ page, its catalogue or its updater.
+
 ezBEQ loads per-movie bass EQ: a user picks a title from a community catalogue,
 ezBEQ writes its filters into the MiniDSP's input PEQ, and clears them
-afterwards.
+afterwards. There are two setups:
 
-minidsp-open works with it in two ways. On a computer, the `minidsp` binary
-replaces minidsp-rs under an unchanged ezBEQ. On ESP32, the board serves the
-ezBEQ web page and does the backend work itself.
+- **On a computer**, the `minidsp` binary replaces minidsp-rs under an unchanged
+  ezBEQ.
+- **On the ESP32 board**, the board serves the ezBEQ web page and does the
+  backend work itself.
 
-Current status is in [PROGRESS.md](../PROGRESS.md), and what still needs
+What was tested is in [PROGRESS.md](../PROGRESS.md), and what still needs
 checking by hand is in the
 [manual hardware checks](ref-live-validation.md#manual-hardware-checks).
 
@@ -27,11 +31,11 @@ ezBEQ writes a temp file with one command per line and runs
 `minidsp -f <tempfile>`:
 
 ```
-input 0 peq 0 set -- 1.0003468 -1.9990215 0.9986773 -1.9990215 0.9990241
+input 0 peq 0 set -- 1.0003468 -1.9990215 0.9986773 1.9990215 -0.9990241
 input 0 peq 0 bypass off
-input 1 peq 0 set -- 1.0003468 -1.9990215 0.9986773 -1.9990215 0.9990241
+input 1 peq 0 set -- 1.0003468 -1.9990215 0.9986773 1.9990215 -0.9990241
 input 1 peq 0 bypass off
-input 0 peq 1 set -- 1.0124892 -1.9710445 0.9594107 -1.9710445 0.9718999
+input 0 peq 1 set -- 1.0124892 -1.9710445 0.9594107 1.9710445 -0.9718999
 input 0 peq 1 bypass off
 ...
 input 0 peq 7 bypass on
@@ -113,7 +117,38 @@ devices:
 A device entry takes either a `descriptor` like this or a `device_type`: `24HD`,
 `DDRC24`, `DDRC88`, `HTx`, `4x10`, `10x10`, `SHD` or `8x12CDSP`. With neither,
 ezBEQ uses the `24HD` layout. `SHD` uses the `DDRC24` layout. `sw_channels`
-picks the output channels that get the filters on `DDRC88` and `HTx`.
+picks the output channels that get the filters on `DDRC88`, and `channels` the
+channels on `HTx`. Which input of a Flex HT or HTx carries the LFE depends on the
+source: the usual order has it third over HDMI and fourth over USB. ezBEQ's default
+is the fourth (`channels: [3]`).
+
+### Models that need a `descriptor`
+
+ezBEQ calculates the filters, so a wrong `fs` gives wrong ones. Its own layouts
+don't fit these models, with minidsp-rs or minidsp-open:
+
+| Model | What it needs |
+|---|---|
+| 2x4 HD or Flex converted to 48 kHz | the layout above with `fs: 48000` |
+| SHD, SHD Studio, SHD Power | the layout below. Their DSP runs at 96 kHz, and ezBEQ's `SHD` type calculates for 48 kHz. |
+| Flex HT or HTx with DSP version 113 | the layout below with `fs: 48000` and the subwoofers' outputs as `channels`. This firmware has no input filters, and ezBEQ's `HTx` type chooses them because our version number is above 0.1.12. |
+| Flex Eight DL | the layout below with `fs: 48000` and outputs 0 to 7 |
+
+```yaml
+    descriptor:
+      name: SHD
+      fs: 96000
+      precision: float32
+      routes:
+      - name: output
+        biquads: 10
+        channels: [0, 1, 2, 3]
+        slots: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+```
+
+`minidsp probe` shows the DSP version. `precision: float32` makes ezBEQ use the
+catalogue's corrected filter values. A film takes up all filters of the channels
+listed here, so keep your own filters on other outputs.
 
 ## Desktop: drop-in replacement
 
@@ -146,9 +181,10 @@ repo commit differs from the deployed manifest's `catalogue_version` and
 variable set to `true`; a manual run always goes.
 
 The builder fails if the manifest files plus the manifest exceed **8,000,000
-bytes**, or the manifest itself exceeds 8192 bytes. The `storage` partition is
-`0x9E0000` bytes. The updater downloads only the files listed in
-`manifest.json`:
+bytes**, or the manifest itself exceeds 8192 bytes. The board keeps the bundle in
+its `storage` partition, `0x9E0000` bytes
+([partitions](ref-esp32-boot.md#partitions)). The updater downloads only the files
+listed in `manifest.json`:
 
 | File | Purpose |
 |------|---------|
@@ -169,7 +205,8 @@ as the last step.
 
 #### How an update is applied
 
-1. Fetch `version.txt`, and `manifest.json` if the version is newer.
+1. Fetch `version.txt`, and `manifest.json` only if that version calls for an
+   update. A bundle with an older build stamp never replaces a newer one.
 2. Delete leftover `.part` files. Skip files that already have the manifest's
    size and SHA-256.
 3. Plan by 4096-byte blocks, keeping 64 KiB free. When space permits, the data
@@ -184,9 +221,18 @@ as the last step.
    longer lists. Old UI assets stay until this point so the old page still loads.
 
 The board checks 30 s after the updater starts, then every 24 hours. After a
-failed check it retries after 5 minutes, doubling up to an hour. A missing
-catalogue entry or UI file also starts a check, at most once in 5 minutes.
-`/debug/updater` shows the state ([updater routes](ref-esp32-logging.md#updater-routes)).
+failed check it retries after 5 minutes, doubling up to an hour. It writes nothing
+while audio plays. A missing catalogue entry or UI file also starts a check, at
+most once in 5 minutes. Until the page is installed, the board answers UI requests
+with 503 and `"status":"initializing"`. `/debug/updater` shows the state
+([updater routes](ref-esp32-logging.md#updater-routes)).
+
+A release build always uses the GitHub Pages copy. To test another one, build with
+`tools/esp-cargo build --features dev-updater-override` and send its address to
+`POST /debug/updater`. The address is kept in NVS until it's cleared, and a build
+without the feature ignores it. `tools/flash-esp32-with-site.sh` does this with a
+temporary local site. If you skip its build or flash step, the firmware on the
+board must already have the feature.
 
 #### catalogue.bin
 
@@ -208,9 +254,39 @@ and its authored coefficients otherwise. A missing or invalid profile fails the
 build unless `--allow-authored-fallback` is given. Entries that can't be
 represented are skipped with a warning, and more than 1% of them fails the build.
 
-The firmware checks the catalogue's rate against the DSP's rate before it changes
-preset or writes, so a 48 kHz device can't load this 96 kHz catalogue. Optimised
-entries also need a float32 DSP.
+### Which channels get the filters
+
+An entry has up to 10 filters. The board writes each of them to every channel of a
+stage, the inputs first:
+
+| Model | Where an entry goes |
+|---|---|
+| 2x4 HD, Flex, Flex Eight, miniSHARC, Flex HT and HTx with DSP version 115 | all inputs |
+| miniDSP 2x4, 10x10 HD (6 filters per input), 4x10 HD, NanoDigi (5) | all inputs, and what doesn't fit there to the chosen outputs |
+| DDRC-24, SHD models, Flex DL, Flex Eight DL, DDRC-88BM, Flex HT and HTx with DSP version 113 | the chosen outputs |
+| C-DSP 8x12 v2 | can't be loaded (below) |
+
+The outputs are chosen on `/status`, under "Outputs for BEQ filters". The section
+appears only if the inputs hold fewer than 10 filters, and nothing is chosen at
+first, so nobody's own output filters are overwritten without asking: a film takes
+up every filter it can use there and switches the rest of them off. Until outputs are
+chosen, an entry that doesn't fit is refused with that explanation.
+`GET /settings/beq-outputs` returns
+`{"inputBands":10,"outputCount":4,"outputs":[],"serial":912345}`, and POST takes
+`{"outputs":[2,3]}`, counted from 0. The board remembers the choice for each MiniDSP
+by its serial. A POST can name the `serial` it is meant for and gets 409 if another
+MiniDSP is connected by now, and also while the board plays a signal or does a long job.
+Taking an output off the list gets 409 as long as filters of a loaded film would stay there.
+
+The catalogue holds filters for 96 kHz. For a DSP that runs at 48 kHz the board
+converts each one when it loads it. Over the whole catalogue the result stays within
+0.06 dB of the original between 10 and 200 Hz (calculated). The C-DSP 8x12 v2 runs at
+192 kHz, where rounding to 32 bits would move filters this low by up to 20 dB, so
+entries are refused there. The older fixed-point models round more than the current
+ones ([how much](ref-legacy-devices.md#dialect-system)). An uploaded text isn't
+converted: its values must be made for the DSP's own rate.
+
+Only a 2x4 HD has been tried, with films on its inputs.
 
 ### Browser adapter
 
@@ -231,7 +307,9 @@ script is prepended.
   toolbar or the phone menu.
 
 `/database.json` is the stored `database.json.gz`, sent gzip encoded with an
-`ETag`. A bundle without that file is proxied from the updater's base URL.
+`ETag`. While an update has it deleted, the board answers 503 and starts an
+update check if none is running, and the shim takes `database.json.gz` from the
+updater's base URL itself.
 
 ### HTTP and WebSocket behaviour
 
@@ -242,9 +320,15 @@ WebSocket wraps it in a `DeviceState` message.
 - A slot's `active` flag comes from the MiniDSP's current preset, so a preset
   change from anywhere shows. Slot titles are what ezBEQ last loaded.
 - A preset copy or reset through the board's HTTP API updates the slots to match.
-- Input gains are saved with the preset.
-- Slot state is held in RAM. It starts empty after a board restart or when a
-  different MiniDSP is connected.
+- Input gains are saved with the preset. The slots show what the board knows of
+  each preset's gains and mutes. Ones that were set elsewhere, for example with
+  `/config` or the CLI, show up after about 2 s.
+- The board remembers which films it loaded for each MiniDSP it has seen, so the
+  titles are still there after a restart. A preset that was reset elsewhere
+  meanwhile shows as empty. A backup doesn't hold titles, so a restore clears them.
+- On models with bass management the input gains belong to the
+  [bass sum](ref-compatibility.md#models-with-bass-management). The page doesn't get
+  them, and a clear leaves them alone.
 - `optimisation` is always null, which hides the optimisation toggle. A loaded
   slot still reports `coefficients` as `optimised` or `standard`. A PATCH that
   turns optimisation off gets 400.
@@ -256,9 +340,9 @@ Routes:
 | `GET /api/2/devices` | Device and slot state |
 | `GET /api/1/devices/master/levels` | One level reading |
 | `PUT /api/1/devices/master/filter/{slot}` | Load an entry: `{"entryId": "<digest>"}` |
-| `DELETE /api/1/devices/master/filter/{slot}` | Clear: bypass the input PEQ, input gains to 0 dB, unmute |
+| `DELETE /api/1/devices/master/filter/{slot}` | Clear: bypass the filters of the inputs and of the chosen outputs, input gains to 0 dB, unmute |
 | `PUT /api/1/devices/master/config/{slot}/active` | Activate a slot |
-| `PATCH /api/3/devices/master` | Master volume and mute, then per slot: input gains and mutes, output gains and mutes, entry load or clear, activation |
+| `PATCH /api/3/devices/master` | Per slot: input gains and mutes, output gains and mutes, entry load or clear, activation. Mute or a lower volume comes before the slots, a louder volume and unmute after them |
 | `PUT /api/1/devices/master/commands` | Upload biquad coefficient text |
 | `GET /api/1/whats-new?since=&limit=` | Recent catalogue changes |
 | `GET /api/1/version` | Firmware version |
@@ -266,10 +350,17 @@ Routes:
 | `GET /api/1/search` | Empty list; the page searches the listing itself |
 | `GET /api/1/catalogue/filters` | JSON 404: filter comparison isn't available |
 
-- Routes that talk to the MiniDSP answer 409 during playback, or when it stays
-  busy for 1 s.
+- Routes that talk to the MiniDSP answer 409 during playback, when it stays busy for
+  1 s, while a program on the bridge writes a preset or FIR filter, and for a slot whose
+  preset is [only partly written](ref-device-state-recovery.md#when-the-write-of-a-preset-breaks-off).
+  Nothing has changed then, and the slot isn't marked `ERROR`.
 - A load, clear, upload or PATCH slot change that fails partway marks the slot
-  `ERROR` and answers 500.
+  `ERROR` and answers 500. If the MiniDSP stopped answering, the board first starts
+  the change over once, except a PATCH with a volume or an unmute. A change also
+  fails when someone selects another preset meanwhile.
+- A load or clear switches all of the slot's filters off, writes them, and then
+  switches the new ones on. So filters of two films never play together, which
+  could be up to 35 dB too loud for a moment.
 - When `PUT .../filter/{slot}` can't find the entry, the catalogue file is
   missing, or the metadata doesn't match the index, it answers 404 with `error`
   and `refreshStarted`, and starts an update check if one is due. PATCH starts the
@@ -282,8 +373,9 @@ Routes:
   biquads. `filt` and `rs` get 400. An upload to inputs marks the slot `CUSTOM`.
 - The What's New feed is newest first. It defaults to the last two weeks and 50
   entries; a limit of 0 or less means no limit. Freshness is computed when the
-  bundle is built. Before the board has a clock, the two weeks count back from
-  the bundle's build time.
+  bundle is built. The board takes the time from the `Date` header of its update
+  check; before the first one, the two weeks count back from the bundle's build
+  time.
 - The page only shows the status code of a failure, so the board also sends the
   reason as an `Error` message on the WebSocket. The 404 above doesn't send one.
 
@@ -292,6 +384,24 @@ The `/ws` WebSocket takes up to four sessions and refuses a fifth (close code
 sends `subscribe levels master` gets only `Levels`, four times a second. `ping`
 gets `{"message":"Pong"}`. One worker thread prepares these pushes and the httpd
 task sends them.
+
+Like the original ezBEQ, the board pushes a new `DeviceState` when the preset,
+volume or mute changed elsewhere: at once for a change through its own HTTP API,
+otherwise with its next look at the MiniDSP, about 2 s later. Nothing is sent while
+nothing changes, so a change made on the page itself doesn't come back twice. When
+the MiniDSP has been away for 3 s, `connected` turns false and the page shows
+"Device Unreachable"; volume and mute stay at their last values. `GET
+/api/2/devices` reports the same, also when no MiniDSP was attached since the start.
+
+`GET /api/2/devices` never waits for other work on the MiniDSP. While a film loads,
+a backup is restored or a sweep plays, it answers with the last known state, so a
+page opened then works. The other device routes wait or answer 409.
+
+httpd runs one request at a time, so on weak WiFi a large file would hold up
+every other request until it's sent. Stored files of 64 KB or more and
+`/database.json` are therefore read into PSRAM and sent by the `http_send`
+thread, one after another. It holds up to 4 MB at once; beyond that, files go
+through their normal handlers again.
 
 ### Advancing the UI pin
 

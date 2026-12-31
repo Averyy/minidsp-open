@@ -1,4 +1,6 @@
 use super::*;
+use minidsp_protocol::sequence::{next_turn, INTERRUPTED};
+use minidsp_protocol::whole_presets::Failure as _;
 
 pub(super) const SOURCE_SWITCH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -13,6 +15,8 @@ pub(super) const RAW_BRIDGE_OPERATION_WAIT: Duration = Duration::from_secs(8);
 pub(super) const AUDIO_REOPEN_TIMEOUT: Duration = Duration::from_secs(7);
 
 pub(super) const AUDIO_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) const CLOSE_BEFORE_PORT_RESET_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) const AUDIO_RECOVERY_SETTLE: Duration = Duration::from_millis(250);
 
@@ -53,6 +57,13 @@ pub(super) fn switch_to_usb_source(
         return Ok((dev.clone(), false, None, None));
     }
 
+    restores::after_run(
+        dev.serial(),
+        Restore {
+            source: dev.profile().sources.index_for_source(current_source),
+            ..Default::default()
+        },
+    );
     let (recovered, _) = match set_source_index_with_recovery(
         state,
         dev,
@@ -251,10 +262,11 @@ pub(super) fn close_audio_device_for_recovery(
     audio: &usb_audio::SharedAudioState,
     current_device: &mut Option<Arc<usb_audio::Uac2Device>>,
     reason: &str,
+    timeout: Duration,
 ) -> Result<(), String> {
     audio.pause_and_close_current(reason);
     drop(current_device.take());
-    if audio.wait_for_cleanup_complete(AUDIO_CLOSE_TIMEOUT) {
+    if audio.wait_for_cleanup_complete(timeout) {
         Ok(())
     } else {
         Err(format!(
@@ -281,7 +293,9 @@ pub(super) fn refresh_audio_device_for_playback(
     current_device: &mut Option<Arc<usb_audio::Uac2Device>>,
     reason: &str,
 ) -> Result<Arc<usb_audio::Uac2Device>, String> {
-    if let Err(err) = close_audio_device_for_recovery(audio, current_device, reason) {
+    if let Err(err) =
+        close_audio_device_for_recovery(audio, current_device, reason, AUDIO_CLOSE_TIMEOUT)
+    {
         audio.resume_opening(reason);
         return Err(err);
     }
@@ -294,8 +308,11 @@ pub(super) fn restart_audio_driver_for_playback(
     reason: &str,
 ) -> Result<Arc<usb_audio::Uac2Device>, String> {
     let hold = audio.hold_opening(reason);
-    let restarted = close_audio_device_for_recovery(audio, current_device, reason)
-        .and_then(|()| usb_audio::restart(audio.clone(), reason).map_err(|err| err.to_string()));
+    let restarted =
+        close_audio_device_for_recovery(audio, current_device, reason, AUDIO_CLOSE_TIMEOUT)
+            .and_then(|()| {
+                usb_audio::restart(audio.clone(), reason).map_err(|err| err.to_string())
+            });
     drop(hold);
     if let Err(err) = restarted {
         // Leave the gate open so a later TX_CONNECTED or reopen can still
@@ -321,7 +338,12 @@ pub(super) fn recycle_root_port_for_playback(
     // HID reactivation after the recycle calls resume_opening(); the hold
     // keeps the interface closed until the driver restart below is done.
     let hold = audio.hold_opening(reason);
-    if let Err(err) = close_audio_device_for_recovery(audio, current_device, reason) {
+    if let Err(err) = close_audio_device_for_recovery(
+        audio,
+        current_device,
+        reason,
+        CLOSE_BEFORE_PORT_RESET_TIMEOUT,
+    ) {
         // A close stuck behind a hung device only completes once the device
         // disconnects, which is exactly what the recycle forces.
         warn!("{err}; recycling the USB root port anyway");
@@ -426,9 +448,11 @@ pub(crate) fn raw_bridge_command_with_audio_coordination(
     state: &SharedDeviceState,
     audio: &usb_audio::SharedAudioState,
     dev: &Arc<DeviceState>,
+    program: &mut BridgeProgram,
     payload: &[u8],
 ) -> Result<Vec<u8>, UsbHidError> {
     if let Some(target) = raw_source_from_payload(dev, payload)? {
+        drop(dev.begin_operation_for(program, RAW_BRIDGE_OPERATION_WAIT));
         set_source_with_audio_coordination(
             state,
             audio,
@@ -441,19 +465,41 @@ pub(crate) fn raw_bridge_command_with_audio_coordination(
         return Ok(payload[..2.min(payload.len())].to_vec());
     }
 
-    let _op = dev
-        .begin_operation_with_wait(RAW_BRIDGE_OPERATION_WAIT)
+    let op = dev
+        .begin_operation_for(program, RAW_BRIDGE_OPERATION_WAIT)
         .ok_or_else(|| UsbHidError::Protocol(DEVICE_BUSY.to_string()))?;
-    dev.raw_command(payload)
+    if audio.is_playing() {
+        return Err(UsbHidError::Protocol(DEVICE_BUSY.to_string()));
+    }
+    if op.is_misplaced(program.id(), payload) {
+        return Err(UsbHidError::Conflict(INTERRUPTED.to_string()));
+    }
+    let answer = dev.raw_command(program, payload);
+    let is_refused = answer.as_ref().is_err_and(UsbHidError::is_refusal);
+    if let Some((next, pause)) = next_turn(program.id(), payload).filter(|_| !is_refused) {
+        op.end_awaiting(next, pause);
+    }
+    answer
+}
+
+/// A program on a raw bridge has gone. The main loop puts in order what it has left
+/// behind.
+pub(crate) fn end_bridge_session(state: &SharedDeviceState, program: &BridgeProgram) {
+    match get_device(state) {
+        Some(dev) => dev.note_gone(program),
+        None => unfinished().note_gone(program.id()),
+    }
+    crate::wake_main_loop();
 }
 
 pub(crate) fn tcp_bridge_command_with_audio_coordination(
     state: &SharedDeviceState,
     audio: &usb_audio::SharedAudioState,
     dev: &Arc<DeviceState>,
+    program: &mut BridgeProgram,
     payload: &[u8],
 ) -> Result<Vec<u8>, UsbHidError> {
-    let raw_resp = raw_bridge_command_with_audio_coordination(state, audio, dev, payload)?;
+    let raw_resp = raw_bridge_command_with_audio_coordination(state, audio, dev, program, payload)?;
     Ok(
         minidsp_protocol::packet::encode_device_console_tcp_response(
             payload,
@@ -496,31 +542,35 @@ pub(super) fn restore_source_after_playback(
             Ok(())
         }
         Err((_, err)) => {
-            if let Some(index) = dev.profile().sources.index_for_source(source) {
-                restore_if_gone(
-                    state,
-                    &dev,
-                    PendingRestore {
-                        source: Some(index),
-                        ..Default::default()
-                    },
-                );
-            }
+            restore_source_if_gone(state, &dev, source);
             Err(format!("failed to restore source after {context}: {err}"))
         }
     }
 }
 
-pub(super) fn restore_if_gone(
+pub(super) fn restore_source_if_gone(
     state: &SharedDeviceState,
     dev: &Arc<DeviceState>,
-    restore: PendingRestore,
+    source: Source,
 ) {
+    if let Some(index) = dev.profile().sources.index_for_source(source) {
+        restore_if_gone(
+            state,
+            dev,
+            Restore {
+                source: Some(index),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+pub(super) fn restore_if_gone(state: &SharedDeviceState, dev: &Arc<DeviceState>, restore: Restore) {
     let present = get_device(state)
         .filter(|current| same_device_identity(current, dev))
         .is_some_and(|current| current.assert_connection_current().is_ok());
     if !present {
         warn!("MiniDSP gone; restoring when it reattaches");
-        crate::device::restore_on_reattach(dev.serial(), restore);
+        restores::on_reattach(dev.serial(), restore);
     }
 }

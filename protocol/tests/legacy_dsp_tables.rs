@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Channel, Family, Matrix, Names, check, compressor, numbered, some};
+use common::{Channel, Family, Matrix, Names, bands, check, compressor, numbered, some};
 use minidsp_protocol::device::{dsp::DspTable, probe};
 use serde_json::Value;
 
@@ -32,12 +32,12 @@ fn load(hw_id: u8, dsp_version: u8) -> (Names, &'static DspTable) {
     )
 }
 
-fn peq(channel: usize, bands: usize) -> Vec<String> {
-    numbered(&format!("PEQ_{channel}_"), 1..=bands)
+fn peq(channel: usize, count: usize) -> Vec<String> {
+    bands(&format!("PEQ_{channel}_"), count)
 }
 
-fn crossover(channel: usize) -> Option<(String, String)> {
-    Some((format!("BPF_{channel}_1"), format!("BPF_{channel}_5")))
+fn crossover(channel: usize) -> Vec<String> {
+    vec![format!("BPF_{channel}_1"), format!("BPF_{channel}_5")]
 }
 
 fn sigma_input(n: usize, mute: String, gain: usize, bands: usize) -> Channel {
@@ -68,6 +68,12 @@ fn check_2x8_outputs(hw_id: u8, dsp_version: u8) {
             .map(|n| sigma_input(n, format!("MuteNoSlewAlg7{n}mute"), 10 + n, 5))
             .collect(),
         outputs: (1..=10).map(|n| sigma_output(n, n <= 8, 5)).collect(),
+        routing: Some(Matrix {
+            rows: 4,
+            cols: 10,
+            cell: |input, output| format!("MuteNoSlewAlg{}mute", 11 + output * 6 + input),
+        }),
+        routing_only_switches: true,
         ..Default::default()
     };
     check(&names, table, &family);
@@ -93,7 +99,22 @@ fn hd_10x10_matches_its_xml() {
                 sigma_input(n, format!("MuteNoSlewAlg{mute}mute"), 10 + n, 6)
             })
             .collect(),
-        outputs: (1..=10).map(|n| sigma_output(n, true, 6)).collect(),
+        outputs: (1..=10)
+            .map(|n| {
+                let mut output = sigma_output(n, true, 5);
+                output.peq.push(format!("PEQ_{n}_6"));
+                output
+            })
+            .collect(),
+        routing: Some(Matrix {
+            rows: 10,
+            cols: 10,
+            cell: |input, output| {
+                let first = if output < 6 { 11 } else { 21 };
+                format!("MuteNoSlewAlg{}mute", first + output * 10 + input)
+            },
+        }),
+        routing_only_switches: true,
         ..Default::default()
     };
     check(&names, table, &family);
@@ -104,6 +125,7 @@ fn m2x4_matches_its_xml() {
     let (names, table) = load(2, 22);
     let bands = |block: &str| {
         (1..=6)
+            .rev()
             .map(|b| format!("EQ_{block}_{b}_B0"))
             .collect::<Vec<_>>()
     };
@@ -126,10 +148,10 @@ fn m2x4_matches_its_xml() {
                 delay: some(format!("MultCtrlDelGrowAlg{n}")),
                 polarity: some(format!("EQ1940Invert{}gain", n + 2)),
                 peq: bands(&format!("{side}_{eq}")),
-                crossover: Some((
+                crossover: vec![
                     format!("EQ_{side}_{xover}_1_B0"),
                     format!("EQ_{side}_{xover}_5_B0"),
-                )),
+                ],
                 ..Default::default()
             })
             .collect(),
@@ -197,12 +219,22 @@ fn ddrc_88bm_matches_its_xml() {
             })
             .collect(),
         outputs: (1..=8)
-            .map(|n| sharc_output(n, format!("polarity_out_{n}_0")))
+            .map(|n| {
+                let mut output = sharc_output(n, format!("polarity_out_{n}_0"));
+                let bass = [format!("BPF_{}_1", n + 8), format!("BPF_{}_5", n + 16)];
+                output.crossover.extend(bass);
+                output
+            })
             .collect(),
         routing: Some(Matrix {
-            rows: 8,
+            rows: 9,
             cols: 8,
             cell: |r, c| format!("BM_Mixer_{}_{}", r + 1, c + 1),
+        }),
+        output_mixer: Some(Matrix {
+            rows: 8,
+            cols: 8,
+            cell: |r, c| format!("Out_Mixer_{r}_{c}"),
         }),
         input_meters: numbered("Meter_In_", 1..=8),
         output_meters: numbered("Meter_Out_", 1..=8),
@@ -232,6 +264,7 @@ fn cdsp_8x12_matches_its_xml() {
         routing_polarity: true,
         input_meters: numbered("Meter_In_", 1..=8),
         output_meters: numbered("Meter_Out_", 1..=12),
+        ..Default::default()
     };
     check(&names, table, &family);
 }
@@ -242,6 +275,8 @@ fn legacy_delays_use_the_dsp_rate_and_stay_within_delay_memory() {
         (1, 0, 480, 864),
         (2, 54, 480, 864),
         (1, 51, 240, 384),
+        (4, 66, 240, 1440),
+        (4, 67, 480, 2880),
         (11, 97, 960, 4800),
     ] {
         let profile = probe::identify(hw_id, dsp_version);

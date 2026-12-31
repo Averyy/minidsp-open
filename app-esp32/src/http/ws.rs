@@ -49,13 +49,10 @@ pub(super) fn register_ws_routes(
                                 if let Some(_op) = dev.begin_operation_with_wait(OPERATION_WAIT) {
                                     match dev.get_status_summary() {
                                         Ok(s) => (200, device_status_json(&dev, &s)),
-                                        Err(e) => (
-                                            500,
-                                            format!(
-                                                r#"{{"error":"{}"}}"#,
-                                                e.to_string().replace('"', "\\\"")
-                                            ),
-                                        ),
+                                        Err(e) => {
+                                            let error = json!({ "error": e.to_string() });
+                                            (usb_status(&e), error.to_string())
+                                        }
                                     }
                                 } else {
                                     (409, device_busy_json())
@@ -172,47 +169,37 @@ pub(super) fn register_ws_routes(
         let st = state.clone();
         let audio = audio_state.clone();
 
+        let clients: Mutex<Vec<Arc<RawClient>>> = Mutex::default();
+
         server.ws_handler("/devices/0/ws", None, move |ws| {
             // Raw frame bridge — NO status polling thread. Only responds to binary frames.
+            let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
+            let fd = ws.session();
+            if ws.is_new() || ws.is_closed() {
+                clients.retain(|client| client.socket != fd);
+            }
             if ws.is_new() {
-                log::debug!("WS raw bridge: client connected (fd={})", ws.session());
+                match RawClient::new(ws, st.clone()) {
+                    Ok(client) => clients.push(Arc::new(client)),
+                    Err(e) => {
+                        log::warn!("WS raw bridge: client refused: {e}");
+                        ws_close(ws);
+                    }
+                }
                 return Ok::<(), esp_idf_svc::sys::EspError>(());
             }
-
-            if ws.is_closed() {
-                log::debug!("WS raw bridge: client disconnected (fd={})", ws.session());
+            let Some(client) = clients.iter().find(|client| client.socket == fd) else {
                 return Ok(());
-            }
+            };
 
             match ws_recv_frame(ws, "WS raw bridge", 512)? {
                 Some((FrameType::Binary(_), frame)) => {
-                    if audio.is_playing() {
-                        log::warn!("WS raw bridge: rejecting command during playback");
-                        let busy = minidsp_protocol::packet::encode_frame(&[
-                            minidsp_protocol::commands::RESP_ERROR,
-                        ]);
-                        ws_send_logged(ws, "WS raw bridge", FrameType::Binary(false), &busy)?;
-                        return Ok(());
-                    }
                     // Raw frame bridge: decode framed packet, forward payload to device
                     if let Some(payload) = minidsp_protocol::packet::decode_frame(&frame) {
-                        let response = match get_device(&st) {
-                            Some(dev) => raw_bridge_command_with_audio_coordination(
-                                &st, &audio, &dev, &payload,
-                            )
-                            .map_err(|e| e.to_string()),
-                            None => Err("no device connected".to_string()),
-                        };
-                        let response = response.unwrap_or_else(|e| {
-                            log::warn!("WS raw bridge: {e}");
-                            vec![minidsp_protocol::commands::RESP_ERROR]
+                        let (st, audio) = (st.clone(), audio.clone());
+                        client.submit(move |program| {
+                            raw_bridge_answer(&st, &audio, program, &payload)
                         });
-                        ws_send_logged(
-                            ws,
-                            "WS raw bridge",
-                            FrameType::Binary(false),
-                            &minidsp_protocol::packet::encode_frame(&response),
-                        )?;
                     } else {
                         log::warn!("WS raw bridge: invalid frame ({} bytes)", frame.len());
                     }
@@ -239,10 +226,141 @@ pub(super) fn register_ws_routes(
     Ok(())
 }
 
+fn raw_bridge_answer(
+    state: &SharedDeviceState,
+    audio: &usb_audio::SharedAudioState,
+    program: &mut BridgeProgram,
+    payload: &[u8],
+) -> Vec<u8> {
+    let answer = match get_device(state) {
+        _ if audio.is_playing() => Err(HID_BUSY_DURING_PLAYBACK.to_string()),
+        Some(dev) => {
+            raw_bridge_command_with_audio_coordination(state, audio, &dev, program, payload)
+                .map_err(|e| e.to_string())
+        }
+        None => Err("no device connected".to_string()),
+    };
+    answer.unwrap_or_else(|e| {
+        log::warn!("WS raw bridge: {e}");
+        vec![commands::RESP_ERROR]
+    })
+}
+
+/// A program on the raw bridge. Its commands run on the worker, because the
+/// MiniDSP can take many seconds and the web server's own task has every other
+/// request to serve. Its answers go out in the order of the commands.
+#[cfg(esp_idf_httpd_ws_support)]
+struct RawClient {
+    state: SharedDeviceState,
+    server: usize,
+    socket: i32,
+    sender: Mutex<esp_idf_svc::http::server::ws::EspHttpWsDetachedSender>,
+    program: Mutex<BridgeProgram>,
+    /// A place for each command whose answer isn't sent yet.
+    answers: Mutex<VecDeque<Option<Vec<u8>>>>,
+}
+
+#[cfg(esp_idf_httpd_ws_support)]
+impl RawClient {
+    fn new(
+        ws: &esp_idf_svc::http::server::ws::EspHttpWsConnection,
+        state: SharedDeviceState,
+    ) -> Result<Self, esp_idf_svc::sys::EspError> {
+        let sender = ws.create_detached_sender()?;
+        Ok(Self {
+            state,
+            server: ws_server(ws),
+            socket: sender.session(),
+            sender: Mutex::new(sender),
+            program: Mutex::default(),
+            answers: Mutex::default(),
+        })
+    }
+
+    /// Runs on the web server's task.
+    fn submit(
+        self: &Arc<Self>,
+        command: impl FnOnce(&mut BridgeProgram) -> Vec<u8> + Send + 'static,
+    ) {
+        let client = self.clone();
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        let accepted = worker::submit_raw_command(move || {
+            let mut program = client.program.lock().unwrap_or_else(|e| e.into_inner());
+            let answer = command(&mut program);
+            drop(program);
+            client.answer(answer);
+        });
+        answers.push_back((!accepted).then(|| vec![commands::RESP_ERROR]));
+        drop(answers);
+        if !accepted {
+            self.send_answers();
+        }
+    }
+
+    fn answer(self: Arc<Self>, answer: Vec<u8>) {
+        const MOST_ATTEMPTS: usize = 250;
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(place) = answers.iter_mut().find(|place| place.is_none()) {
+            *place = Some(answer);
+        }
+        drop(answers);
+        let server = self.server as esp_idf_svc::sys::httpd_handle_t;
+        let client = Arc::into_raw(self).cast_mut();
+        for _ in 0..MOST_ATTEMPTS {
+            let queued = unsafe { httpd_queue_work(server, Some(send_raw_answers), client.cast()) };
+            if queued == esp_idf_svc::sys::ESP_OK {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        log::warn!("WS raw bridge: the web server takes no answer");
+        drop(unsafe { Arc::from_raw(client) });
+    }
+
+    fn next_answer(&self) -> Option<Vec<u8>> {
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        answers.front()?.as_ref()?;
+        answers.pop_front().flatten()
+    }
+
+    /// Runs on the web server's task.
+    fn send_answers(&self) {
+        use esp_idf_svc::sys::*;
+        let sender = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(answer) = self.next_answer() {
+            let mut answer = minidsp_protocol::packet::encode_frame(&answer);
+            let frame = httpd_ws_frame_t {
+                type_: httpd_ws_type_t_HTTPD_WS_TYPE_BINARY,
+                payload: answer.as_mut_ptr(),
+                len: answer.len(),
+                ..Default::default()
+            };
+            let server = self.server as httpd_handle_t;
+            if !crate::auth::push_allowed(self.socket)
+                || !unsafe { send_to_session(server, &sender, &frame) }
+            {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(esp_idf_httpd_ws_support)]
+impl Drop for RawClient {
+    fn drop(&mut self) {
+        let program = self.program.get_mut().unwrap_or_else(|e| e.into_inner());
+        end_bridge_session(&self.state, program);
+    }
+}
+
+#[cfg(esp_idf_httpd_ws_support)]
+unsafe extern "C" fn send_raw_answers(client: *mut core::ffi::c_void) {
+    Arc::from_raw(client.cast::<RawClient>().cast_const()).send_answers();
+}
+
 /// Check if a request was a WebSocket upgrade (Sec-WebSocket-Key header present).
 /// When ESP-IDF httpd calls a ws_handler for a regular GET (no upgrade), the handshake
 /// is NOT performed and this returns false.
-#[cfg(esp_idf_httpd_ws_support)]
 pub(super) unsafe fn ws_is_upgrade(raw_req: *mut esp_idf_svc::sys::httpd_req_t) -> bool {
     esp_idf_svc::sys::httpd_req_get_hdr_value_len(raw_req, c"Sec-WebSocket-Key".as_ptr()) > 0
 }
@@ -275,6 +393,7 @@ pub(super) unsafe fn ws_send_http_json(
         409 => b"409 Conflict\0".as_slice(),
         500 => b"500 Internal Server Error\0".as_slice(),
         503 => b"503 Service Unavailable\0".as_slice(),
+        504 => b"504 Gateway Timeout\0".as_slice(),
         _ if status >= 500 => b"500 Internal Server Error\0".as_slice(),
         _ if status >= 400 => b"400 Bad Request\0".as_slice(),
         _ => b"200 OK\0".as_slice(),
@@ -396,25 +515,42 @@ pub(super) struct WsJob<'a> {
     pub(super) done: std::sync::Condvar,
 }
 
+/// Send a frame, or close the session if that fails. Only on the web server's
+/// task, where sessions close: elsewhere the socket could belong to another
+/// client by now.
+#[cfg(esp_idf_httpd_ws_support)]
+unsafe fn send_to_session(
+    server: esp_idf_svc::sys::httpd_handle_t,
+    sender: &esp_idf_svc::http::server::ws::EspHttpWsDetachedSender,
+    frame: &esp_idf_svc::sys::httpd_ws_frame_t,
+) -> bool {
+    use esp_idf_svc::sys::*;
+    if sender.is_closed() {
+        return false;
+    }
+    let socket = sender.session();
+    let sent =
+        httpd_ws_send_frame_async(server, socket, core::ptr::from_ref(frame).cast_mut()) == ESP_OK;
+    if sent {
+        httpd_sess_update_lru_counter(server, socket);
+    } else {
+        close_session(server as usize, socket);
+    }
+    sent
+}
+
 #[cfg(esp_idf_httpd_ws_support)]
 pub(super) unsafe extern "C" fn run_ws_job(job: *mut core::ffi::c_void) {
-    use esp_idf_svc::sys::*;
     let job = &*job.cast::<WsJob>();
-    // Checked on the httpd task, where sessions close, so a reused socket
-    // can't receive another client's frame.
-    let ok = !job.sender.is_closed()
-        && httpd_ws_send_frame_async(
-            job.server,
-            job.sender.session(),
-            &job.frame as *const _ as *mut _,
-        ) == ESP_OK;
+    let ok = send_to_session(job.server, job.sender, &job.frame);
     let mut sent = job.sent.lock().unwrap_or_else(|e| e.into_inner());
     *sent = Some(ok);
     job.done.notify_one();
 }
 
-/// it. A full httpd control queue only drops this frame; svc's detached sender
-/// reports that the same way as a dead client.
+/// Send text from another task and wait until it is out. A full httpd control
+/// queue only drops this frame; svc's detached sender reports that the same way
+/// as a dead client.
 #[cfg(esp_idf_httpd_ws_support)]
 pub(super) fn ws_push(
     server: usize,
@@ -451,11 +587,7 @@ pub(super) fn ws_push(
     while sent.is_none() {
         sent = job.done.wait(sent).unwrap_or_else(|e| e.into_inner());
     }
-    if *sent == Some(false) {
-        close_session(server, sender.session());
-        return false;
-    }
-    true
+    *sent == Some(true)
 }
 
 #[cfg(esp_idf_httpd_ws_support)]
@@ -477,7 +609,7 @@ pub(super) fn compat_status_message(
     let Some(dev) = get_device(state) else {
         return Some(r#"{"error":"no device"}"#.to_string());
     };
-    let Some(_op) = dev.try_begin_operation() else {
+    let Some(_op) = dev.begin_operation_with_wait(OPERATION_WAIT) else {
         return Some(device_busy_json());
     };
     dev.get_status_summary()
@@ -567,24 +699,13 @@ pub(super) fn register_ezbeq_ws(
             let meta = refresh_catalogue_meta();
             ws_send_logged(ws, "ezBEQ WS", FrameType::Text(false), meta.as_bytes())?;
             diagnostics::trace_internal_heap("ezBEQ WS catalogue sent");
-            let initial = get_device(&state)
-                .filter(|_| !audio_state.is_playing())
-                .and_then(|dev| {
-                    let _op = dev.begin_operation_with_wait(OPERATION_WAIT)?;
-                    Some(crate::ezbeq::device_state_json(&dev, &beq_state))
-                });
-            if let Some(json) = &initial {
-                diagnostics::trace_internal_heap("ezBEQ WS state built");
-                ws_send_logged(ws, "ezBEQ WS", FrameType::Text(false), json.as_bytes())?;
-                diagnostics::trace_internal_heap("ezBEQ WS state sent");
-            }
             let sender = ws.create_detached_sender()?;
             diagnostics::trace_internal_heap("ezBEQ WS sender created");
             clients.push(ActiveWsBeq {
                 server: ws_server(ws),
                 sender,
                 levels: false,
-                needs_state: initial.is_none(),
+                needs_state: true,
             });
             beq_state
                 .lock()
@@ -724,11 +845,20 @@ pub(super) fn push_levels(
     beq_state: crate::ezbeq::SharedEzBeqState,
 ) {
     use std::sync::atomic::Ordering;
+    const TICKS_UNTIL_MISSING: u8 = 12;
     let mut previous_meta = String::new();
     let mut ticks = 0u8;
+    let mut ticks_without_device = 0u8;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
         diagnostics::trace_internal_heap("ezBEQ levels tick");
+        let dev = get_device(&state);
+        ticks_without_device = match dev {
+            Some(_) => 0,
+            None => ticks_without_device.saturating_add(1),
+        };
+        let state_known = dev.is_some() || ticks_without_device >= TICKS_UNTIL_MISSING;
+        let seen = dev.as_ref().and_then(|dev| dev.last_status());
         let state_wanted = {
             let mut clients = active_ws.lock().unwrap_or_else(|e| e.into_inner());
             clients.retain(|client| !client.sender.is_closed());
@@ -740,21 +870,23 @@ pub(super) fn push_levels(
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            if std::mem::take(&mut beq.refresh) {
+            let refresh = std::mem::take(&mut beq.refresh);
+            if refresh || (state_known && beq.is_outdated(seen)) {
                 for client in clients.iter_mut().filter(|client| !client.levels) {
                     client.needs_state = true;
                 }
             }
-            clients.iter().any(|client| client.needs_state)
+            state_known && clients.iter().any(|client| client.needs_state)
         };
         // The device operation lock is released before any send: a send waits
         // for the httpd task, which may be waiting for the lock.
-        let fresh = get_device(&state)
-            .filter(|_| state_wanted && !audio_state.is_playing())
-            .and_then(|dev| {
-                let _op = dev.try_begin_operation()?;
-                Some(crate::ezbeq::device_state_json(&dev, &beq_state))
-            });
+        let fresh = match dev {
+            _ if !state_wanted || audio_state.is_playing() => None,
+            Some(dev) => dev
+                .try_begin_operation()
+                .map(|_op| crate::ezbeq::device_state_json(Some(&dev), &beq_state)),
+            None => Some(crate::ezbeq::device_state_json(None, &beq_state)),
+        };
         let (clients, pending, error) = {
             let mut clients = active_ws.lock().unwrap_or_else(|e| e.into_inner());
             let recipients: Vec<_> = clients

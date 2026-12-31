@@ -4,6 +4,7 @@ target = "xtensa-esp32s3-espidf"
 [target.xtensa-esp32s3-espidf]
 linker = "ldproxy"
 runner = "espflash flash --monitor"
+rustflags = ["-C", "target-feature=-s32c1i"]
 
 [unstable]
 build-std = ["std", "panic_abort"]

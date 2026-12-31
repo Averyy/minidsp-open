@@ -10,13 +10,11 @@ extern crate alloc;
 
 /// Magic header bytes at offset 0x00-0x03.
 ///
-/// Byte 0x01 (0x12 / 18 decimal) is interpreted as a protocol version by the
-/// Wi-DG firmware and is required by Device Console for beacon recognition.
+/// The Wi-DG firmware takes byte 0x01 for a protocol version.
 pub const MAGIC: [u8; 4] = [0x80, 0x12, 0x05, 0xA0];
 
-/// Fixed tag bytes at offset 0x0C-0x0D. Semantics are unknown (possibly a
-/// Wi-DG device-type discriminator) but Device Console rejects beacons
-/// without them.
+/// Fixed bytes at offset 0x0C-0x0D. As a number they are 5333, so probably the
+/// TCP port.
 pub const TAG: [u8; 2] = [0x14, 0xD5];
 
 /// Exact beacon size in bytes (0x48).

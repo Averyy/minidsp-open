@@ -62,6 +62,7 @@ CATALOGUE_CACHE: dict[str, list[dict[str, Any]]] = {}
 
 # Client-side thread scheduling jitter allowed when comparing request times.
 SCHEDULING_TOLERANCE_SEC = 0.25
+PAGE_ORIGIN = "http://localhost:3000"
 
 
 class StepFailed(RuntimeError):
@@ -528,6 +529,18 @@ def approx_equal(actual: float, expected: float, tolerance: float = 0.05) -> Non
         raise StepFailed(f"expected {expected} +/- {tolerance}, got {actual}")
 
 
+def put_back(what: str, restore: Callable[[], None]) -> None:
+    for attempt in (1, 2):
+        try:
+            restore()
+            return
+        except SafetyStop:
+            raise
+        except Exception as exc:
+            if attempt == 2:
+                raise SafetyStop(f"{what} could not be put back: {exc}") from exc
+
+
 def decode_body(body: bytes, headers: dict[str, str]) -> bytes:
     if headers.get("Content-Encoding", "").lower() == "gzip":
         return gzip.decompress(body)
@@ -581,11 +594,12 @@ def http_json(
     url: str,
     payload: Any | None = None,
     *,
+    headers: dict[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     timings: dict[str, float] | None = None,
 ) -> tuple[HttpResponse, Any]:
     body = None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", **(headers or {})}
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -745,6 +759,44 @@ def extract_input_peq_fingerprint(config: dict[str, Any]) -> list[Any]:
     return fingerprint
 
 
+def peq_bands(config: dict[str, Any]) -> dict[str, tuple[bool, tuple[float, ...]]]:
+    bands = {}
+    for side in ("inputs", "outputs"):
+        for row in config.get(side, []):
+            for band in row.get("peq", []):
+                coeff = band.get("coeff", {})
+                values = tuple(round(float(coeff.get(key, 0.0)), 6) for key in ("b0", "b1", "b2", "a1", "a2"))
+                bands[f"{side}.{row.get('index')}.peq.{band.get('index')}"] = (bool(band.get("bypass")), values)
+    return bands
+
+
+def band_is_cleared(band: tuple[bool, tuple[float, ...]] | None) -> bool:
+    return band is not None and (band[0] or band[1] == (1.0, 0.0, 0.0, 0.0, 0.0))
+
+
+def activate_slot(target: Target, slot: int) -> None:
+    resp, _ = http_json("PUT", target.path(f"/api/1/devices/master/config/{slot}/active"))
+    assert_true(resp.status == 200, f"{target.label}: activate slot {slot} returned {resp.status}")
+    assert_true(int(read_status(target)["master"]["preset"]) == slot - 1, f"{target.label}: slot {slot} is not active")
+
+
+def set_master_volume(target: Target, volume: float) -> None:
+    http_json("POST", target.path(f"/devices/{target.device_id}"), {"volume": volume})
+    approx_equal(float(read_status(target)["master"]["volume"]), volume, tolerance=0.1)
+
+
+def set_master_mute(target: Target, mute: bool) -> None:
+    resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}"), {"mute": mute})
+    assert_true(bool(read_status(target)["master"]["mute"]) == mute,
+                f"{target.label}: mute did not restore (POST returned {resp.status})")
+
+
+def set_master_preset(target: Target, preset: int) -> None:
+    resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/preset/{preset}"))
+    assert_true(int(read_status(target)["master"]["preset"]) == preset,
+                f"{target.label}: preset did not restore (POST returned {resp.status})")
+
+
 def find_catalogue_entry(target: Target, title: str) -> dict[str, Any]:
     data = read_catalogue_entries(target)
     wanted = title.casefold()
@@ -759,8 +811,8 @@ def find_catalogue_entry(target: Target, title: str) -> dict[str, Any]:
     raise StepFailed(f"{target.label}: could not find ezBEQ entry matching {title!r}")
 
 
-def read_catalogue_entries(target: Target) -> list[dict[str, Any]]:
-    cached = CATALOGUE_CACHE.get(target.base_url)
+def read_catalogue_entries(target: Target, *, refresh: bool = False) -> list[dict[str, Any]]:
+    cached = None if refresh else CATALOGUE_CACHE.get(target.base_url)
     if cached is not None:
         return cached
     resp = http_request(
@@ -1109,9 +1161,16 @@ def verify_snapshot_restore(target: Target, artifacts: SnapshotArtifacts) -> str
     return "snapshot-after matched baseline"
 
 
+def gains_and_delays(config: dict[str, Any]) -> list[Any]:
+    return [(row.get("gain"), row.get("delay")) for side in ("inputs", "outputs") for row in config[side]]
+
+
 def capture_post_restore_http_state(target: Target, artifacts: SnapshotArtifacts) -> str:
     json_dump(artifacts.device_after, read_status(target))
-    json_dump(artifacts.config_after, read_config(target))
+    config = read_config(target)
+    json_dump(artifacts.config_after, config)
+    assert_true(gains_and_delays(config) == gains_and_delays(json.loads(artifacts.config_before.read_text())),
+                "the active preset doesn't play the gains and delays it had before")
     if target.kind == "esp32":
         ezbeq = read_ezbeq_devices(target)
         json_dump(artifacts.root / "ezbeq-after.json", ezbeq)
@@ -1235,13 +1294,13 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
     def volume_step() -> str:
         original = float(baseline_master["volume"])
         desired = choose_volume_delta(original, read_settings(target)["maxVolumeDb"])
-        resp, data = http_json("POST", target.path(f"/devices/{target.device_id}"), {"volume": desired})
-        assert_true(resp.status == 200, f"{target.label}: volume POST returned {resp.status}")
-        current = read_status(target)["master"]["volume"]
-        approx_equal(float(current), desired, tolerance=0.1)
-        http_json("POST", target.path(f"/devices/{target.device_id}"), {"volume": original})
-        restored = read_status(target)["master"]["volume"]
-        approx_equal(float(restored), original, tolerance=0.1)
+        try:
+            resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}"), {"volume": desired})
+            assert_true(resp.status == 200, f"{target.label}: volume POST returned {resp.status}")
+            current = read_status(target)["master"]["volume"]
+            approx_equal(float(current), desired, tolerance=0.1)
+        finally:
+            put_back("master volume", lambda: set_master_volume(target, original))
         return f"{original} -> {desired} -> {original}"
 
     reason = unrestorable_volume(target, float(baseline_master["volume"]))
@@ -1253,27 +1312,30 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
     def mute_step() -> str:
         original = bool(baseline_master["mute"])
         desired = not original
-        resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}"), {"mute": desired})
-        assert_true(resp.status == 200, f"{target.label}: mute POST returned {resp.status}")
-        current = bool(read_status(target)["master"]["mute"])
-        assert_true(current == desired, f"{target.label}: mute did not change to {desired}")
-        http_json("POST", target.path(f"/devices/{target.device_id}"), {"mute": original})
-        restored = bool(read_status(target)["master"]["mute"])
-        assert_true(restored == original, f"{target.label}: mute did not restore")
+        try:
+            resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}"), {"mute": desired})
+            assert_true(resp.status == 200, f"{target.label}: mute POST returned {resp.status}")
+            current = bool(read_status(target)["master"]["mute"])
+            assert_true(current == desired, f"{target.label}: mute did not change to {desired}")
+        finally:
+            put_back("mute", lambda: set_master_mute(target, original))
         return f"{original} -> {desired} -> {original}"
 
     harness.run_step(section, "POST /devices/{id} mute change + restore", mute_step)
 
     def toggle_mute_step() -> str:
         before = bool(read_status(target)["master"]["mute"])
-        resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/volume/toggle_mute"))
-        assert_true(resp.status == 200, f"{target.label}: toggle_mute returned {resp.status}")
-        mid = bool(read_status(target)["master"]["mute"])
-        assert_true(mid != before, f"{target.label}: toggle_mute did not change mute")
-        resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/volume/toggle_mute"))
-        assert_true(resp.status == 200, f"{target.label}: second toggle_mute returned {resp.status}")
-        after = bool(read_status(target)["master"]["mute"])
-        assert_true(after == before, f"{target.label}: second toggle_mute did not restore mute")
+        try:
+            resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/volume/toggle_mute"))
+            assert_true(resp.status == 200, f"{target.label}: toggle_mute returned {resp.status}")
+            mid = bool(read_status(target)["master"]["mute"])
+            assert_true(mid != before, f"{target.label}: toggle_mute did not change mute")
+            resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/volume/toggle_mute"))
+            assert_true(resp.status == 200, f"{target.label}: second toggle_mute returned {resp.status}")
+            after = bool(read_status(target)["master"]["mute"])
+            assert_true(after == before, f"{target.label}: second toggle_mute did not restore mute")
+        finally:
+            put_back("mute", lambda: set_master_mute(target, before))
         return f"{before} -> {mid} -> {after}"
 
     harness.run_step(section, "POST /devices/{id}/volume/toggle_mute", toggle_mute_step)
@@ -1290,13 +1352,13 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
         if slot_count <= 1:
             raise StepFailed(f"{target.label}: only {slot_count} preset available")
         desired = (original + 1) % slot_count
-        resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/preset/{desired}"))
-        assert_true(resp.status == 200, f"{target.label}: preset POST returned {resp.status}")
-        current = int(read_status(target)["master"]["preset"])
-        assert_true(current == desired, f"{target.label}: preset did not change to {desired}")
-        http_json("POST", target.path(f"/devices/{target.device_id}/preset/{original}"))
-        restored = int(read_status(target)["master"]["preset"])
-        assert_true(restored == original, f"{target.label}: preset did not restore")
+        try:
+            resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/preset/{desired}"))
+            assert_true(resp.status == 200, f"{target.label}: preset POST returned {resp.status}")
+            current = int(read_status(target)["master"]["preset"])
+            assert_true(current == desired, f"{target.label}: preset did not change to {desired}")
+        finally:
+            put_back("preset", lambda: set_master_preset(target, original))
         return f"{original} -> {desired} -> {original}"
 
     harness.run_step(section, "POST /devices/{id}/preset/{preset}", preset_step)
@@ -1307,21 +1369,29 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
         assert_true(desired is not None, f"{target.label}: no alternate source candidate")
         last_error = None
         success_source = None
-        for candidate in [desired, "usb", "toslink", "analog", "spdif"]:
-            if lower_source_name(candidate) == lower_source_name(original):
-                continue
-            resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/source/{candidate}"))
-            if resp.status == 200:
-                current = str(read_status(target)["master"]["source"])
-                success_source = current
-                break
-            last_error = f"{candidate} -> {resp.status} {resp.text.strip()}"
-        if success_source is None:
-            raise StepFailed(f"{target.label}: could not switch to an alternate source ({last_error})")
-        restore_name = lower_source_name(original)
-        http_json("POST", target.path(f"/devices/{target.device_id}/source/{restore_name}"))
-        restored = str(read_status(target)["master"]["source"])
-        assert_true(restored == original, f"{target.label}: source did not restore to {original}")
+
+        def restore_source() -> None:
+            if str(read_status(target)["master"]["source"]) == original:
+                return
+            http_json("POST", target.path(f"/devices/{target.device_id}/source/{lower_source_name(original)}"))
+            restored = str(read_status(target)["master"]["source"])
+            assert_true(restored == original, f"{target.label}: source did not restore to {original}")
+
+        try:
+            for candidate in [desired, "usb", "toslink", "analog", "spdif"]:
+                if lower_source_name(candidate) == lower_source_name(original):
+                    continue
+                resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/source/{candidate}"))
+                if resp.status == 200:
+                    success_source = str(read_status(target)["master"]["source"])
+                    assert_true(lower_source_name(success_source) == candidate,
+                                f"{target.label}: source {candidate} was accepted but reads {success_source}")
+                    break
+                last_error = f"{candidate} -> {resp.status} {resp.text.strip()}"
+            if success_source is None:
+                raise StepFailed(f"{target.label}: could not switch to an alternate source ({last_error})")
+        finally:
+            put_back("source", restore_source)
         return f"{original} -> {success_source} -> {original}"
 
     harness.run_step(section, "POST /devices/{id}/source/{source}", source_step)
@@ -1334,23 +1404,32 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
         output_gain = float(output0["gain"])
         desired_input_gain = choose_gain_delta(input_gain)
         desired_output_gain = choose_gain_delta(output_gain)
+        # Not saved, so a run that is cut short leaves the preset as it was.
         payload = {
+            "persist": False,
             "inputs": [{"index": int(input0["index"]), "gain": desired_input_gain}],
             "outputs": [{"index": int(output0["index"]), "gain": desired_output_gain}],
         }
-        resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/config"), payload)
-        assert_true(resp.status == 200, f"{target.label}: config POST returned {resp.status}")
-        changed = read_config(target)
-        approx_equal(float(changed["inputs"][0]["gain"]), desired_input_gain, tolerance=0.1)
-        approx_equal(float(changed["outputs"][0]["gain"]), desired_output_gain, tolerance=0.1)
         restore = {
+            "persist": False,
             "inputs": [{"index": int(input0["index"]), "gain": input_gain}],
             "outputs": [{"index": int(output0["index"]), "gain": output_gain}],
         }
-        http_json("POST", target.path(f"/devices/{target.device_id}/config"), restore)
-        restored = read_config(target)
-        approx_equal(float(restored["inputs"][0]["gain"]), input_gain, tolerance=0.1)
-        approx_equal(float(restored["outputs"][0]["gain"]), output_gain, tolerance=0.1)
+
+        def restore_gains() -> None:
+            http_json("POST", target.path(f"/devices/{target.device_id}/config"), restore)
+            restored = read_config(target)
+            approx_equal(float(restored["inputs"][0]["gain"]), input_gain, tolerance=0.1)
+            approx_equal(float(restored["outputs"][0]["gain"]), output_gain, tolerance=0.1)
+
+        try:
+            resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}/config"), payload)
+            assert_true(resp.status == 200, f"{target.label}: config POST returned {resp.status}")
+            changed = read_config(target)
+            approx_equal(float(changed["inputs"][0]["gain"]), desired_input_gain, tolerance=0.1)
+            approx_equal(float(changed["outputs"][0]["gain"]), desired_output_gain, tolerance=0.1)
+        finally:
+            put_back("input and output gain", restore_gains)
         return f"input0 {input_gain}->{desired_input_gain}, output0 {output_gain}->{desired_output_gain}"
 
     harness.run_step(section, "POST /devices/{id}/config gain change + restore", config_write_step)
@@ -1394,6 +1473,10 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
             assert_true(observed(read_config(target)) == observed(before), "a refused request changed the configuration")
         finally:
             after = read_config(target)
+            preset = observed(before)[2]
+            if observed(after)[2] != preset:
+                put_back("preset", lambda: set_master_preset(target, int(preset)))
+                after = read_config(target)
             if observed(after)[:2] != observed(before)[:2]:
                 restore = {"index": index, "gain": gain}
                 if output.get("delay") is not None:
@@ -1408,15 +1491,24 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
         before = read_config(target)
         before_fp = extract_input_peq_fingerprint(before)
         url = target.path(f"/devices/{target.device_id}/measurement-mode")
-        resp, data = http_json("POST", url)
-        # The 2x4 HD can't report bypass switches, so a controller that hasn't
-        # written or restored them must refuse.
-        if resp.status == 409 and "isn't known which filters" in resp.text:
-            raise StepSkipped(f"refused, bypass switches unknown: {data['error']}")
-        assert_true(resp.status == 200 and data.get("status") == "measurement_mode_active",
-                    f"{target.label}: measurement-mode enter returned {resp.status}{error_detail(data)}")
         restored = False
+
+        def leave_measurement_mode() -> None:
+            resp, data = http_json("POST", url + "/restore")
+            nothing_saved = resp.status == 404 and "measurement mode is not active" in resp.text
+            assert_true(resp.status == 200 or nothing_saved,
+                        f"measurement-mode restore returned {resp.status}{error_detail(data)}")
+
+        may_be_bypassed = True
         try:
+            resp, data = http_json("POST", url)
+            may_be_bypassed = resp.status == 200 or resp.status >= 500
+            # The 2x4 HD can't report bypass switches, so a controller that hasn't
+            # written or restored them must refuse.
+            if resp.status == 409 and "isn't known which filters" in resp.text:
+                raise StepSkipped(f"refused, bypass switches unknown: {data['error']}")
+            assert_true(resp.status == 200 and data.get("status") == "measurement_mode_active",
+                        f"{target.label}: measurement-mode enter returned {resp.status}{error_detail(data)}")
             entered = read_config(target)
             entered_fp = extract_input_peq_fingerprint(entered)
             assert_true(any(item[2] for item in entered_fp), f"{target.label}: measurement mode did not bypass any PEQ band")
@@ -1425,9 +1517,8 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
             assert_true(restored and data.get("status") == "measurement_mode_restored",
                         f"{target.label}: measurement-mode restore returned {resp.status}{error_detail(data)}")
         finally:
-            if not restored:
-                with contextlib.suppress(Exception):
-                    http_json("POST", url + "/restore")
+            if may_be_bypassed and not restored:
+                put_back("the filters measurement mode bypassed", leave_measurement_mode)
         after = read_config(target)
         after_fp = extract_input_peq_fingerprint(after)
         assert_true(after_fp == before_fp, f"{target.label}: measurement mode restore did not restore the original PEQ fingerprint")
@@ -1469,34 +1560,53 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
             assert_true(resp.status == 200 and int(read_status(target)["master"]["preset"]) == preset,
                         f"preset {preset} did not become active (POST returned {resp.status})")
 
-        def write(gain: float) -> None:
+        def write(gain: float, **options: bool) -> None:
             resp, data = http_json("POST", target.path(f"/devices/{target.device_id}/config"),
-                                   {"persist": True, "outputs": [{"index": index, "gain": gain}]})
-            assert_true(resp.status == 200, f"persisted gain write returned {resp.status}{error_detail(data)}")
+                                   {**options, "outputs": [{"index": index, "gain": gain}]})
+            assert_true(resp.status == 200, f"gain write returned {resp.status}{error_detail(data)}")
 
-        try:
-            write(desired)
+        def gain_after_reload() -> float:
             select(other_preset)
             select(original_preset)
-            approx_equal(float(read_config(target)["outputs"][0]["gain"]), desired, tolerance=0.1)
-        finally:
-            # Never write the gain while another preset is active.
+            return float(read_config(target)["outputs"][0]["gain"])
+
+        def backed_up() -> list[Any]:
+            resp, data = http_json("GET", target.path(f"/devices/{target.device_id}/snapshot"), timeout=300.0)
+            assert_true(resp.status == 200, f"snapshot export returned {resp.status}{error_detail(data)}")
+            return [preset["shadow"] for preset in data["presets"]]
+
+        def restore_saved_gain() -> None:
             select(original_preset)
             write(original)
             approx_equal(float(read_config(target)["outputs"][0]["gain"]), original, tolerance=0.1)
-        return f"output{index} {desired} dB kept over preset {original_preset}->{other_preset}->{original_preset}"
+
+        baseline = backed_up()
+        try:
+            write(desired)
+            approx_equal(gain_after_reload(), desired, tolerance=0.1)
+            write(desired - 1.0, persist=False)
+            approx_equal(gain_after_reload(), desired, tolerance=0.1)
+            changed = [slot for slot, (old, new) in enumerate(zip(baseline, backed_up())) if old != new]
+            assert_true(changed == [original_preset],
+                        f"a backup after the change differs in presets {changed}, expected [{original_preset}]")
+        finally:
+            # Never write the gain while another preset is active.
+            put_back("the preset and its saved gain", restore_saved_gain)
+        assert_true(backed_up() == baseline, "a backup doesn't show the gain that was put back")
+        return (f"output{index} {desired} dB kept over preset {original_preset}->{other_preset}->{original_preset}"
+                " and backed up; a temporary gain was gone")
 
     if harness.args.allow_destructive:
-        harness.run_step(section, "persisted gain survives a preset change", persist_step)
+        harness.run_step(section, "a gain survives a preset change unless it is temporary", persist_step)
     else:
-        harness.skip(section, "persisted gain survives a preset change", "--allow-destructive not set")
+        harness.skip(section, "a gain survives a preset change unless it is temporary", "--allow-destructive not set")
 
     if harness.args.allow_destructive:
         def preset_copy_step() -> str:
             resp = http_request(
                 "POST",
                 target.path(f"/devices/{target.device_id}/preset/copy"),
-                timeout=max(35.0, harness.args.timeout),
+                timeout=max(90.0, harness.args.timeout),
             )
             assert_true(resp.status == 200, f"{target.label}: preset copy returned {resp.status}")
             read_status(target)
@@ -1508,6 +1618,19 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
 
     if target.kind == "esp32":
         def busy_negative_step() -> str:
+            mute = bool(read_status(target)["master"]["mute"])
+
+            def restore_mute() -> None:
+                if bool(read_status(target)["master"]["mute"]) != mute:
+                    set_master_mute(target, mute)
+
+            try:
+                send_bad_requests()
+            finally:
+                put_back("mute", restore_mute)
+            return "400/404/413 negative paths"
+
+        def send_bad_requests() -> None:
             resp = http_request(
                 "POST",
                 target.path(f"/devices/{target.device_id}"),
@@ -1553,7 +1676,6 @@ def run_common_http_suite(harness: Harness, target: Target) -> None:
                 headers={"Content-Type": "application/json"},
             )
             assert_true(resp.status == 413, f"{target.label}: oversized body expected 413, got {resp.status}")
-            return "400/404/413 negative paths"
 
         harness.run_step(section, "negative HTTP paths", busy_negative_step)
     else:
@@ -1739,26 +1861,24 @@ def run_audio_steps(harness: Harness, target: Target) -> None:
                 },
             )
             assert_true(play_resp.status == 200, f"busy-test playback returned {play_resp.status}")
+            device = target.path(f"/devices/{target.device_id}")
             deadline = time.time() + 2.0
             status_code = None
-            devices_code = None
-            saw_busy = False
-            while time.time() < deadline:
-                status = http_request("GET", target.path(f"/devices/{target.device_id}"))
-                devices = http_request("GET", target.path("/api/2/devices"))
-                status_code = status.status
-                devices_code = devices.status
-                if status_code == 409 and devices_code == 409:
-                    saw_busy = True
-                    break
+            while status_code != 409 and time.time() < deadline:
+                status_code = http_request("GET", device).status
                 time.sleep(0.1)
-            assert_true(
-                saw_busy,
-                f"{target.label}: playback busy guard expected 409/409, got {status_code}/{devices_code}",
-            )
+            change, _ = http_json("POST", device, {}, headers={"Origin": PAGE_ORIGIN})
+            devices = http_request("GET", target.path("/api/2/devices"))
             if isinstance(play_data, dict):
                 wait_for_playback_completion(target, play_data, timeout=harness.args.reconnect_timeout)
-            return "busy guard returned 409 during active playback"
+            assert_true(
+                (status_code, change.status, devices.status) == (409, 409, 200),
+                f"{target.label}: status, a change and the ezBEQ page's list during playback expected 409/409/200, "
+                f"got {status_code}/{change.status}/{devices.status}",
+            )
+            allowed = change.headers.get("Access-Control-Allow-Origin")
+            assert_true(allowed == PAGE_ORIGIN, f"{target.label}: the refused change allows origin {allowed!r}")
+            return "status and changes got 409 during playback, the ezBEQ page kept its list"
 
         harness.run_step(section, "playback busy guard", playback_busy_step)
     else:
@@ -1826,6 +1946,30 @@ def run_transport_suite(harness: Harness, target: Target) -> None:
         return "oversized command answered with 00"
 
     harness.run_step(section, "TCP bridge error frame", tcp_refusal_step, abort_on_fail=False)
+
+    def http_close_step() -> str:
+        with socket.create_connection((target.host, target.port), timeout=harness.args.timeout) as sock:
+            sock.sendall(f"GET /devices HTTP/1.1\r\nHost: {target.host}\r\nConnection: close\r\n\r\n".encode())
+            answer = b""
+            try:
+                while chunk := sock.recv(4096):
+                    answer += chunk
+            except TimeoutError as exc:
+                raise StepFailed(f"{target.label}: connection still open after an answer to Connection: close") from exc
+        assert_true(b" 200" in answer.split(b"\r\n")[0], f"{target.label}: unexpected answer {answer[:40]!r}")
+        return "answered, then closed"
+
+    harness.run_step(section, "HTTP Connection: close", http_close_step, abort_on_fail=False)
+
+    def crowded_step() -> str:
+        with contextlib.ExitStack() as idle:
+            for port in [target.tcp_port] * 4 + [target.port] * 16:
+                idle.enter_context(socket.create_connection((target.host, port), timeout=harness.args.timeout))
+            resp = http_request("GET", target.path("/devices"), timeout=harness.args.timeout)
+        assert_true(resp.status == 200, f"{target.label}: GET /devices returned {resp.status}")
+        return "answered beside 20 idle connections"
+
+    harness.run_step(section, "HTTP beside idle connections", crowded_step, abort_on_fail=False)
 
 
 def run_cli_suite(harness: Harness, target: Target) -> None:
@@ -1975,7 +2119,10 @@ def run_cli_suite(harness: Harness, target: Target) -> None:
     def file_mode_step() -> str:
         baseline = read_status(target)
         original = float(baseline["master"]["volume"])
-        desired = choose_gain_delta(original)
+        reason = unrestorable_volume(target, original)
+        if reason:
+            raise StepSkipped(reason)
+        desired = choose_volume_delta(original, read_settings(target)["maxVolumeDb"])
         with tempfile.NamedTemporaryFile("w", prefix="minidsp-file-", suffix=".txt", delete=False) as tmp:
             tmp.write(f"gain -- {desired}\n")
             tmp.write(f"gain -- {original}\n")
@@ -1988,6 +2135,7 @@ def run_cli_suite(harness: Harness, target: Target) -> None:
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)
+            put_back("master volume", lambda: set_master_volume(target, original))
 
     harness.run_step(section, "minidsp -f <file>", file_mode_step)
 
@@ -2040,16 +2188,13 @@ def run_ezbeq_suite(harness: Harness, target: Target) -> None:
     entry_title = str(entry.get("formattedTitle") or entry.get("title") or entry_id)
     entry_author = str(entry.get("author") or "")
     slot = harness.args.ezbeq_slot
-    initial_state = read_ezbeq_devices(target)
-    initial_active_slot = next(
-        (item for item in initial_state["master"]["slots"] if item.get("active")),
-        None,
-    )
-    initial_active_slot_id = str(initial_active_slot["id"]) if initial_active_slot else "1"
 
-    def load_clear_step() -> str:
-        baseline_config = read_config(target)
-        baseline_fp = extract_input_peq_fingerprint(baseline_config)
+    def active_slot() -> int:
+        return int(read_status(target)["master"]["preset"]) + 1
+
+    def load_and_clear() -> None:
+        activate_slot(target, slot)
+        baseline = peq_bands(read_config(target))
         payload = {"entryId": entry_id, "title": entry_title, "author": entry_author}
         resp, data = http_json("PUT", target.path(f"/api/1/devices/master/filter/{slot}"), payload, timeout=max(10.0, harness.args.timeout))
         assert_true(resp.status == 200 and isinstance(data, dict), f"{target.label}: filter load returned {resp.status}")
@@ -2057,8 +2202,9 @@ def run_ezbeq_suite(harness: Harness, target: Target) -> None:
         slot_state = next((item for item in slots if str(item["id"]) == str(slot)), None)
         assert_true(slot_state is not None, f"{target.label}: loaded slot {slot} missing from response")
         assert_true(slot_state["last"] != "Empty", f"{target.label}: slot {slot} still empty after load")
-        changed_fp = extract_input_peq_fingerprint(read_config(target))
-        assert_true(changed_fp != baseline_fp, f"{target.label}: /config fingerprint did not change after BEQ load")
+        loaded = peq_bands(read_config(target))
+        changed = [band for band, value in loaded.items() if value != baseline.get(band)]
+        assert_true(bool(changed), f"{target.label}: no PEQ band in /config changed after BEQ load")
         resp, data = http_json("DELETE", target.path(f"/api/1/devices/master/filter/{slot}"), timeout=max(10.0, harness.args.timeout))
         assert_true(resp.status == 200 and isinstance(data, dict), f"{target.label}: filter clear returned {resp.status}")
         slot_state = next(
@@ -2066,22 +2212,40 @@ def run_ezbeq_suite(harness: Harness, target: Target) -> None:
             None,
         )
         assert_true(slot_state and slot_state["last"] == "Empty", f"{target.label}: slot {slot} did not clear")
-        http_json("PUT", target.path(f"/api/1/devices/master/config/{initial_active_slot_id}/active"))
-        restored_fp = extract_input_peq_fingerprint(read_config(target))
-        assert_true(restored_fp == baseline_fp, f"{target.label}: /config fingerprint did not restore after BEQ clear")
+        cleared = peq_bands(read_config(target))
+        playing = [band for band in changed if not band_is_cleared(cleared.get(band))]
+        assert_true(not playing, f"{target.label}: the film's filter still plays after clear in {', '.join(playing[:4])}")
+
+    def load_clear_step() -> str:
+        previous = active_slot()
+        before = peq_bands(read_config(target))
+        try:
+            load_and_clear()
+        finally:
+            put_back("active preset", lambda: activate_slot(target, previous))
+        if previous != slot:
+            assert_true(peq_bands(read_config(target)) == before,
+                        f"{target.label}: preset {previous} doesn't read as before the BEQ load")
         return f"slot {slot}: {entry_title}"
 
-    harness.run_step(section, "PUT/DELETE /api/1/devices/master/filter/{slot}", load_clear_step)
+    name = "PUT/DELETE /api/1/devices/master/filter/{slot}"
+    if harness.args.allow_destructive:
+        harness.run_step(section, name, load_clear_step)
+    else:
+        harness.skip(section, name, "--allow-destructive not set")
 
     def activate_step() -> str:
-        resp, data = http_json("PUT", target.path(f"/api/1/devices/master/config/{slot}/active"))
-        assert_true(resp.status == 200 and isinstance(data, dict), f"{target.label}: activate slot returned {resp.status}")
-        active = next(
-            (item for item in ezbeq_slots_from_document(data, context=f"{target.label}: activate response") if item["active"]),
-            None,
-        )
-        assert_true(active is not None and str(active["id"]) == str(slot), f"{target.label}: slot {slot} is not active")
-        http_json("PUT", target.path(f"/api/1/devices/master/config/{initial_active_slot_id}/active"))
+        previous = active_slot()
+        try:
+            resp, data = http_json("PUT", target.path(f"/api/1/devices/master/config/{slot}/active"))
+            assert_true(resp.status == 200 and isinstance(data, dict), f"{target.label}: activate slot returned {resp.status}")
+            active = next(
+                (item for item in ezbeq_slots_from_document(data, context=f"{target.label}: activate response") if item["active"]),
+                None,
+            )
+            assert_true(active is not None and str(active["id"]) == str(slot), f"{target.label}: slot {slot} is not active")
+        finally:
+            put_back("active preset", lambda: activate_slot(target, previous))
         return f"active slot {slot}"
 
     harness.run_step(section, "PUT /api/1/devices/master/config/{slot}/active", activate_step)
@@ -2089,11 +2253,16 @@ def run_ezbeq_suite(harness: Harness, target: Target) -> None:
     def patch_volume_step() -> str:
         original = float(read_status(target)["master"]["volume"])
         desired = choose_volume_delta(original, read_settings(target)["maxVolumeDb"])
-        resp, data = http_json("PATCH", target.path("/api/3/devices/master"), {"masterVolume": desired})
-        assert_true(resp.status == 200 and isinstance(data, dict), f"{target.label}: PATCH /api/3/devices/master returned {resp.status}")
-        approx_equal(float(read_status(target)["master"]["volume"]), desired, tolerance=0.1)
-        http_json("PATCH", target.path("/api/3/devices/master"), {"masterVolume": original})
-        approx_equal(float(read_status(target)["master"]["volume"]), original, tolerance=0.1)
+        def restore_volume() -> None:
+            http_json("PATCH", target.path("/api/3/devices/master"), {"masterVolume": original})
+            approx_equal(float(read_status(target)["master"]["volume"]), original, tolerance=0.1)
+
+        try:
+            resp, data = http_json("PATCH", target.path("/api/3/devices/master"), {"masterVolume": desired})
+            assert_true(resp.status == 200 and isinstance(data, dict), f"{target.label}: PATCH /api/3/devices/master returned {resp.status}")
+            approx_equal(float(read_status(target)["master"]["volume"]), desired, tolerance=0.1)
+        finally:
+            put_back("master volume", restore_volume)
         return f"{original} -> {desired} -> {original}"
 
     reason = unrestorable_volume(target, float(read_status(target)["master"]["volume"]))
@@ -2143,6 +2312,48 @@ def run_ezbeq_suite(harness: Harness, target: Target) -> None:
         return ",".join(sorted(k for k in kinds if k))
 
     harness.run_step(section, "WS /ws catalogue + levels", ezbeq_ws_step)
+
+    def ezbeq_push_step() -> str:
+        import websockets
+
+        original = float(read_status(target)["master"]["volume"])
+        desired = choose_volume_delta(original, read_settings(target)["maxVolumeDb"])
+
+        def set_volume(volume: float) -> None:
+            resp, _ = http_json("POST", target.path(f"/devices/{target.device_id}"), {"volume": volume})
+            assert_true(resp.status == 200, f"{target.label}: volume POST returned {resp.status}")
+
+        async def shown(ws: Any, volume: float) -> None:
+            async def wait() -> None:
+                while True:
+                    message = json.loads(await ws.recv())
+                    if message.get("message") == "DeviceState" and abs(message["data"]["masterVolume"] - volume) < 0.1:
+                        return
+
+            try:
+                await asyncio.wait_for(wait(), harness.args.timeout)
+            except asyncio.TimeoutError:
+                raise StepFailed(f"{target.label}: an open ezBEQ page never got the volume {volume}") from None
+
+        async def change_elsewhere() -> float:
+            async with websockets.connect(target.ezbeq_ws_url(), open_timeout=harness.args.timeout,
+                                          ping_interval=None, close_timeout=harness.args.timeout) as ws:
+                await shown(ws, original)
+                started = time.monotonic()
+                await asyncio.to_thread(set_volume, desired)
+                await shown(ws, desired)
+                return time.monotonic() - started
+
+        try:
+            elapsed = asyncio.run(change_elsewhere())
+        finally:
+            put_back("master volume", lambda: set_volume(original))
+        return f"shown after {elapsed:.1f} s"
+
+    if reason:
+        harness.skip(section, "WS /ws shows a volume changed elsewhere", reason)
+    else:
+        harness.run_step(section, "WS /ws shows a volume changed elsewhere", ezbeq_push_step)
 
     def hosted_ui_step() -> str:
         root = http_request("GET", target.path("/"))
@@ -2283,7 +2494,7 @@ def run_upstream_ezbeq_suite(harness: Harness, target: Target) -> None:
 
         harness.run_step(section, "GET /api/1/devices/master/levels", levels_step)
 
-        def load_clear_step() -> str:
+        def load_and_clear() -> None:
             resp, data = http_json(
                 "GET",
                 upstream_target.path("/api/1/search?title=" + urllib.parse.quote(harness.args.ezbeq_title)),
@@ -2331,9 +2542,20 @@ def run_upstream_ezbeq_suite(harness: Harness, target: Target) -> None:
                 None,
             )
             assert_true(slot_state and slot_state["last"] == "Empty", "upstream ezBEQ slot did not clear")
+
+        def load_clear_step() -> str:
+            previous = int(read_status(target)["master"]["preset"])
+            try:
+                load_and_clear()
+            finally:
+                put_back("active preset", lambda: set_master_preset(target, previous))
             return f"slot {harness.args.ezbeq_slot} load + clear"
 
-        harness.run_step(section, "PUT/DELETE filter through real upstream ezBEQ", load_clear_step)
+        name = "PUT/DELETE filter through real upstream ezBEQ"
+        if harness.args.allow_destructive:
+            harness.run_step(section, name, load_clear_step)
+        else:
+            harness.skip(section, name, "--allow-destructive not set")
     finally:
         cleanup_spawned_ezbeq(spawned)
 
@@ -2388,8 +2610,10 @@ def assert_snapshot_busy(harness: Harness, target: Target, artifacts: SnapshotAr
     def timed_request(method: str, path: str, payload: Any, evidence: dict[str, Any]) -> None:
         evidence.update({"method": method, "path": path, "startedAt": time.monotonic()})
         try:
-            resp, _ = http_json(method, target.path(path), payload, timeout=harness.args.timeout)
+            resp, _ = http_json(method, target.path(path), payload, headers={"Origin": PAGE_ORIGIN},
+                                timeout=harness.args.timeout)
             evidence["status"] = resp.status
+            evidence["allowedOrigin"] = resp.headers.get("Access-Control-Allow-Origin")
         except SafetyStop:
             raise
         except Exception as exc:
@@ -2452,9 +2676,13 @@ def assert_snapshot_busy(harness: Harness, target: Target, artifacts: SnapshotAr
         requests = [*refused, firmware_observed, probe_observed]
         # An export of trusted presets can be answered from the board's cache
         # before the other requests are even sent.
-        if method == "GET" and all("error" not in evidence and evidence["startedAt"] >= result["completedAt"]
-                                   for evidence in requests):
-            raise StepSkipped(f"export answered in {result['completedAt'] - result['startedAt']:.2f} s, before the "
+        held = any(evidence["startedAt"] < result["headersAt"]
+                   and evidence["completedAt"] > result["headersAt"] + SCHEDULING_TOLERANCE_SEC
+                   and (evidence is firmware_observed or evidence.get("status") == 409)
+                   for evidence in [*refused, firmware_observed])
+        if (method == "GET" and not held and all("error" not in evidence for evidence in requests)
+                and any(evidence["startedAt"] >= result["headersAt"] for evidence in requests)):
+            raise StepSkipped(f"export answered in {result['headersAt'] - result['startedAt']:.2f} s, before the "
                               "concurrent requests started; the POST restore checks concurrency")
         for evidence in requests:
             assert_true("error" not in evidence, f"concurrent request failed: {evidence}")
@@ -2467,6 +2695,10 @@ def assert_snapshot_busy(harness: Harness, target: Target, artifacts: SnapshotAr
         for evidence in refused:
             assert_true(evidence["status"] == 409,
                         f"concurrent {evidence['method']} {evidence['path']} expected 409, got {evidence['status']}")
+        for evidence in requests:
+            assert_true(evidence["allowedOrigin"] == PAGE_ORIGIN,
+                        f"a page at {PAGE_ORIGIN} can't read the answer to {evidence['method']} {evidence['path']}: "
+                        f"allowed origin {evidence['allowedOrigin']!r}")
         assert_true(firmware_observed["status"] == 200, f"GET /firmware returned {firmware_observed['status']}")
         assert_true(probe_observed["status"] in {200, 409}, f"status probe returned {probe_observed['status']}")
         return "second snapshot, master and config writes got 409 while the snapshot ran; board kept answering"
@@ -2600,9 +2832,10 @@ def plan_lines(args: argparse.Namespace) -> list[str]:
         lines += ["  HTTP control/config/measurement-mode compatibility (with local restores)",
                   "  settings: GET shape / ceiling-aware volume steps / above-ceiling rattle rejection (audio, ceiling <= -35.5 dB)",
                   "  refused writes (400/501) name the field and write nothing",
-                  "  raw WebSocket / TCP (with error frame) / CLI flags, URLs and environment compatibility"]
+                  "  raw WebSocket / TCP (with error frame) / CLI flags, URLs and environment compatibility",
+                  "  HTTP Connection: close / HTTP beside idle connections"]
         if args.allow_destructive:
-            lines.append("  destructive: same-value settings POST and restore / persisted gain over a preset change / preset copy / ESP32 ezBEQ overwrite")
+            lines.append("  destructive: same-value settings POST and restore / saved and temporary gains over a preset change / preset copy / ESP32 ezBEQ film load and clear, and overwrite")
         if args.allow_audio:
             lines += ["  confirm audio (interactive YES or --yes-i-know)",
                       "  audio: set and verify -35 dB / announce / sweep-only / marker-only / combined / legacy rejection / ESP32 busy",
@@ -2611,8 +2844,9 @@ def plan_lines(args: argparse.Namespace) -> list[str]:
                 lines.append("  audio: /play/stop during a sweep reports stopped")
         if target.kind == "esp32":
             lines.append("  embedded ezBEQ REST/WS / firmware status shape / hosted bundle / updater compatibility")
+            lines.append("  WS /ws shows a volume changed elsewhere")
         if args.run_upstream_ezbeq:
-            lines.append("  optional spawned upstream ezBEQ interoperability")
+            lines.append("  optional spawned upstream ezBEQ interoperability (film load and clear only with --allow-destructive)")
         if args.destructive_profile == "full":
             lines += ["  restore baseline before recovery",
                       "  confirm each reset/reboot (interactive YES or --yes-i-know)",
@@ -2703,8 +2937,8 @@ def run_esp32_specific_suite(harness: Harness, target: Target) -> None:
         assert_true(version.status == 200 and version.text.strip(), f"{target.label}: /version.txt failed")
         root = http_request("GET", target.path("/"))
         assert_true(root.status == 200 and "ezbeq" in root.text.lower(), f"{target.label}: hosted UI did not load")
-        entries = read_catalogue_entries(target)
-        assert_true(len(entries) >= 1, f"{target.label}: cached /database.json entries list was empty")
+        entries = read_catalogue_entries(target, refresh=True)
+        assert_true(len(entries) >= 1, f"{target.label}: /database.json entries list was empty")
         return f"{version.text.strip()} entries={len(entries)}"
 
     harness.run_step(section, "hosted bundle endpoints", bundle_step)

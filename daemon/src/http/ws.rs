@@ -7,6 +7,7 @@ use axum::extract::{FromRequest, Path, Query, State, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use minidsp::client::{ClientError, MiniDspClient};
 use minidsp_protocol::commands;
+use minidsp_protocol::programs::BridgeProgram;
 use minidsp_protocol::status::DeviceStatus;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -147,26 +148,40 @@ pub(super) async fn ws_raw_bridge(
     Path(id): Path<usize>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<impl IntoResponse> {
-    let client = get_ready_device_or_404(&state, id).await?;
-    Ok(ws.on_upgrade(move |socket| ws_raw_handler(socket, client, state)))
+    get_ready_device_or_404(&state, id).await?;
+    Ok(ws.on_upgrade(move |socket| ws_raw_handler(socket, id, state)))
 }
 
-async fn ws_raw_handler(
+/// A device that is connected again meanwhile gets a new client.
+async fn ws_raw_handler(socket: WebSocket, id: usize, state: Arc<DaemonState>) {
+    let mut program = BridgeProgram::default();
+    serve_raw_frames(socket, id, &state, &mut program).await;
+    if let Some(client) = state.get_device(id).await {
+        client.note_gone(program.id());
+    }
+}
+
+async fn serve_raw_frames(
     mut socket: WebSocket,
-    client: Arc<minidsp::client::MiniDspClient>,
-    state: Arc<DaemonState>,
+    id: usize,
+    state: &DaemonState,
+    program: &mut BridgeProgram,
 ) {
     while let Some(msg) = socket.recv().await {
         match msg {
             Ok(Message::Binary(data)) => {
                 // Decode frame and execute
                 if let Some(payload) = minidsp_protocol::packet::decode_frame(&data) {
-                    let resp = crate::bridge::execute_raw_bridge_command(&state, &client, payload)
-                        .await
-                        .unwrap_or_else(|err| {
-                            tracing::warn!("WebSocket bridge command error: {err}");
-                            vec![commands::RESP_ERROR]
-                        });
+                    let Some(client) = state.get_device(id).await else {
+                        return;
+                    };
+                    let resp =
+                        crate::bridge::execute_raw_bridge_command(state, &client, program, payload)
+                            .await
+                            .unwrap_or_else(|err| {
+                                tracing::warn!("WebSocket bridge command error: {err}");
+                                vec![commands::RESP_ERROR]
+                            });
                     let frame = minidsp_protocol::packet::encode_frame(&resp);
                     if socket.send(Message::Binary(frame.into())).await.is_err() {
                         return;

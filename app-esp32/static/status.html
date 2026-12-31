@@ -62,6 +62,10 @@ details[open]{padding-bottom:1rem}
 label{display:block;min-width:0}
 button,details p,details label,#message:not(:empty),#result:not(:empty){margin:.85rem 0}
 #password-form button{margin:.35rem 0}
+#beq-outputs{display:grid;grid-template-columns:1fr 1fr;max-width:23rem}
+#beq-outputs label{display:flex;align-items:center;gap:.6rem;min-height:2.75rem;margin:0;cursor:pointer}
+#beq-outputs input{width:1.25rem;height:1.25rem;min-height:0;margin:0}
+#beq strong{color:var(--ink)}
 #clear-password,#logout{color:var(--ink);background:none;border-color:var(--edge)}
 #schedule{padding-left:2.5rem;max-height:17rem;overflow:auto;font-size:.9rem}
 li{padding:.35rem}
@@ -129,6 +133,15 @@ progress::-webkit-progress-value{background:var(--hot)}
 <p>Leave blank for no limit. The front knob and remote bypass this setting.</p>
 <button id="save-settings" disabled>Save maximum volume</button>
 <p id="settings-message" role="status"></p>
+</form></details>
+<details id="beq" hidden><summary>Outputs for BEQ filters</summary>
+<form id="beq-form">
+<p id="beq-why"></p>
+<p id="beq-pick">Choose the outputs that play bass, such as your subwoofer outputs.</p>
+<div id="beq-outputs" role="group" aria-labelledby="beq-pick" aria-describedby="beq-risk"></div>
+<p id="beq-risk"><strong>Loading a film replaces the PEQ filters on the selected outputs.</strong> This can erase your subwoofer correction.</p>
+<button>Save outputs</button>
+<p id="beq-message" role="status"></p>
 </form></details>
 <details><summary>Device password</summary>
 <p id="password-state">Checking…</p>
@@ -304,6 +317,39 @@ $('settings-form').onsubmit = async event => {
   } catch (e) { $('settings-message').textContent = e.message; }
   finally { $('save-settings').disabled = false; }
 };
+let beqSerial, beqDirty = false;
+function renderBeq({inputBands, outputCount, outputs, serial}) {
+  beqSerial = serial; beqDirty = false;
+  $('beq').hidden = inputBands >= 10 || !outputCount;
+  $('beq-why').textContent = inputBands ? `Each input holds ${inputBands} filters. Some films need up to 10. The extra filters go to the outputs you choose.` : 'This miniDSP has no input filters. Choose at least one output before loading a film.';
+  if (!inputBands && !outputs.length) $('beq').open = true;
+  $('beq-outputs').replaceChildren(...Array.from({length:outputCount}, (_, output) => {
+    const label = document.createElement('label'), box = document.createElement('input');
+    box.type = 'checkbox'; box.value = output; box.checked = outputs.includes(output);
+    label.append(box, `Output ${output + 1}`);
+    return label;
+  }));
+}
+async function readBeq(serial) {
+  if (serial === beqSerial) return;
+  $('beq').hidden = true;
+  try { renderBeq(await request('/settings/beq-outputs')); } catch (e) {}
+}
+$('beq').ontoggle = async () => {
+  if (!$('beq').open || beqDirty) return;
+  beqMessage('');
+  try { renderBeq(await request('/settings/beq-outputs')); } catch (e) {}
+};
+function beqMessage(text, error) { $('beq-message').textContent = text; $('beq-message').className = error ? 'error' : ''; }
+$('beq-form').onchange = () => { beqDirty = true; beqMessage(''); };
+$('beq-form').onsubmit = async event => {
+  event.preventDefault();
+  const outputs = Array.from($('beq-outputs').querySelectorAll(':checked'), box => Number(box.value));
+  try {
+    renderBeq(await request('/settings/beq-outputs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({outputs, serial:beqSerial})}));
+    beqMessage('Outputs saved.');
+  } catch (e) { beqMessage(e.message, true); }
+};
 async function pollDevice() {
   try {
     renderSettings(await request('/settings'));
@@ -314,6 +360,7 @@ async function pollDevice() {
     $('ip').textContent = info.wifi.ip || '—'; $('device').textContent = 'miniDSP' + (info.usb.device ? ' ' + info.usb.device.replace('2x4HD','2x4 HD') : ''); $('serial').textContent = info.usb.serial ?? '—';
     checked = true;
     deviceDown = false;
+    if (connected) await readBeq(info.usb.serial);
     if (connected && playRead && !rattle.playing && !playBusy && !playDown) try {
       const m = (await request('/devices/0')).master;
       $('volume').textContent = m.volume.toFixed(1).replace('-','−');

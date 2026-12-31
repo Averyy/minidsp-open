@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Channel, Family, Matrix, Names, check, compressor, numbered, some};
+use common::{Channel, Family, Matrix, Names, bands, check, compressor, numbered, some};
 use minidsp_protocol::device::{dsp::DspTable, probe};
 use serde_json::Value;
 
@@ -41,7 +41,7 @@ fn load(hw_id: u8, dsp_version: u8) -> (Names, &'static DspTable) {
 }
 
 fn peq(channel: usize) -> Vec<String> {
-    numbered(&format!("PEQ_{channel}_"), 1..=10)
+    bands(&format!("PEQ_{channel}_"), 10)
 }
 
 fn input(n: usize) -> Channel {
@@ -57,7 +57,7 @@ fn output(c: usize) -> Channel {
     Channel {
         delay: some(format!("Delay_{c}_0")),
         polarity: some(format!("polarity_out_{c}_0")),
-        crossover: Some((format!("BPF_{c}_1"), format!("BPF_{c}_5"))),
+        crossover: vec![format!("BPF_{c}_1"), format!("BPF_{c}_5")],
         compressor: compressor(c),
         ..input(c)
     }
@@ -76,35 +76,38 @@ fn mixer(rows: u8, cols: u8) -> Option<Matrix> {
 }
 
 #[test]
-fn dsp_100_matches_its_xml() {
-    let (names, table) = load(10, 100);
-    let family = Family {
-        inputs: (1..=2).map(input).collect(),
-        outputs: (3..=6)
-            .map(|c| Channel {
-                fir: fir(c),
-                ..output(c)
-            })
-            .collect(),
-        routing: Some(Matrix {
-            rows: 2,
-            cols: 4,
-            cell: |r, c| format!("MixerNxMSmoothed1_{r}_{c}"),
-        }),
-        input_meters: numbered("Meter02_C1_", 1..=2),
-        output_meters: numbered("Meter10_C1_", 3..=6),
-        ..Default::default()
-    };
-    check(&names, table, &family);
-    for (index, out) in table.outputs.iter().enumerate() {
-        let fir = out.fir.unwrap();
-        assert_eq!((usize::from(fir.index), fir.max_taps), (index, 2048));
+fn dsp_99_and_100_match_their_xml() {
+    for dsp_version in [99, 100] {
+        let (names, table) = load(10, dsp_version);
+        let family = Family {
+            inputs: (1..=2).map(input).collect(),
+            outputs: (3..=6)
+                .map(|c| Channel {
+                    fir: fir(c),
+                    ..output(c)
+                })
+                .collect(),
+            routing: Some(Matrix {
+                rows: 2,
+                cols: 4,
+                cell: |r, c| format!("MixerNxMSmoothed1_{r}_{c}"),
+            }),
+            input_meters: numbered("Meter02_C1_", 1..=2),
+            output_meters: numbered("Meter10_C1_", 3..=6),
+            ..Default::default()
+        };
+        check(&names, table, &family);
+        for (index, out) in table.outputs.iter().enumerate() {
+            let fir = out.fir.unwrap();
+            assert_eq!((usize::from(fir.index), fir.max_taps), (index, 2048));
+        }
     }
 }
 
 fn check_dirac_stereo(hw_id: u8, dsp_version: u8, outputs: usize) {
     let (names, table) = load(hw_id, dsp_version);
     let family = Family {
+        inputs: vec![Channel::default(), Channel::default()],
         outputs: (1..=outputs).map(output).collect(),
         routing: mixer(2, outputs as u8),
         input_meters: numbered("Meter_D_In_", 1..=2),
@@ -145,6 +148,7 @@ fn dsp_110_matches_its_xml() {
         routing_polarity: true,
         input_meters: numbered("Meter_In_", 1..=2),
         output_meters: numbered("Meter_Out_", 3..=10),
+        ..Default::default()
     };
     check(&names, table, &family);
 }
@@ -152,14 +156,28 @@ fn dsp_110_matches_its_xml() {
 fn check_ht(dsp_version: u8, input_peqs: usize, first_output: usize) {
     let (names, table) = load(31, dsp_version);
     let family = Family {
-        inputs: (1..=input_peqs)
+        inputs: (1..=8)
             .map(|n| Channel {
-                peq: peq(n),
+                mute: some(format!("BM_DGain_{n}_status")),
+                gain: some(format!("BM_DGain_{n}")),
+                peq: if n <= input_peqs { peq(n) } else { Vec::new() },
                 ..Default::default()
             })
             .collect(),
-        outputs: (first_output..first_output + 8).map(output).collect(),
+        outputs: (1..=8)
+            .map(|n| {
+                let mut output = output(first_output + n - 1);
+                let bass = [1, 5].map(|filter| format!("BM_BPF_{n}_{filter}"));
+                output.crossover.extend(bass);
+                output
+            })
+            .collect(),
         routing: Some(Matrix {
+            rows: 9,
+            cols: 8,
+            cell: |r, c| format!("BM_Mixer_{}_{}", r + 1, c + 1),
+        }),
+        output_mixer: Some(Matrix {
             rows: 8,
             cols: 8,
             cell: |r, c| format!("Out_Mixer_{r}_{c}"),
@@ -167,32 +185,9 @@ fn check_ht(dsp_version: u8, input_peqs: usize, first_output: usize) {
         routing_polarity: true,
         input_meters: numbered("Meter_In_", 1..=8),
         output_meters: numbered("Meter_Out_", first_output..=first_output + 7),
+        ..Default::default()
     };
     check(&names, table, &family);
-
-    let bm = table.bass_management.unwrap();
-    let name = |name: &str| names.0[name];
-    assert_eq!(bm.gain_status_base, name("BM_DGain_1_status"));
-    assert_eq!(bm.gain_base, name("BM_DGain_1"));
-    let matrix = bm.bm_routing;
-    assert_eq!((matrix.rows, matrix.cols), (9, 8));
-    assert!(matrix.is_lfe_row(8) && !matrix.is_lfe_row(7));
-    assert_eq!(matrix.status_addr(9, 0), None);
-    assert_eq!(matrix.gain_addr(0, 8), None);
-    for r in 0..9 {
-        for c in 0..8 {
-            let cell = format!("BM_Mixer_{}_{}", r + 1, c + 1);
-            assert_eq!(
-                matrix.status_addr(r, c),
-                Some(name(&format!("{cell}_status")))
-            );
-            assert_eq!(matrix.gain_addr(r, c), Some(name(&cell)));
-            assert_eq!(
-                matrix.polarity_addr(r, c),
-                Some(name(&format!("{cell}_pol")))
-            );
-        }
-    }
 }
 
 #[test]

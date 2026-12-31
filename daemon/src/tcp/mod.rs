@@ -19,14 +19,16 @@
 //! mutex is belt-and-braces so we never trust that layering alone.
 
 use crate::state::DaemonState;
+use minidsp::client::MiniDspClient;
 use minidsp_protocol::commands::RESP_ERROR;
 use minidsp_protocol::packet;
+use minidsp_protocol::programs::BridgeProgram;
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 /// Maximum simultaneous TCP clients before new accepts are refused.
 ///
@@ -103,12 +105,28 @@ pub async fn serve_listener(
 /// Forward one byte stream through the same bridge used by accepted TCP sockets.
 /// Kept transport-generic so host tests can exercise framing without network access.
 pub async fn serve_connection<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    mut stream: T,
+    stream: T,
     peer: std::net::SocketAddr,
     state: Arc<DaemonState>,
     bridge_mutex: Arc<Mutex<()>>,
     index: Option<usize>,
     serial: Option<u32>,
+) {
+    let mut program = BridgeProgram::default();
+    let device = (index, serial);
+    serve_frames(stream, peer, &state, &bridge_mutex, device, &mut program).await;
+    if let Some(client) = state.bridge_device(index, serial).await {
+        client.note_gone(program.id());
+    }
+}
+
+async fn serve_frames<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: T,
+    peer: std::net::SocketAddr,
+    state: &Arc<DaemonState>,
+    bridge_mutex: &Mutex<()>,
+    (index, serial): (Option<usize>, Option<u32>),
+    program: &mut BridgeProgram,
 ) {
     let mut read_buf = Vec::with_capacity(512);
     let mut tmp = [0u8; 512];
@@ -130,10 +148,11 @@ pub async fn serve_connection<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
                     let client = state.bridge_device(index, serial).await;
                     let result = match &client {
                         Some(client) => {
-                            let _guard = bridge_mutex.lock().await;
+                            let _turn = turn_of(program, client, bridge_mutex).await;
                             crate::bridge::execute_raw_bridge_command(
-                                &state,
+                                state,
                                 client,
+                                program,
                                 payload.clone(),
                             )
                             .await
@@ -182,6 +201,22 @@ pub async fn serve_connection<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
         read_buf.extend_from_slice(&tmp[..n]);
     }
     tracing::info!("TCP bridge connection closed from {peer}");
+}
+
+/// The programs on one listener take turns. One that has to wait for another one's next
+/// packet must not keep that one from sending it.
+async fn turn_of<'a>(
+    program: &BridgeProgram,
+    client: &MiniDspClient,
+    bridge_mutex: &'a Mutex<()>,
+) -> MutexGuard<'a, ()> {
+    loop {
+        client.queue().wait_for_turn_of(program.id()).await;
+        let turn = bridge_mutex.lock().await;
+        if client.queue().waits_until(program.id()).is_none() {
+            return turn;
+        }
+    }
 }
 
 /// Bind a TCP listener with `SO_REUSEADDR` so a daemon restart doesn't stall

@@ -26,21 +26,6 @@ const MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 250);
 /// requiring a daemon restart. `override_ip` forces all per-interface sends
 /// to advertise that IP regardless of the interface's own address — useful
 /// when the daemon sits behind a NAT and needs to report its public IP.
-pub async fn broadcast_loop(
-    state: Arc<DaemonState>,
-    override_ip: Option<Ipv4Addr>,
-) -> std::io::Result<()> {
-    broadcast_loop_with_name(state, override_ip, None).await
-}
-
-pub async fn broadcast_loop_with_name(
-    state: Arc<DaemonState>,
-    override_ip: Option<Ipv4Addr>,
-    name: Option<String>,
-) -> std::io::Result<()> {
-    broadcast_loop_for_device(state, override_ip, name, None, None, None).await
-}
-
 pub async fn broadcast_loop_for_device(
     state: Arc<DaemonState>,
     override_ip: Option<Ipv4Addr>,

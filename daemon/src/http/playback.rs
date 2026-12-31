@@ -90,6 +90,7 @@ pub(super) async fn play_device(
         }
         None => PlaybackPlan::build(request).map_err(|e| ApiError::bad_request(e.to_string()))?,
     };
+    client.refuse_to_play().await.map_err(ApiError::client)?;
     let output = playback_output_for_device(&state, &client).await?;
     let operation = WorkGuard::shared(state.clone(), id)?;
     let generator = Arc::new(std::sync::Mutex::new(plan.generator()));
@@ -249,8 +250,9 @@ pub(super) async fn start_rattle(
             "device does not support USB audio playback",
         ));
     }
+    client.refuse_to_play().await.map_err(ApiError::client)?;
     let output = playback_output_for_device(&state, &client).await?;
-    let operation = WorkGuard::exclusive(state.clone(), id)?;
+    let operation = WorkGuard::exclusive(state.clone(), id, &client)?;
     let generator = Arc::new(std::sync::Mutex::new(plan.generator()));
     let latency = Arc::new(AtomicI64::new(0));
     state.prepare_rattle(id, generator.clone(), latency.clone());
@@ -278,9 +280,10 @@ pub(super) async fn start_rattle(
                 return;
             }
         };
+        let session_db = plan.master_volume_db();
         let set = {
             let _master = state.lock_master(&client).await;
-            client.set_volume_db(plan.master_volume_db()).await
+            client.set_volume_db(session_db).await
         };
         let result = match set {
             Ok(()) => {
@@ -318,16 +321,10 @@ pub(super) async fn start_rattle(
             }
         };
         state.finish_rattle_audio(result.err());
-        // Restore exactly unless a newer ceiling requires a quieter volume.
-        let volume_error = {
+        let (volume_error, source_error) = {
             let _master = state.lock_master(&client).await;
-            client
-                .set_volume(previous_volume)
-                .await
-                .err()
-                .map(|err| format!("restore volume: {err}"))
+            restore_after_rattle(&client, previous_volume, session_db, restore_source).await
         };
-        let source_error = restore_rattle_source(&client, restore_source).await;
         drop(operation);
         state.finish_rattle(volume_error, source_error);
     });
@@ -354,6 +351,29 @@ async fn playback_output_for_device(
         .count();
     playback::select_output_device(client, count)
         .map_err(|err| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, err.to_string()))
+}
+
+/// Put volume and source back as they were, unless a newer ceiling requires a
+/// quieter volume. The source must not come back at a session's louder volume.
+async fn restore_after_rattle(
+    client: &minidsp::client::MiniDspClient,
+    previous_volume: u8,
+    session_db: f32,
+    source: Option<Source>,
+) -> (Option<String>, Option<String>) {
+    let mut volume = client.set_volume(previous_volume).await;
+    if volume.is_err() {
+        volume = client.set_volume(previous_volume).await;
+    }
+    let Err(err) = volume else {
+        return (None, restore_rattle_source(client, source).await);
+    };
+    let source_error = if -0.5 * f32::from(previous_volume) < session_db {
+        source.map(|_| "skipped: the volume is still the session's".to_string())
+    } else {
+        restore_rattle_source(client, source).await
+    };
+    (Some(format!("restore volume: {err}")), source_error)
 }
 
 async fn restore_rattle_source(
@@ -406,9 +426,15 @@ async fn switch_to_usb_for_playback(
 }
 
 #[cfg(test)]
+#[path = "../../../minidsp/tests/support/fake_hd.rs"]
+#[allow(dead_code)]
+mod fake_hd;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use minidsp::transport::{Transport, TransportError};
+    use minidsp_protocol::commands::CMD_SET_VOLUME;
     use minidsp_protocol::settings::Settings;
     use std::{collections::VecDeque, future::Future, pin::Pin, sync::Mutex};
 
@@ -556,6 +582,27 @@ mod tests {
         );
         state.finish_rattle(None, None);
         assert!(!state.playback_status().playing);
+    }
+
+    #[tokio::test]
+    async fn the_source_does_not_come_back_at_a_louder_volume_than_before() {
+        for (previous_volume, source) in [(100, 2), (0, 1)] {
+            let memory = Arc::new(Mutex::new(fake_hd::Memory::default()));
+            {
+                let mut memory = memory.lock().unwrap();
+                (memory.source, memory.master[0]) = (2, 20);
+                memory.refuse_command = Some(CMD_SET_VOLUME);
+            }
+            let acks = Arc::new(tokio::sync::Semaphore::new(1000));
+            let device = fake_hd::FakeHd::connect(&memory, &acks);
+            let client = minidsp::client::MiniDspClient::connect(device).await;
+            let client = client.unwrap();
+            let (volume_error, source_error) =
+                restore_after_rattle(&client, previous_volume, -10.0, Some(Source::Toslink)).await;
+            assert!(volume_error.is_some());
+            assert_eq!(source_error.is_some(), source == 2);
+            assert_eq!(memory.lock().unwrap().source, source);
+        }
     }
 
     #[tokio::test]

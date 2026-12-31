@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use minidsp::client::MiniDspClient;
+use minidsp::client::{ClientError, MiniDspClient};
 use minidsp::transport::hid::HidTransport;
 use minidsp::transport::tcp::TcpTransport;
 use minidsp::transport::ws::WsTransport;
@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing_subscriber::Layer;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -18,6 +18,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
 mod cli;
+mod filters;
 mod output;
 mod server;
 
@@ -164,16 +165,16 @@ enum Command {
         /// TOML config file (minidsp-rs compatible)
         #[arg(long = "config", value_name = "FILE")]
         config: Option<String>,
-        /// Override advertised hostname for mDNS/UDP discovery
+        /// Name in the UDP discovery beacons
         #[arg(long)]
         advertise: Option<String>,
-        /// Override advertised IP for UDP discovery
+        /// IP address in the UDP discovery beacons
         #[arg(long)]
         ip: Option<String>,
     },
     /// Set master volume in dB
     Gain {
-        /// Volume in dB (negative values require --)
+        /// Volume in dB, from -127 to 0
         #[arg(allow_hyphen_values = true)]
         db: f32,
         /// Relative adjustment (add to current volume instead of absolute)
@@ -208,7 +209,7 @@ enum Command {
         #[command(subcommand)]
         cmd: ChannelCommand,
     },
-    /// Bass management (Flex HT / HTx 113+115 firmware only)
+    /// Bass management (Flex HT, Flex HTx and DDRC-88BM only)
     Bm {
         #[command(subcommand)]
         cmd: BmCommand,
@@ -227,35 +228,51 @@ enum Command {
 
 #[derive(Subcommand, Clone)]
 pub enum BmCommand {
-    /// Print the full bass-management state (channels + mixer)
+    /// Print the channels and both matrices
     Status,
-    /// Set per-channel gain or mute on the BM gain block
+    /// Show or set what an input adds to the bass sum
     Channel {
-        /// 0-based channel index (0..8)
+        /// 0-based input index
         channel: u8,
-        /// Set the channel gain in dB
+        /// Set the gain in dB
         #[arg(long, allow_hyphen_values = true)]
         gain: Option<f32>,
-        /// Set the channel mute state
+        /// Mute the input in the bass sum, not elsewhere
         #[arg(long, value_parser = parse_on_off)]
         mute: Option<bool>,
     },
-    /// Modify one cell of the 9 × 8 BM matrix mixer
+    /// Show or set one cell of the matrix in front of Dirac Live
     Mixer {
-        /// 0-based row index (0..9; row 8 is the LFE virtual channel)
+        /// 0-based input index; the one after the last input is the bass sum
+        /// with the LFE channel
         row: u8,
-        /// 0-based output column (0..8)
+        /// 0-based output index
         col: u8,
-        /// Enable / disable this cell
-        #[arg(long, value_parser = parse_on_off)]
-        enable: Option<bool>,
-        /// Set the cell gain in dB
-        #[arg(long, allow_hyphen_values = true)]
-        gain: Option<f32>,
-        /// Invert the cell polarity
-        #[arg(long, value_parser = parse_on_off)]
-        invert: Option<bool>,
+        #[command(flatten)]
+        cell: BmCellArgs,
     },
+    /// Show or set one cell of the matrix to the outputs
+    OutputMixer {
+        /// 0-based channel index
+        row: u8,
+        /// 0-based output index
+        col: u8,
+        #[command(flatten)]
+        cell: BmCellArgs,
+    },
+}
+
+#[derive(clap::Args, Clone, Copy)]
+pub struct BmCellArgs {
+    /// Switch this cell on or off
+    #[arg(long, value_parser = parse_on_off)]
+    pub enable: Option<bool>,
+    /// Set the cell's gain in dB
+    #[arg(long, allow_hyphen_values = true)]
+    pub gain: Option<f32>,
+    /// Invert the cell's polarity (not on the DDRC-88BM)
+    #[arg(long, value_parser = parse_on_off)]
+    pub invert: Option<bool>,
 }
 
 #[derive(Subcommand, Clone)]
@@ -375,7 +392,7 @@ enum ChannelCommand {
         /// Disable this route instead of enabling it
         #[arg(long)]
         off: bool,
-        /// Invert per-cell polarity (Flex Eight / Flex HT/HTx + DDRC-88BM only)
+        /// Invert per-cell polarity (Flex Eight, Flex HT/HTx and C-DSP 8x12 v2 only)
         #[arg(long, value_parser = parse_on_off)]
         invert: Option<bool>,
     },
@@ -383,18 +400,20 @@ enum ChannelCommand {
 
 #[derive(Subcommand, Clone)]
 enum CrossoverCommand {
-    /// Upstream syntax: crossover <group> <index> <set|bypass|clear>
+    /// Upstream syntax: crossover <group> <index> <set|bypass|clear|import>
     #[command(external_subcommand)]
     Compatibility(Vec<String>),
-    /// Set crossover biquad coefficients (group of 4: [b0 b1 b2 a1 a2] x4)
+    /// Set the biquads of a crossover filter, [b0 b1 b2 a1 a2] for each
     Set {
-        /// "0" for group 0 (e.g. low-pass), "1" for group 1 (e.g. high-pass)
+        /// 0 for the low-pass, 1 for the high-pass; with bass management 2 and
+        /// 3 for those of it
         group: u8,
-        /// 20 coefficients: 4 biquads x 5 coefficients each
-        #[arg(allow_hyphen_values = true, num_args = 20)]
+        /// 4 biquads x 5 coefficients; the bass management of a DDRC-88BM has
+        /// 2 biquads
+        #[arg(allow_hyphen_values = true, num_args = 10..=20)]
         coefficients: Vec<f32>,
     },
-    /// Bypass crossover
+    /// Bypass the low-pass and the high-pass
     Bypass {
         #[arg(action = clap::ArgAction::Set, value_parser = parse_on_off)]
         state: bool,
@@ -429,10 +448,24 @@ enum FirCommand {
         #[arg(action = clap::ArgAction::Set, value_parser = parse_on_off)]
         state: bool,
     },
-    /// Load FIR coefficients from file (one coefficient per line)
+    /// Set the coefficients
+    Set {
+        #[arg(allow_hyphen_values = true)]
+        taps: Vec<f32>,
+    },
+    /// Load a filter that passes the signal unchanged
+    Clear,
+    /// Load the coefficients from a file: text with one on each line, or a mono WAV file
     Load {
         /// Path to FIR coefficient file
         file: String,
+    },
+    /// Same as load
+    Import {
+        /// Path to FIR coefficient file
+        file: String,
+        #[arg(hide = true)]
+        format: Option<String>,
     },
 }
 
@@ -463,6 +496,13 @@ enum PeqCommand {
     },
     /// Clear PEQ band (set to identity biquad and enable it)
     Clear,
+    /// Import filters from a file in REW's miniDSP format, and enable them
+    Import {
+        /// Path to the exported filters
+        file: String,
+        #[arg(hide = true)]
+        format: Option<String>,
+    },
 }
 
 fn parse_on_off(s: &str) -> Result<bool, String> {
@@ -608,7 +648,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         for client in &mut clients {
             let result = async {
-                apply_force_kind(client, &cli).await?;
+                prepare_client(client, &cli).await?;
                 execute_command(client, &cli).await
             }
             .await;
@@ -622,7 +662,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Connect to device
     let mut client = connect(&cli).await?;
     let result = async {
-        apply_force_kind(&mut client, &cli).await?;
+        prepare_client(&mut client, &cli).await?;
         execute_command(&client, &cli).await
     }
     .await;
@@ -632,7 +672,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub(crate) async fn apply_force_kind(
+pub(crate) async fn prepare_client(
     client: &mut MiniDspClient,
     cli: &Cli,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -650,13 +690,31 @@ pub(crate) async fn apply_force_kind(
             return Err(format!("unknown device kind '{kind}'").into());
         }
     }
+    use minidsp_daemon::state::{default_cache_path, stored_tokens};
+    client
+        .note_stored_tokens(stored_tokens(&default_cache_path(), client.serial()))
+        .await;
     Ok(())
 }
 
+/// Nobody else finishes what broke off on a MiniDSP that is connected by USB.
 async fn execute_command(
     client: &MiniDspClient,
     cli: &Cli,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let result = try_command(client, cli).await;
+    let refusal = result.as_ref().err().and_then(|err| err.downcast_ref());
+    let is_refused = matches!(refusal, Some(ClientError::Conflict(_)));
+    let is_local = client.transport_url().starts_with("usb:");
+    if !is_refused || !is_local || !client.can_be_put_in_order() {
+        return result;
+    }
+    eprintln!("The MiniDSP has to be put in order first. That can take a minute.");
+    client.repair_broken_writes().await?;
+    try_command(client, cli).await
+}
+
+async fn try_command(client: &MiniDspClient, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     match &cli.command {
         None | Some(Command::Status) => {
             cli::status(client, cli.output.as_deref()).await?;
@@ -1142,26 +1200,41 @@ pub(crate) async fn discover_daemon_tcp_authenticated(
     authorization: Option<&str>,
 ) -> Result<Vec<DeviceJson>, Box<dyn std::error::Error>> {
     let addr = normalize_http_addr(base);
-    let mut stream = tokio::net::TcpStream::connect(&addr).await?;
     let auth = authorization
         .map(|value| format!("Authorization: {value}\r\n"))
         .unwrap_or_default();
     let request =
         format!("GET /devices HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    let buf = read_http_response(&mut stream).await?;
-    parse_device_list_response(&buf)
+    let connect = tokio::net::TcpStream::connect(&addr);
+    discover_daemon(connect, &request)
+        .await
+        .map_err(|error| format!("{addr}: {error}").into())
 }
 
 #[cfg(unix)]
 pub(crate) async fn discover_daemon_unix(
     path: &str,
 ) -> Result<Vec<DeviceJson>, Box<dyn std::error::Error>> {
-    let mut stream = tokio::net::UnixStream::connect(path).await?;
     let request = "GET /devices HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    stream.write_all(request.as_bytes()).await?;
-    let buf = read_http_response(&mut stream).await?;
-    parse_device_list_response(&buf)
+    discover_daemon(tokio::net::UnixStream::connect(path), request)
+        .await
+        .map_err(|error| format!("{path}: {error}").into())
+}
+
+const DEVICE_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn discover_daemon<S: AsyncRead + AsyncWrite + Unpin>(
+    connect: impl Future<Output = io::Result<S>>,
+    request: &str,
+) -> Result<Vec<DeviceJson>, Box<dyn std::error::Error>> {
+    let answer = tokio::time::timeout(DEVICE_LIST_TIMEOUT, async {
+        let mut stream = connect.await?;
+        stream.write_all(request.as_bytes()).await?;
+        read_http_response(&mut stream).await
+    })
+    .await
+    .map_err(|_| "no answer to the request for its devices")??;
+    parse_device_list_response(&answer)
 }
 
 fn parse_device_list_response(data: &[u8]) -> Result<Vec<DeviceJson>, Box<dyn std::error::Error>> {
@@ -1390,6 +1463,13 @@ pub(crate) fn discover_network_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_answers_is_not_waited_for_without_end() {
+        let (stream, _silent) = tokio::io::duplex(1024);
+        let devices = discover_daemon(async { Ok(stream) }, "GET /devices HTTP/1.1\r\n\r\n").await;
+        assert!(devices.is_err());
+    }
 
     // minidsp-rs 8e987f9, protocol/src/device/probe.rs:19-49 and
     // minidsp/src/transport/hid/discover.rs:26-37, main.rs:127-133.

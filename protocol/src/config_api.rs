@@ -6,7 +6,8 @@
 
 use crate::device::DeviceProfile;
 use crate::device::dsp::{FirFilter, InputChannel, OutputChannel, PeqBand};
-use crate::source::Source;
+use crate::source::{NOT_INSTALLED, Source};
+use crate::{biquad, harmful};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -20,9 +21,6 @@ pub const WRITE_OPTIONS: &[&str] = &["persist"];
 
 /// Channel, route and compressor gains beyond this are refused as typos.
 pub const MAX_ABS_GAIN_DB: f32 = 120.0;
-
-const CROSSOVER_FILTERS: u8 = 4;
-const BIQUAD_WORDS: u16 = 5;
 
 /// Master status for POST request body.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -40,9 +38,11 @@ pub struct ConfigWriteJson {
     /// Only valid on `/config/restore-mutes`; refused here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_snapshot_token: Option<String>,
-    /// Save gains and delays with the preset. Everything else always is.
-    #[serde(default)]
-    pub persist: bool,
+    /// `false` keeps gains, delays and route switches out of the preset: a float32
+    /// device drops them with the next preset change. Everything else is always
+    /// saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist: Option<bool>,
     pub master_status: Option<MasterStatusPostJson>,
     pub inputs: Option<Vec<InputConfigJson>>,
     pub outputs: Option<Vec<OutputConfigJson>>,
@@ -122,7 +122,7 @@ pub struct RoutingConfigJson {
     pub mute: Option<bool>,
     #[serde(alias = "gain", skip_serializing_if = "Option::is_none")]
     pub gain_db: Option<f32>,
-    /// Only families whose `RoutingMatrix.polarity_base` is populated.
+    /// Only families whose routes have a polarity.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub polarity_inverted: Option<bool>,
 }
@@ -309,7 +309,8 @@ impl PlanError {
     }
 }
 
-/// One device write. `persist` false means RAM only on float32 families.
+/// One device write. Without `save`, float32 devices drop it with the next
+/// preset change.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ConfigOp<'a> {
     Preset(u8),
@@ -330,7 +331,7 @@ pub enum ConfigOp<'a> {
     Gain {
         addr: u16,
         db: f32,
-        persist: bool,
+        save: bool,
     },
     ChannelMute {
         addr: u16,
@@ -340,17 +341,18 @@ pub enum ConfigOp<'a> {
         input: u8,
         output: u8,
         db: f32,
-        persist: bool,
+        save: bool,
     },
     RouteEnabled {
         input: u8,
         output: u8,
         enabled: bool,
+        save: bool,
     },
     Delay {
         addr: u16,
         samples: u32,
-        persist: bool,
+        save: bool,
     },
     Invert {
         addr: u16,
@@ -386,10 +388,47 @@ pub struct ConfigStep<'a> {
     pub op: ConfigOp<'a>,
 }
 
+impl ConfigStep<'_> {
+    /// Whether it changes the active preset's contents.
+    pub fn changes_preset(&self) -> bool {
+        self.path.scope != Scope::Master
+    }
+
+    /// Whether the device drops it when it loads its preset again.
+    pub fn is_for_now(&self) -> bool {
+        matches!(
+            self.op,
+            ConfigOp::Gain { save: false, .. }
+                | ConfigOp::RouteGain { save: false, .. }
+                | ConfigOp::RouteEnabled { save: false, .. }
+                | ConfigOp::Delay { save: false, .. }
+        )
+    }
+}
+
+/// The order of the writes, against loud moments on the way: what makes it
+/// quieter comes first and what makes it louder last. The values in between
+/// change one after the other.
+/// FIR filters come before everything that may be meant for now only: loading
+/// one makes the device load its preset again.
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    Master,
+    Mutes,
+    FirFilters,
+    RoutesOff,
+    Values,
+    RoutesOn,
+    Unmutes,
+    MasterLevel,
+}
+
+const PHASES: usize = Phase::MasterLevel as usize + 1;
+
 struct Planner<'a> {
     profile: &'a DeviceProfile,
-    persist: bool,
-    steps: Vec<ConfigStep<'a>>,
+    save: bool,
+    steps: [Vec<ConfigStep<'a>>; PHASES],
 }
 
 /// Check `body` against `profile` and return its writes in order.
@@ -406,54 +445,72 @@ pub fn plan<'a>(
     }
     let mut planner = Planner {
         profile,
-        persist: body.persist,
-        steps: Vec::new(),
+        save: body.persist.unwrap_or(true),
+        steps: Default::default(),
     };
+    let inputs = body.inputs.as_deref().unwrap_or_default();
+    let outputs = body.outputs.as_deref().unwrap_or_default();
+    let has_channels = !inputs.is_empty() || !outputs.is_empty();
     if let Some(master) = &body.master_status {
-        planner.master(master)?;
+        planner.master(master, has_channels)?;
     }
-    if body.inputs.is_none() && body.outputs.is_none() {
-        return Ok(planner.steps);
-    }
-    let table = profile.dsp_table.ok_or_else(|| {
-        PlanError::new(
-            PlanErrorKind::Unsupported,
-            "config",
-            "this device has no known channel layout",
-        )
-    })?;
-    for input in body.inputs.iter().flatten() {
-        let channel = table.inputs.get(input.index as usize).ok_or_else(|| {
-            PlanError::missing(FieldPath {
-                scope: Scope::Input(input.index),
-                item: Item::Channel,
-            })
+    if has_channels {
+        let table = profile.dsp_table.ok_or_else(|| {
+            PlanError::new(
+                PlanErrorKind::Unsupported,
+                "config",
+                "this device has no known channel layout",
+            )
         })?;
-        planner.input(input, channel)?;
+        for input in inputs {
+            let channel = table.inputs.get(input.index as usize).ok_or_else(|| {
+                PlanError::missing(FieldPath {
+                    scope: Scope::Input(input.index),
+                    item: Item::Channel,
+                })
+            })?;
+            planner.input(input, channel)?;
+        }
+        for output in outputs {
+            let channel = table.outputs.get(output.index as usize).ok_or_else(|| {
+                PlanError::missing(FieldPath {
+                    scope: Scope::Output(output.index),
+                    item: Item::Channel,
+                })
+            })?;
+            planner.output(output, channel)?;
+        }
     }
-    for output in body.outputs.iter().flatten() {
-        let channel = table.outputs.get(output.index as usize).ok_or_else(|| {
-            PlanError::missing(FieldPath {
-                scope: Scope::Output(output.index),
-                item: Item::Channel,
-            })
-        })?;
-        planner.output(output, channel)?;
-    }
-    Ok(planner.steps)
+    Ok(planner.steps.into_iter().flatten().collect())
 }
 
 impl<'a> Planner<'a> {
     fn push(&mut self, scope: Scope, item: Item, op: ConfigOp<'a>) {
-        self.steps.push(ConfigStep {
+        let phase = match op {
+            ConfigOp::Preset(_)
+            | ConfigOp::Source(_)
+            | ConfigOp::Dirac(_)
+            | ConfigOp::LowerVolume(_)
+            | ConfigOp::Mute(true) => Phase::Master,
+            ConfigOp::Volume(_) | ConfigOp::Mute(false) => Phase::MasterLevel,
+            ConfigOp::ChannelMute { muted: true, .. } => Phase::Mutes,
+            ConfigOp::ChannelMute { muted: false, .. } => Phase::Unmutes,
+            ConfigOp::RouteEnabled { enabled: false, .. } => Phase::RoutesOff,
+            ConfigOp::RouteEnabled { enabled: true, .. } => Phase::RoutesOn,
+            _ if matches!(item, Item::Fir(_)) => Phase::FirFilters,
+            _ => Phase::Values,
+        };
+        self.steps[phase as usize].push(ConfigStep {
             path: FieldPath { scope, item },
             op,
         });
     }
 
-    /// Ordered so that the device never plays louder than before or after:
-    /// a preset or source switch must not happen at the old, louder volume.
-    fn master(&mut self, master: &'a MasterStatusPostJson) -> Result<(), PlanError> {
+    fn master(
+        &mut self,
+        master: &'a MasterStatusPostJson,
+        has_channels: bool,
+    ) -> Result<(), PlanError> {
         let scope = Scope::Master;
         let path = |field| FieldPath {
             scope,
@@ -467,8 +524,8 @@ impl<'a> Planner<'a> {
                 format!("{preset} is not below {}", self.profile.presets),
             ));
         }
-        let source = match &master.source {
-            None => None,
+        let source = match master.source.as_deref() {
+            None | Some(NOT_INSTALLED) => None,
             Some(name) => Some(
                 Source::from_str_pascal(name)
                     .or_else(|| Source::from_str_lowercase(name))
@@ -488,7 +545,7 @@ impl<'a> Planner<'a> {
         if master.mute == Some(true) {
             self.push(scope, Item::Field("mute"), ConfigOp::Mute(true));
         } else if let Some(volume) = master.volume
-            && (master.preset.is_some() || source.is_some())
+            && (master.preset.is_some() || source.is_some() || has_channels)
         {
             self.push(scope, Item::Field("volume"), ConfigOp::LowerVolume(volume));
         }
@@ -548,8 +605,8 @@ impl<'a> Planner<'a> {
         coeff: &BiquadCoeffJson,
     ) -> Result<(), PlanError> {
         let coeffs = coeff.words();
-        for value in coeffs {
-            finite(value, FieldPath { scope, item })?;
+        if let Some(reason) = biquad::refusal(&coeffs) {
+            return Err(PlanError::invalid(FieldPath { scope, item }, reason));
         }
         self.push(scope, item, ConfigOp::Biquad { addr, coeffs });
         Ok(())
@@ -561,13 +618,13 @@ impl<'a> Planner<'a> {
         channel: &InputChannel,
     ) -> Result<(), PlanError> {
         let scope = Scope::Input(input.index);
-        let persist = self.persist;
+        let save = self.save;
         self.peqs(scope, &input.peq, channel.peq)?;
         if let Some(db) = input.gain {
             let item = Item::Field("gain");
             gain_in_range(db, FieldPath { scope, item })?;
             let addr = supported(channel.gain, FieldPath { scope, item })?;
-            self.push(scope, item, ConfigOp::Gain { addr, db, persist });
+            self.push(scope, item, ConfigOp::Gain { addr, db, save });
         }
         if let Some(muted) = input.mute {
             let item = Item::Field("mute");
@@ -583,21 +640,28 @@ impl<'a> Planner<'a> {
     fn route(&mut self, input: u8, route: &RoutingConfigJson) -> Result<(), PlanError> {
         let scope = Scope::Input(input);
         let output = route.output;
-        let persist = self.persist;
-        let routing = self
+        let save = self.save;
+        let addrs = self
             .profile
             .dsp_table
-            .map(|table| table.routing)
-            .filter(|routing| input < routing.rows && output < routing.cols)
+            .and_then(|table| table.routing.route(input, output))
             .ok_or_else(|| {
                 PlanError::missing(FieldPath {
                     scope,
                     item: Item::Route(output, "enabled"),
                 })
             })?;
+        let unsupported = |item, what: &str| {
+            PlanError::new(
+                PlanErrorKind::Unsupported,
+                FieldPath { scope, item },
+                format!("routes have no {what} on this device"),
+            )
+        };
         if let Some(db) = route.gain_db {
             let item = Item::Route(output, "gain_db");
             gain_in_range(db, FieldPath { scope, item })?;
+            addrs.gain.ok_or_else(|| unsupported(item, "gain"))?;
             self.push(
                 scope,
                 item,
@@ -605,7 +669,7 @@ impl<'a> Planner<'a> {
                     input,
                     output,
                     db,
-                    persist,
+                    save,
                 },
             );
         }
@@ -617,19 +681,15 @@ impl<'a> Planner<'a> {
                     input,
                     output,
                     enabled,
+                    save,
                 },
             );
         }
         if let Some(inverted) = route.polarity_inverted {
             let item = Item::Route(output, "polarity_inverted");
-            let base = routing.polarity_base.ok_or_else(|| {
-                PlanError::new(
-                    PlanErrorKind::Unsupported,
-                    FieldPath { scope, item },
-                    "routes have no polarity on this device",
-                )
-            })?;
-            let addr = base + u16::from(input) * u16::from(routing.cols) + u16::from(output);
+            let addr = addrs
+                .polarity
+                .ok_or_else(|| unsupported(item, "polarity"))?;
             self.push(scope, item, ConfigOp::Invert { addr, inverted });
         }
         Ok(())
@@ -641,13 +701,13 @@ impl<'a> Planner<'a> {
         channel: &OutputChannel,
     ) -> Result<(), PlanError> {
         let scope = Scope::Output(output.index);
-        let persist = self.persist;
+        let save = self.save;
         self.peqs(scope, &output.peq, channel.peq)?;
         if let Some(db) = output.gain {
             let item = Item::Field("gain");
             gain_in_range(db, FieldPath { scope, item })?;
             let addr = channel.gain;
-            self.push(scope, item, ConfigOp::Gain { addr, db, persist });
+            self.push(scope, item, ConfigOp::Gain { addr, db, save });
         }
         if let Some(muted) = output.mute {
             let addr = channel.mute;
@@ -661,25 +721,17 @@ impl<'a> Planner<'a> {
             let item = Item::Field("delay");
             let path = FieldPath { scope, item };
             let addr = supported(channel.delay, path)?;
-            let samples = (delay.as_secs_f64() * f64::from(self.profile.sample_rate)).round();
-            let longest = self.profile.delay_ms_to_samples(f32::INFINITY);
-            if samples > f64::from(longest) {
-                return Err(PlanError::invalid(
-                    path,
-                    format!(
-                        "longer than the {} ms this device can delay",
-                        self.profile.delay_range().max_ms
-                    ),
-                ));
-            }
-            let samples = samples as u32;
+            let samples = self
+                .profile
+                .delay_samples(delay)
+                .map_err(|reason| PlanError::invalid(path, reason))?;
             self.push(
                 scope,
                 item,
                 ConfigOp::Delay {
                     addr,
                     samples,
-                    persist,
+                    save,
                 },
             );
         }
@@ -704,36 +756,27 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let bypass_item = Item::Crossover(group.index, "bypass");
-            let crossover = supported(
-                channel.crossover,
-                FieldPath {
-                    scope,
-                    item: bypass_item,
-                },
-            )?;
-            let base = match group.index {
-                0 => crossover.lpf_addr,
-                1 => crossover.hpf_addr,
-                _ => {
-                    return Err(PlanError::invalid(
-                        FieldPath {
-                            scope,
-                            item: bypass_item,
-                        },
-                        "crossover group must be 0 or 1",
-                    ));
-                }
+            let path = FieldPath {
+                scope,
+                item: bypass_item,
+            };
+            let groups = channel.crossover;
+            supported(groups.first(), path)?;
+            let Some(filters) = groups.get(usize::from(group.index)) else {
+                return Err(PlanError::invalid(
+                    path,
+                    format!("crossover group must be below {}", groups.len()),
+                ));
             };
             for filter in group.filters.iter().flatten() {
                 let item = Item::CrossoverFilter(group.index, filter.index);
-                if filter.index >= CROSSOVER_FILTERS {
+                let Some(addr) = filters.biquads().nth(filter.index.into()) else {
                     return Err(PlanError::invalid(
                         FieldPath { scope, item },
-                        format!("filter index must be below {CROSSOVER_FILTERS}"),
+                        format!("filter index must be below {}", filters.filters),
                     ));
-                }
+                };
                 if let Some(coeff) = &filter.coeff {
-                    let addr = base + u16::from(filter.index) * BIQUAD_WORDS;
                     self.biquad(scope, item, addr, coeff)?;
                 }
             }
@@ -741,7 +784,10 @@ impl<'a> Planner<'a> {
                 self.push(
                     scope,
                     bypass_item,
-                    ConfigOp::FilterBypass { addr: base, bypass },
+                    ConfigOp::FilterBypass {
+                        addr: filters.addr,
+                        bypass,
+                    },
                 );
             }
         }
@@ -757,11 +803,15 @@ impl<'a> Planner<'a> {
         let Some(fir) = &output.fir else {
             return Ok(());
         };
-        if let Some(bypass) = fir.bypass {
-            let item = Item::Fir("bypass");
-            let addr = supported(channel.fir, FieldPath { scope, item })?.bypass;
-            self.push(scope, item, ConfigOp::StatusBypass { addr, bypass });
-        }
+        let switch = |planner: &mut Self, bypass| {
+            if fir.bypass == Some(bypass) {
+                let item = Item::Fir("bypass");
+                let addr = supported(channel.fir, FieldPath { scope, item })?.bypass;
+                planner.push(scope, item, ConfigOp::StatusBypass { addr, bypass });
+            }
+            Ok(())
+        };
+        switch(self, true)?;
         if let Some(coefficients) = &fir.coefficients {
             let item = Item::Fir("coefficients");
             let path = FieldPath { scope, item };
@@ -788,7 +838,7 @@ impl<'a> Planner<'a> {
                 },
             );
         }
-        Ok(())
+        switch(self, false)
     }
 
     fn compressor(
@@ -810,14 +860,14 @@ impl<'a> Planner<'a> {
                 item: Item::Compressor("bypass"),
             },
         )?;
-        if let Some(bypass) = compressor.bypass {
-            let addr = addresses.bypass;
-            self.push(
-                scope,
-                Item::Compressor("bypass"),
-                ConfigOp::StatusBypass { addr, bypass },
-            );
-        }
+        let switch = |planner: &mut Self, bypass| {
+            if compressor.bypass == Some(bypass) {
+                let addr = addresses.bypass;
+                let op = ConfigOp::StatusBypass { addr, bypass };
+                planner.push(scope, Item::Compressor("bypass"), op);
+            }
+        };
+        switch(self, true);
         for (name, addr, value) in [
             ("ratio", addresses.ratio, compressor.ratio),
             ("knee", addresses.knee, compressor.knee),
@@ -828,10 +878,17 @@ impl<'a> Planner<'a> {
         ] {
             if let Some(value) = value {
                 let item = Item::Compressor(name);
-                finite(value, FieldPath { scope, item })?;
+                let path = FieldPath { scope, item };
+                if let Some(reason) = harmful::refused_value(self.profile, addr, value) {
+                    return Err(PlanError::invalid(path, reason));
+                }
+                if name == "gain" {
+                    gain_in_range(value, path)?;
+                }
                 self.push(scope, item, ConfigOp::Parameter { addr, value });
             }
         }
+        switch(self, false);
         Ok(())
     }
 }
@@ -899,7 +956,7 @@ mod tests {
             step.op,
             ConfigOp::Delay {
                 samples: 960,
-                persist: false,
+                save: true,
                 ..
             }
         )));
@@ -910,6 +967,14 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn a_status_can_be_sent_back_on_a_model_without_sources() {
+        let profile = identify(6, 95);
+        let source = profile.sources.name_for_index(1);
+        let body = request(&format!(r#"{{"master_status":{{"source":"{source}"}}}}"#));
+        assert!(plan(&body, &profile).unwrap().is_empty());
     }
 
     #[test]
@@ -924,27 +989,97 @@ mod tests {
             ConfigOp::RouteEnabled {
                 input: 0,
                 output: 2,
-                enabled: false
+                enabled: false,
+                save: true
             }
         );
     }
 
     #[test]
-    fn persist_reaches_every_gain_and_delay() {
+    fn gains_delays_and_routes_are_saved_unless_the_request_says_otherwise() {
+        let profile = identify(10, 100);
+        for (option, saved) in [
+            ("", true),
+            (r#""persist":true,"#, true),
+            (r#""persist":false,"#, false),
+        ] {
+            let body = request(&format!(
+                r#"{{{option}
+                    "inputs":[{{"index":1,"gain":-1,
+                        "routing":[{{"output":0,"gain_db":-2,"enabled":true}},{{"output":1,"enabled":false}}]}}],
+                    "outputs":[{{"index":3,"gain":-3,"delay":{{"secs":0,"nanos":1000000}}}}]}}"#
+            ));
+            let steps = plan(&body, &profile).unwrap();
+            assert_eq!(steps.len(), 6);
+            assert!(steps.iter().all(|step| match step.op {
+                ConfigOp::Gain { save, .. }
+                | ConfigOp::RouteGain { save, .. }
+                | ConfigOp::RouteEnabled { save, .. }
+                | ConfigOp::Delay { save, .. } => save == saved,
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
+    fn nothing_plays_louder_on_the_way() {
         let body = request(
-            r#"{"persist":true,
-                "inputs":[{"index":1,"gain":-1,"routing":[{"output":0,"gain_db":-2}]}],
-                "outputs":[{"index":3,"gain":-3,"delay":{"secs":0,"nanos":1000000}}]}"#,
+            r#"{"master_status":{"preset":1,"volume":-10,"mute":false},
+                "inputs":[{"index":0,"gain":6,"mute":false,
+                    "routing":[{"output":0,"gain_db":3,"enabled":true},{"output":1,"enabled":false}]}],
+                "outputs":[{"index":0,"gain":-6,"mute":true},
+                    {"index":1,"gain":-6,"mute":false,"fir":{"bypass":false,"coefficients":[1]},
+                     "compressor":{"bypass":false,"threshold":-20},
+                     "crossover":[{"index":1,"bypass":false}]}]}"#,
         );
         let profile = identify(10, 100);
         let steps = plan(&body, &profile).unwrap();
-        assert_eq!(steps.len(), 4);
-        assert!(steps.iter().all(|step| matches!(
-            step.op,
-            ConfigOp::Gain { persist: true, .. }
-                | ConfigOp::RouteGain { persist: true, .. }
-                | ConfigOp::Delay { persist: true, .. }
-        )));
+        let paths: Vec<String> = steps.iter().map(|step| step.path.to_string()).collect();
+        assert_eq!(
+            paths,
+            [
+                "master_status.volume",
+                "master_status.preset",
+                "outputs.0.mute",
+                "outputs.1.fir.coefficients",
+                "outputs.1.fir.bypass",
+                "inputs.0.routing.1.enabled",
+                "inputs.0.gain",
+                "inputs.0.routing.0.gain_db",
+                "outputs.0.gain",
+                "outputs.1.gain",
+                "outputs.1.crossover.1.bypass",
+                "outputs.1.compressor.threshold",
+                "outputs.1.compressor.bypass",
+                "inputs.0.routing.0.enabled",
+                "inputs.0.mute",
+                "outputs.1.mute",
+                "master_status.volume",
+                "master_status.mute",
+            ]
+        );
+        assert_eq!(steps[0].op, ConfigOp::LowerVolume(-10.0));
+    }
+
+    #[test]
+    fn an_empty_list_of_channels_is_no_request_for_any() {
+        let body = request(r#"{"master_status":{"volume":-20},"inputs":[],"outputs":[]}"#);
+        let profile = identify(200, 0);
+        assert!(profile.dsp_table.is_none());
+        assert_eq!(plan(&body, &profile).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_fir_filter_is_loaded_before_it_is_switched_on() {
+        let profile = identify(10, 100);
+        for (bypass, load_first) in [(false, true), (true, false)] {
+            let body = request(&format!(
+                r#"{{"outputs":[{{"index":2,"fir":{{"bypass":{bypass},"coefficients":[1]}}}}]}}"#
+            ));
+            let steps = plan(&body, &profile).unwrap();
+            assert_eq!(steps.len(), 2);
+            assert_eq!(matches!(steps[0].op, ConfigOp::Fir { .. }), load_first);
+        }
     }
 
     #[test]
@@ -989,6 +1124,21 @@ mod tests {
                 r#"{"outputs":[{"index":0,"delay":0.2}]}"#,
                 PlanErrorKind::Invalid,
                 "outputs.0.delay",
+            ),
+            (
+                r#"{"outputs":[{"index":2,"crossover":[{"index":1,"coeff":[{"index":3,"a1":-1.9,"a2":0.95}]}]}]}"#,
+                PlanErrorKind::Invalid,
+                "outputs.2.crossover.1.filters.3.coeff",
+            ),
+            (
+                r#"{"outputs":[{"index":2,"compressor":{"bypass":false,"ratio":0.5}}]}"#,
+                PlanErrorKind::Invalid,
+                "outputs.2.compressor.ratio",
+            ),
+            (
+                r#"{"outputs":[{"index":2,"compressor":{"gain":200}}]}"#,
+                PlanErrorKind::Invalid,
+                "outputs.2.compressor.gain",
             ),
             (
                 r#"{"if_snapshot_token":"t","outputs":[{"index":0,"mute":false}]}"#,

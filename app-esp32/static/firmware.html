@@ -106,6 +106,9 @@ function working(title, hint = 'Keep the board powered on.') {
   text('latest','');
   text('hint',hint);
 }
+function failure(what, reason) {
+  return what + (reason ? ' failed: ' + reason : ' failed. Try again.');
+}
 function progress(done, total) {
   if (!total) return;
   $('meter').hidden = false;
@@ -115,8 +118,11 @@ function progress(done, total) {
 }
 function restart() {
   restarting ||= Date.now();
-  if (Date.now() - restarting < 65000) {
+  const waited = Date.now() - restarting;
+  if (waited < 65000) {
     working('Restarting the board…','It can take a minute to reconnect. This page will update automatically.');
+  } else if (waited < 300000) {
+    working('Still waiting for the board. Keep it powered on.','If it can’t reconnect to WiFi, it returns to the previous firmware about four minutes after the restart. This page will show the result.');
   } else {
     working('Still waiting for the board…','Check your WiFi and the board’s power. We’ll keep trying.');
   }
@@ -132,9 +138,9 @@ function ready() {
   $('install').hidden = !available;
   if (board.lastInvalidSlot) message('The update didn’t work. The board went back to version ' + board.version + '.','error');
   else if (error) message(error,'error');
-  else if (board.progress?.state === 'failed') message('Update failed. ' + (board.progress.error || 'Try again.'),'error');
+  else if (board.progress?.state === 'failed') message(failure('Update',board.progress.error),'error');
   else if (installed) message('Updated to ' + board.version + '.','ok');
-  else if (l?.error) message('Couldn’t check for updates. ' + l.error,'error');
+  else if (l?.error) message('Couldn’t check for updates: ' + l.error,'error');
   else if (available) message('Version ' + l.version + ' is available.');
   else if (l?.version) message('Your firmware is up to date.','ok');
   else message('Check for a new release.');
@@ -247,7 +253,7 @@ $('upload').onclick = () => {
     } else {
       let detail = xhr.responseText;
       try { detail = JSON.parse(detail).error; } catch {}
-      error = 'Upload failed. ' + (detail || 'Try again.');
+      error = failure('Upload',detail);
       ready();
     }
   };

@@ -61,8 +61,12 @@ pub fn teardown_error(error: Option<String>, recovery_error: String) -> Option<S
 
 pub trait Cleanup {
     fn stop(&mut self) -> bool;
-    fn restore_volume(&mut self) -> Option<String>;
-    fn restore_source(&mut self) -> Option<String>;
+    /// Whether the volume to put back is louder than the session's.
+    fn raises_volume(&self) -> bool;
+    /// With `now` false, the volume stays until the MiniDSP comes back from
+    /// being gone. The source likewise.
+    fn restore_volume(&mut self, now: bool) -> Option<String>;
+    fn restore_source(&mut self, now: bool) -> Option<String>;
     fn report(&mut self, volume: Option<String>, source: Option<String>);
 }
 
@@ -88,12 +92,9 @@ impl<T: Cleanup> CleanupGuard<T> {
             return;
         }
         let stopped = self.context.stop();
-        let volume = if stopped {
-            self.context.restore_volume()
-        } else {
-            Some("skipped: stream may still be running".into())
-        };
-        let source = self.context.restore_source();
+        let raises = self.context.raises_volume();
+        let volume = self.context.restore_volume(stopped || !raises);
+        let source = self.context.restore_source(raises || volume.is_none());
         self.context.report(volume, source);
     }
 }
@@ -111,19 +112,29 @@ mod tests {
     struct Actions {
         events: Rc<RefCell<Vec<String>>>,
         stopped: bool,
+        raises: bool,
+        works: bool,
+    }
+    impl Actions {
+        fn put_back(&mut self, what: &str, now: bool) -> Option<String> {
+            let event = if now { what } else { &format!("{what} later") };
+            self.events.borrow_mut().push(event.into());
+            (!now || !self.works).then(|| format!("{what} failure"))
+        }
     }
     impl Cleanup for Actions {
         fn stop(&mut self) -> bool {
             self.events.borrow_mut().push("stop".into());
             self.stopped
         }
-        fn restore_volume(&mut self) -> Option<String> {
-            self.events.borrow_mut().push("volume".into());
-            Some("volume failure".into())
+        fn raises_volume(&self) -> bool {
+            self.raises
         }
-        fn restore_source(&mut self) -> Option<String> {
-            self.events.borrow_mut().push("source".into());
-            Some("source failure".into())
+        fn restore_volume(&mut self, now: bool) -> Option<String> {
+            self.put_back("volume", now)
+        }
+        fn restore_source(&mut self, now: bool) -> Option<String> {
+            self.put_back("source", now)
         }
         fn report(&mut self, volume: Option<String>, source: Option<String>) {
             self.events
@@ -145,24 +156,36 @@ mod tests {
     }
 
     #[test]
-    fn teardown_failure_skips_volume_but_reports_both_restores_once() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        {
+    fn nothing_plays_at_the_louder_of_the_two_volumes() {
+        for (stopped, raises, works, expected) in [
+            (true, true, true, "stop, volume, source, None;None"),
+            (true, false, true, "stop, volume, source, None;None"),
+            (false, false, true, "stop, volume, source, None;None"),
+            (
+                false,
+                true,
+                true,
+                "stop, volume later, source, Some(\"volume failure\");None",
+            ),
+            (
+                true,
+                false,
+                false,
+                "stop, volume, source later, Some(\"volume failure\");Some(\"source failure\")",
+            ),
+        ] {
+            let events = Rc::new(RefCell::new(Vec::new()));
             let mut guard = CleanupGuard::new(Actions {
                 events: events.clone(),
-                stopped: false,
+                stopped,
+                raises,
+                works,
             });
             guard.finish();
             guard.finish();
+            drop(guard);
+            assert_eq!(events.borrow().join(", "), expected);
         }
-        assert_eq!(
-            &*events.borrow(),
-            &[
-                "stop",
-                "source",
-                "Some(\"skipped: stream may still be running\");Some(\"source failure\")"
-            ]
-        );
     }
 
     #[test]
@@ -173,10 +196,14 @@ mod tests {
             let guard = CleanupGuard::new(Actions {
                 events: events.clone(),
                 stopped: true,
+                raises: true,
+                works: false,
             });
             let _panic = guard.token().arm_on_panic(Actions {
                 events: events.clone(),
                 stopped: true,
+                raises: true,
+                works: false,
             });
             // Observe cleanup during the hook, before any stack destructor.
             struct Observe(Rc<RefCell<Vec<String>>>);
@@ -201,10 +228,14 @@ mod tests {
             let mut guard = CleanupGuard::new(Actions {
                 events: events.clone(),
                 stopped: true,
+                raises: true,
+                works: false,
             });
             let registration = guard.token().arm_on_panic(Actions {
                 events: events.clone(),
                 stopped: true,
+                raises: true,
+                works: false,
             });
             drop(registration);
             guard.finish();
@@ -222,6 +253,8 @@ mod tests {
                 let _guard = CleanupGuard::new(Actions {
                     events,
                     stopped: true,
+                    raises: true,
+                    works: false,
                 });
                 panic!("after setting session volume");
             }
