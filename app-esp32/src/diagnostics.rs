@@ -1,16 +1,18 @@
 //! ESP32 diagnostics: ring buffer logging, system info, runtime log control.
 //!
 //! Custom `log::Log` implementation writes to both UART (via esp_log_write)
-//! and a 4KB circular ring buffer. HTTP endpoints serve the buffer and
-//! system info on demand.
+//! and a circular ring buffer, which also gets the C components' warnings and
+//! errors. HTTP endpoints serve the buffer and system info on demand.
 
 use esp_idf_svc::sys::*;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::collections::VecDeque;
+use std::ffi::{c_char, c_int, CStr};
 use std::sync::{Mutex, OnceLock};
 
-/// Ring buffer capacity in bytes (about 30–40 log lines at INFO level).
-const LOG_BUFFER_CAPACITY: usize = 4096;
+/// Ring buffer capacity in bytes (about 150 log lines at INFO level).
+const LOG_BUFFER_CAPACITY: usize = 16 * 1024;
+const RUST_LINE_FORMAT: &CStr = c"%s\n";
 
 // ---------------------------------------------------------------------------
 // Ring buffer
@@ -23,7 +25,7 @@ struct LogRingBuffer {
 impl LogRingBuffer {
     fn new() -> Self {
         Self {
-            data: VecDeque::with_capacity(LOG_BUFFER_CAPACITY),
+            data: crate::psram::external(|| VecDeque::with_capacity(LOG_BUFFER_CAPACITY)),
         }
     }
 
@@ -73,6 +75,10 @@ fn ring_buffer() -> &'static Mutex<LogRingBuffer> {
 // Custom logger
 // ---------------------------------------------------------------------------
 
+/// Prints a line per route, which would add a second of serial output to every
+/// start, so its info lines count as debug.
+const ROUTE_LIST_TARGET: &str = "esp_idf_svc::http::server";
+
 /// Logger that writes to both ESP-IDF UART and a RAM ring buffer.
 struct DiagnosticsLogger {
     level: Mutex<LevelFilter>,
@@ -89,7 +95,11 @@ impl DiagnosticsLogger {
 impl Log for DiagnosticsLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         let max = *self.level.lock().unwrap_or_else(|e| e.into_inner());
-        metadata.level() <= max
+        let level = match metadata.level() {
+            Level::Info if metadata.target() == ROUTE_LIST_TARGET => Level::Debug,
+            level => level,
+        };
+        level <= max
     }
 
     fn log(&self, record: &Record) {
@@ -128,11 +138,37 @@ impl Log for DiagnosticsLogger {
         let c_tag = std::ffi::CString::new(tag.replace('\0', "")).unwrap_or_default();
         let c_msg = std::ffi::CString::new(line.replace('\0', "")).unwrap_or_default();
         unsafe {
-            esp_log_write(esp_level, c_tag.as_ptr(), c"%s\n".as_ptr(), c_msg.as_ptr());
+            esp_log_write(
+                esp_level,
+                c_tag.as_ptr(),
+                RUST_LINE_FORMAT.as_ptr(),
+                c_msg.as_ptr(),
+            );
         }
     }
 
     fn flush(&self) {}
+}
+
+extern "C" {
+    fn vprintf(format: *const c_char, args: va_list) -> c_int;
+    fn vsnprintf(line: *mut c_char, size: usize, format: *const c_char, args: va_list) -> c_int;
+}
+
+unsafe extern "C" fn log_library_line(format: *const c_char, args: va_list) -> c_int {
+    if matches!(*format, b'E' | b'W') {
+        keep_library_line(format, args);
+    }
+    vprintf(format, args)
+}
+
+#[inline(never)]
+unsafe fn keep_library_line(format: *const c_char, args: va_list) {
+    let mut line = [0u8; 160];
+    vsnprintf(line.as_mut_ptr().cast(), line.len(), format, args);
+    if let (Ok(line), Ok(mut buf)) = (CStr::from_bytes_until_nul(&line), ring_buffer().try_lock()) {
+        buf.push_line(line.to_string_lossy().trim_end());
+    }
 }
 
 static LOGGER: OnceLock<DiagnosticsLogger> = OnceLock::new();
@@ -143,6 +179,7 @@ pub fn init_logger() {
     // Safety: called once before anything else logs.
     let _ = log::set_logger(logger);
     log::set_max_level(LevelFilter::Info);
+    unsafe { esp_log_set_vprintf(Some(log_library_line)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -228,9 +265,9 @@ pub struct InternalHeap {
 pub fn internal_heap() -> InternalHeap {
     unsafe {
         InternalHeap {
-            free: heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-            min: heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-            largest_block: heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+            free: heap_caps_get_free_size(MALLOC_CAP_DMA),
+            min: heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
+            largest_block: heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
         }
     }
 }
@@ -521,6 +558,8 @@ pub struct WifiInfo {
     pub ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<u8>,
+    #[serde(rename = "transmitDbm", skip_serializing_if = "Option::is_none")]
+    pub transmit_dbm: Option<f32>,
     #[serde(rename = "lastWifiDisconnectReason")]
     pub last_wifi_disconnect_reason: u32,
 }
@@ -568,7 +607,11 @@ impl SystemInfo {
             heap_free,
             heap_min,
             internal_heap: internal_heap(),
-            task_stacks: task_stacks(),
+            task_stacks: if crate::is_playing() {
+                Vec::new()
+            } else {
+                task_stacks()
+            },
             wifi,
             usb,
             log_level: current_log_level().to_string(),
@@ -591,6 +634,7 @@ fn collect_wifi_info() -> WifiInfo {
                 rssi: None,
                 ip: None,
                 channel: None,
+                transmit_dbm: None,
                 last_wifi_disconnect_reason: crate::wifi::last_disconnect_reason(),
             };
         }
@@ -612,6 +656,7 @@ fn collect_wifi_info() -> WifiInfo {
             rssi: Some(ap_info.rssi),
             ip,
             channel: Some(ap_info.primary),
+            transmit_dbm: Some(crate::wifi::dbm(crate::wifi::transmit_power())),
             last_wifi_disconnect_reason: crate::wifi::last_disconnect_reason(),
         }
     }

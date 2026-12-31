@@ -14,7 +14,7 @@ cargo build && cargo test
 tools/esp-cargo build
 ```
 
-Do not build with an activated ESP-IDF environment (`. export.sh`, or the personal `esp` wrapper with `--idf`): its environment variables override the pinned version. `tools/esp-cargo` clears those variables so esp-idf-sys installs the pinned IDF and matching build tools. USB audio uses the registry package `averyy/usb_host_uac2` pinned to `0.2.0`, with resolved components in `app-esp32/components_esp32s3.lock`. For driver development, run `ESP_UAC2_HOST_PATH="$HOME/code/esp-uac2-host/components/usb_host_uac2" tools/esp-cargo build --release`; the wrapper generates an ignored extra-components manifest, enables `ESP_IDF_GLOB_UAC2_*` rebuild tracking, and restores the registry lockfile afterwards. Keep those globs in `tools/esp-cargo` in step with the driver's build inputs. mDNS is a patched local copy of espressif/mdns in `app-esp32/components/mdns` (see its `README-minidsp-open.md`); don't replace it with the registry package, which can't answer AAAA lookups on an IPv4-only board. Keep target directories (`target/`, `target-heaptrace/`) directly under `app-esp32/` because esp-idf-sys resolves project paths from their parent. Plain `esp cargo …` works too for registry builds: the wrapper sees the pin and activates no IDF.
+Do not build with an activated ESP-IDF environment (`. export.sh`, or the personal `esp` wrapper with `--idf`): its environment variables override the pinned version. `tools/esp-cargo` clears those variables so esp-idf-sys installs the pinned IDF and matching build tools. USB audio uses the registry package `averyy/usb_host_uac2` pinned to `0.3.1`, with resolved components in `app-esp32/components_esp32s3.lock`. For driver development, run `ESP_UAC2_HOST_PATH="$HOME/code/esp-uac2-host/components/usb_host_uac2" tools/esp-cargo build --release`; the wrapper generates an ignored extra-components manifest, enables `ESP_IDF_GLOB_UAC2_*` rebuild tracking, and restores the registry lockfile afterwards. Keep those globs in `tools/esp-cargo` in step with the driver's build inputs. mDNS is a patched local copy of espressif/mdns in `app-esp32/components/mdns` (see its `README-minidsp-open.md`); don't replace it with the registry package, which can't answer AAAA lookups on an IPv4-only board. Keep target directories (`target/`, `target-heaptrace/`) directly under `app-esp32/` because esp-idf-sys resolves project paths from their parent. Plain `esp cargo …` works too for registry builds: the wrapper sees the pin and activates no IDF.
 
 **Use `/esp-idf` for general ESP-IDF knowledge** — environment setup, flashing, serial monitoring, common gotchas, DTR/RTS, Python issues.
 
@@ -56,9 +56,10 @@ Board serials, USB ports, and LAN addresses for the maintainer's hardware live i
 | `PROGRESS.md` | Current status, verification limits, and open work |
 | `docs/ref-devices.md` | Device registry — hw_ids, DSP IDs, USB PIDs, capabilities |
 | `docs/ref-compatibility.md` | External compatibility contract — CLI, HTTP, WebSocket, TCP, UDP |
-| `docs/ref-address-tables.md` | DSP register addresses for all 7 SHARC structures |
+| `docs/ref-address-tables.md` | DSP register addresses for all 8 SHARC structures |
 | `docs/ref-esp32-boot.md` | ESP32 boot sequence, WiFi provisioning (captive portal requirements), data partition |
 | `docs/ref-esp32-logging.md` | Ring buffer logging, /debug endpoints |
+| `tools/recover-minidsp.sh` | Frees a MiniDSP on the board that takes no commands (`docs/ref-device-state-recovery.md`) |
 | `app/MiniDSP Device Console.app/` | Official app — source of truth for device definitions and addresses |
 | `~/code/esp-uac2-host/simulators/minidsp-2x4hd/` | 2x4 HD simulator firmware (separate repo) |
 
@@ -85,8 +86,9 @@ Board serials, USB ports, and LAN addresses for the maintainer's hardware live i
 
 ## Device Console Reference
 
-Downloaded from:
+Download it in a browser (the links check for one):
 - macOS: `https://phpstack-793508-3229840.cloudwaysapps.com/deviceconsole/latest-macmx`
 - Windows: `https://phpstack-793508-3229840.cloudwaysapps.com/deviceconsole/latest-win`
+- `curl` can read the app's update feed, which names the current file next to it: `.../deviceconsole/production-mode/ionic_electron/latest-mac.yml`
 
 Address tables extracted from: `Contents/Resources/device_support_package/DSP_Structures/{dsp_id}/DSP_default_parameters.xml`

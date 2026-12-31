@@ -1,0 +1,7 @@
+# Debug profile: finds overwritten memory, use after free and lwIP calls from the wrong task.
+# Build as described in sdkconfig.heaptrace.defaults, with this file in its place.
+# One check of the whole heap stops interrupts for about 0.2 s, hence the longer watchdogs.
+CONFIG_HEAP_POISONING_COMPREHENSIVE=y
+CONFIG_LWIP_CHECK_THREAD_SAFETY=y
+CONFIG_ESP_INT_WDT_TIMEOUT_MS=4000
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30

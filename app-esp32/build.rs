@@ -1,8 +1,21 @@
 fn main() {
     embuild::espidf::sysenv::output();
 
-    // Apply the HTTP origin guard and the IDF 6 WebSocket callbacks.
-    println!("cargo::rustc-link-arg-bin=minidsp-esp32=-Wl,--wrap=httpd_register_uri_handler");
+    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    assert!(
+        flags.contains("-s32c1i"),
+        "the firmware needs the rustflags in .cargo/config.toml, which RUSTFLAGS replaces (docs/bug-psram-atomics.md)"
+    );
+
+    for wrapped in [
+        "httpd_register_uri_handler",
+        "httpd_resp_send",
+        "httpd_resp_send_chunk",
+        "httpd_sess_close_lru",
+        "usb_dwc_hal_chan_activate",
+    ] {
+        println!("cargo::rustc-link-arg-bin=minidsp-esp32=-Wl,--wrap={wrapped}");
+    }
 
     // Register ESP-IDF cfg flags so rustc doesn't warn about unexpected cfgs
     println!("cargo::rustc-check-cfg=cfg(esp_idf_comp_mdns_enabled)");

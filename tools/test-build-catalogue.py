@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Offline catalogue contract checks: uv run tools/test-build-catalogue.py."""
 import contextlib
-import gzip
 import hashlib
 import importlib.util
 import io
@@ -9,6 +8,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -54,18 +54,19 @@ class CatalogueContract(unittest.TestCase):
                     "file": "float32-96k.json", "sha256": hashlib.sha256(raw).hexdigest()}
         index = {"schema_version": 1, "profiles": [metadata]}
         with patch.object(catalogue, "fetch_json", return_value=index), patch.object(catalogue, "fetch_bytes", return_value=raw):
-            self.assertEqual(catalogue.load_optimised(), {"digest": []})
+            self.assertEqual(catalogue.load_optimised("a" * 40), {"digest": []})
             with contextlib.redirect_stdout(io.StringIO()):
                 metadata["sha256"] = "0" * 64
-                self.assertEqual(catalogue.load_optimised(), {})
+                self.assertRaises(RuntimeError, catalogue.load_optimised, "a" * 40)
+                self.assertEqual(catalogue.load_optimised("a" * 40, allow_fallback=True), {})
                 metadata["sha256"] = hashlib.sha256(raw).hexdigest()
                 metadata["rate"] = 48000
-                self.assertEqual(catalogue.load_optimised(), {})
+                self.assertRaises(RuntimeError, catalogue.load_optimised, "a" * 40)
                 metadata["rate"] = 96000
                 bad = json.dumps({**profile, "loading_model": "subtractive"}).encode()
                 metadata["sha256"] = hashlib.sha256(bad).hexdigest()
                 with patch.object(catalogue, "fetch_bytes", return_value=bad):
-                    self.assertEqual(catalogue.load_optimised(), {})
+                    self.assertRaises(RuntimeError, catalogue.load_optimised, "a" * 40)
 
     def test_listing_and_feed_share_freshness_and_numeric_years(self):
         now = 2_000_000
@@ -98,9 +99,9 @@ class CatalogueContract(unittest.TestCase):
         with zipfile.ZipFile(wheel, "w") as zf:
             zf.writestr("ezbeq/ui/index.html", "<html><head></head></html>")
             zf.writestr("ezbeq/ui/main.js", "// upstream UI, unchanged")
-            zf.writestr("ezbeq-2.12.4.dist-info/licenses/LICENSE", "upstream MIT license")
+            zf.writestr("ezbeq-2.13.5.dist-info/licenses/LICENSE", "upstream MIT license")
         wheel_bytes = wheel.getvalue()
-        pypi = {"info": {"version": "2.12.4"}, "urls": [{"filename": "ezbeq.whl", "url": "https://example.test/ezbeq.whl",
+        pypi = {"info": {"version": "2.13.5"}, "urls": [{"filename": "ezbeq.whl", "url": "https://example.test/ezbeq.whl",
                  "upload_time_iso_8601": "2026-01-01T00:00:00Z"}]}
         with tempfile.TemporaryDirectory() as temp, patch.object(catalogue, "fetch_json", return_value=pypi), patch.object(catalogue, "fetch_bytes", return_value=wheel_bytes), contextlib.redirect_stdout(io.StringIO()):
             output = Path(temp)
@@ -153,6 +154,108 @@ class CatalogueContract(unittest.TestCase):
                              "20261102T205901Z")
             self.assertEqual(catalogue.catalogue_build_stamp("0123456789ab"), "WALLCLOCK")
         fetch.assert_called_once()
+
+
+HEAD_SHA = "a" * 40
+SOURCE_SHA = "b" * 40
+
+
+def ui_wheel():
+    wheel = io.BytesIO()
+    with zipfile.ZipFile(wheel, "w") as zf:
+        zf.writestr("ezbeq/ui/index.html", "<html><head></head></html>")
+        zf.writestr("ezbeq/ui/main.js", "// upstream UI, unchanged")
+        zf.writestr("ezbeq-2.13.5.dist-info/licenses/LICENSE", "upstream MIT license")
+    return wheel.getvalue()
+
+
+class Upstream:
+    def __init__(self):
+        self.wheel = ui_wheel()
+        self.profile = json.dumps({"schema_version": 1, "profile": "float32-96k", "rate": 96000,
+                                   "loading_model": "additive-feedback-decimal17-v1", "entries": {}}).encode()
+        self.profile_down = False
+        raw = f"https://raw.githubusercontent.com/3ll3d00d/beqcatalogue/{HEAD_SHA}/"
+        api = "https://api.github.com/repos/3ll3d00d/beqcatalogue/commits/"
+        commit = {"sha": HEAD_SHA, "commit": {"committer": {"date": "2026-01-02T00:00:00Z"}}}
+        index = {"schema_version": 1, "profiles": [{"id": "float32-96k", "rate": 96000, "storage": "float32",
+                 "transport": "float32", "file": "float32-96k.json",
+                 "sha256": hashlib.sha256(self.profile).hexdigest()}]}
+        pypi = {"info": {"version": "2.13.5"}, "urls": [{"filename": "ezbeq.whl", "url": "https://example.test/ezbeq.whl",
+                "upload_time_iso_8601": "2026-01-01T00:00:00Z"}]}
+        self.files = {
+            api + "master": json.dumps(commit).encode(),
+            api + SOURCE_SHA: json.dumps(commit).encode(),
+            raw + "docs/version.txt": (SOURCE_SHA + "\n").encode(),
+            raw + "docs/database.json": json.dumps([entry()]).encode(),
+            raw + "docs/devices/index.json": json.dumps(index).encode(),
+            raw + "docs/devices/float32-96k.json": self.profile,
+            raw + "LICENSE": b"catalogue license",
+            catalogue.PYPI_JSON_URL: json.dumps(pypi).encode(),
+            "https://example.test/ezbeq.whl": self.wheel,
+        }
+
+    def fetch(self, url, timeout=15):
+        if self.profile_down and url.endswith("float32-96k.json"):
+            raise OSError("connection reset")
+        return self.files[url]
+
+    def build(self, *args):
+        with patch.object(catalogue, "fetch_bytes", self.fetch), \
+                patch.object(catalogue, "UI_WHEEL_SHA256", hashlib.sha256(self.wheel).hexdigest()), \
+                patch.object(sys, "argv", ["build-catalogue.py", *args]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            catalogue.main()
+
+
+def snapshot(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+class CatalogueBuild(unittest.TestCase):
+    def test_version_and_data_come_from_one_upstream_commit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "site"
+            upstream = Upstream()
+            upstream.build("--output-dir", str(output))
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["catalogue_version"], SOURCE_SHA)
+            self.assertEqual(json.loads((output / "database.json").read_text()), [entry()])
+
+    def test_failed_build_keeps_the_previous_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "site"
+            upstream = Upstream()
+            upstream.build("--output-dir", str(output))
+            before = snapshot(output)
+            with patch.object(catalogue, "BUNDLE_BUDGET", 100), self.assertRaises(RuntimeError):
+                upstream.build("--output-dir", str(output))
+            self.assertEqual(snapshot(output), before)
+            upstream.profile_down = True
+            with self.assertRaises(RuntimeError):
+                upstream.build("--output-dir", str(output))
+            self.assertEqual(snapshot(output), before)
+            self.assertEqual([p.name for p in Path(temp).iterdir()], ["site"])
+            upstream.build("--output-dir", str(output), "--allow-authored-fallback")
+            self.assertTrue((output / "catalogue.bin").is_file())
+
+    def test_output_dir_is_required_and_unrelated_directories_are_not_replaced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "ui").mkdir()
+            (Path(temp) / "ui/source.js").write_text("mine")
+            previous = os.getcwd()
+            os.chdir(temp)
+            try:
+                for args in ([], ["--help"], ["--output", "x", "y"]):
+                    with self.assertRaises(SystemExit):
+                        Upstream().build(*args)
+                with self.assertRaises(RuntimeError):
+                    Upstream().build("--output-dir", ".")
+            finally:
+                os.chdir(previous)
+            with self.assertRaises(RuntimeError):
+                Upstream().build("--output-dir", temp)
+            self.assertEqual(snapshot(Path(temp)), {"ui/source.js": b"mine"})
 
 
 if __name__ == "__main__":

@@ -1,96 +1,134 @@
 # Current status
 
-History is in [CHANGELOG.md](CHANGELOG.md). The latest release is
-[v0.2.1](https://github.com/Averyy/minidsp-open/releases/tag/v0.2.1). Hardware
-claims below refer to the 2x4 HD unless another device is named.
+What is tested, what isn't, and every open item. The latest release is
+[v0.3.0](https://github.com/Averyy/minidsp-open/releases/tag/v0.3.0). Changes are in
+[CHANGELOG.md](CHANGELOG.md), the order of the open work is in
+[next steps](docs/TODO1-next-steps.md).
 
 ## What works
 
-| Area | Implemented and verified baseline |
-|------|-----------------------------------|
-| Desktop | CLI selectors, env vars, batch files, HTTP/WebSocket/TCP transports, status and supported DSP controls passed live on direct USB and through the daemon. |
-| Bridges | Shared 72-byte discovery encoder, desktop per-interface/appliance beacons, default TCP/discovery services, and desktop socket reuse/no-delay/keepalive with client serialization are implemented. Full Wi-DG fingerprint parity remains open. |
-| ESP32 | ESP-IDF 6.0.3 boots, joins WiFi, attaches HID/UAC2, serves HTTP/bridges, and recovers after idle unplug/replug and MiniDSP power cycles. Repeated playback and a recorded soak passed with stable RAM and no USB audio errors. The HTTP task, the playback worker and each connected device's state allocate in PSRAM; internal RAM stayed above 32 KB through the full suite. A HID write the MiniDSP stops answering is recovered by a USB bus reset, a snapshot restore resumes after it, and a supervisor restarts the board if a USB host call still never returns. The board runs IPv4 only, and mDNS answers AAAA lookups with NSEC so `.local` names resolve at once. The live validation suite's full destructive profile passes 76 checks on the 2x4 HD. |
-| Devices | All 13 exact modern HW/DSP pairs and seven cached legacy config families have source-backed tables and test gates. Only the 2x4 HD has full live control-path verification. |
-| Config and recovery | PEQ, routing, gain/mute, delay/invert, crossover, compressor writes, FIR loading, measurement mode, preset copy/reset, reboot, and strict snapshot round trips passed on desktop and ESP32. DSP100 config uses controller shadow where runtime reads aren't authoritative. On the ESP32 with a 2x4 HD, `/config` readback provenance and conditional mute restore (`restore-mutes`) passed: sources move to `shadow` after acknowledged writes, a stale token gets 409 without writing, and snapshot learn keeps factory-default exports strict. |
-| ezBEQ | Hosted UI/catalogue, multi-slot load/clear, Levels, and real upstream ezBEQ through the bridge passed on the earlier bundle. The current 2.12.4 bundle loads its 15,582 entries in a browser, streams Levels at four updates a second, and passes the suite's REST, WebSocket and 2.12.4 command-upload checks. In a browser it also passed slot loads and clears, `bq` uploads with their 400 explanations (invalid coefficients, unsupported `filt`/`rs`), Levels after navigating away and back, two clients seeing each other's changes, reconnect after an ESP32 reset, and an offline reload served from the board and its IndexedDB cache. |
-| Playback | Desktop and ESP32 sweep-only, marker-only, default marker+sweep, deterministic offsets, and Toslink auto-switch/restore passed on the 2x4 HD. The current fade was listened to and recorded; markers stay on by default. GET playback status is implemented. |
-| Rattle finder | CLI, desktop/ESP32 HTTP controls, shared streamed generation, and ESP32 `/status` exist. Labelled tones, start and stop at -40 dB, busy exclusion, volume restoration, 0.5 dB step rejection, rounded log-spaced labels and the 31-row `/status` window passed with a 2x4 HD and UMIK-1. |
-| OTA and tooling | Dual-slot OTA, rollback, firmware API/page, release checks, build/release workflows, and local flash/upload wrappers are implemented. `tools/ota-push.sh` installs passed both ways between `ota_0` and `ota_1`, each confirming itself on the network. Both rollback paths passed on hardware: an image that panics before confirming boots the previous slot on the next reset, and one that never reports itself reachable marks itself invalid after 3 minutes and reboots into it. A truncated upload is rejected with 400 and the board keeps its firmware. A board on a 0.2.0 build with the request-buffer fix found v0.2.1 on GitHub, installed it with `POST /firmware/update` (2.5 MB in about 55 s at -90 dBm) and confirmed itself; uploads also go backwards, from a newer dev build to the older v0.2.0 release image and back. |
-| Apple TV | The desktop spike pairs, reconnects with stored credentials, decodes events, and suggests catalogue matches. Real Infuse/Plex titles and durations work; Companion metadata doesn't identify a safe BEQ audio variant, and Netflix payloads are empty. |
+| Area | Tested on a 2x4 HD | Not tested |
+|---|---|---|
+| ESP32 board | WiFi, USB control and audio, hotplug, the [validation suite](docs/ref-live-validation.md) (its steps with sound on an earlier build), updates, both rollback paths, recovery of a MiniDSP that stops answering | WiFi setup from phones, a router outage, cutting the MiniDSP's power |
+| Desktop CLI and server | On a Mac with the MiniDSP on its USB port: the validation suite, the CLI with and without a server, snapshots, and the deep bass table below. Through a board: the validation suite | Linux and Windows with a MiniDSP |
+| Bridges and discovery | TCP 5333, UDP 3999, both WebSockets, mDNS, Device Console's `Initialize to Default Settings` | The rest of Device Console |
+| Models | 2x4 HD at 96 kHz | The 48 kHz mode and the 17 other models with full tables. Their tables come from MiniDSP's files and match the current Device Console. The write format for the seven older SigmaStudio models was wrong up to v0.2.1 |
+| ezBEQ | On the board: loads, clears, uploads, Levels, two clients, offline reload. The original ezBEQ server with `minidsp` in place of minidsp-rs | Films for models at 48 kHz or without input filters: simulated devices only |
+| Playback and rattle finder | On the board: sweeps, markers, timing, levels, stop, source switching, four formats, a 4,096-step rattle session with stable memory | Other models; the rattle finder on desktop audio |
+| Apple TV | A desktop experiment pairs, reconnects and suggests catalogue matches from Infuse and Plex titles. It can't tell audio variants apart, and Netflix sends nothing | Anything on the board |
 
-Host tests and ESP32 builds have passed. Newer changes still need the hardware
-and browser checks below.
+What a MiniDSP can report, and how `GET /config` marks what isn't known, is in the
+[compatibility contract](docs/ref-compatibility.md#config-readback-provenance).
 
-## Open verification and fixes
+## Checked on a 2x4 HD
 
-### Playback and rattle finder
+From 28 to 31 December 2026, with the MiniDSP (DSP firmware 2.0; XMOS firmware 1.85, and
+at the end 1.86) on the board's USB port and a measurement microphone in front of two
+speakers. The tables were measured with 1.85. With 1.86, output and route gain, input
+PEQ, FIR filter, inverted and muted output, and a restored backup were measured again:
+all within 0.03 dB.
 
-- [ ] Run a long rattle session for RAM stability. A 4096-step session already held internal RAM flat on the ESP32 (32.6 KB free while playing, the same as a 6-step session; 38.5 KB after, against 38.7 KB before).
-- [ ] Exercise rattle teardown failure and panic cleanup on the board; they are host-tested only. On the 2x4 HD, `/status` shows "Rattle running" during a session and "Idle" after it, "/play running" during a plain `/play`, and the USB and TOSLINK source names.
-- [ ] Test the desktop rattle daemon on real audio hardware.
-- [ ] Check the provisioning cases on the board: `/api/wifi/connect` present during provisioning, and firmware upload and source override refused there. Passed from both the board's IP and its `.local` name: foreign-origin POSTs and WebSocket upgrades are refused, the board's own origins and preflights pass, `/api/wifi/connect` is absent on WiFi, and `/firmware/check` cools down. Playwright's bundled Chromium can't resolve `.local` names here, so the by-name checks used curl through the macOS resolver.
-- [ ] Check the rest of the optional password on the board: protected provisioning; the ten-second BOOT recovery and its LED; HA xuio URL credentials; a cross-origin preflight and authenticated request from an allowed local origin; another address's failed logins not blocking the owner; WebSockets (including `?poll=true` streams opened before protection) closing after logout, session expiry and password changes, even with all 13 sockets busy; PBKDF2 timing is measured: a login takes about 750 ms at 10,000 iterations with the hashing crates at opt-level 3 (about 1,030 ms at "s"), and Basic is then cached for five minutes; the ESP32-S3's hardware SHA through mbedtls would cut it further. Passed on the board: 401, 403 and 429 replies, cookie, Bearer and cached Basic sessions, WebSocket upgrade rules, TCP 5333 and UDP 3999 stopping and resuming, CLI `--password-file` and `MINIDSP_PASSWORD`, `tools/ota-push.sh --password-file`, and in a browser: `/status`, hosted ezBEQ and `/update` redirecting to the login page with no credential dialog, a wrong password, login with an HttpOnly SameSite=Strict session cookie, logout, and clearing the password from `/status`.
-- [ ] Check the interrupted-stream recovery after a panic or watchdog reset during playback (RTC path). The EN-pin path (NVS) recovered sound on the 2x4 HD, verified with the mic. The stuck state is intermittent: 2 of 8 controlled EN resets mid-stream, and none of 2 software restarts in the driver harness.
-- [ ] Support changing volume during a running rattle session after concurrent HID/audio is signed off. For now, volume passes use digital scaling under one master volume; HID routes return 409 while streaming.
-- [ ] Verify physical ESP32 output duration against the sample plan and the `/sync` latency target; enqueue completion isn't physical output completion.
-- [ ] Recheck non-default formats, back-to-back sample-rate changes, malformed requests, and the HID-only-device error on suitable hardware.
-- [ ] Check cold-boot `Toslink -> /play -> Toslink` and unplug-mid-play/replug cleanup. Idle reconnect and warm source restore have passed.
-- [ ] Broaden desktop playback coverage to other source families/devices, and finish desktop `POST /sync` verification/cleanup; the 2x4 HD clock/offset contract has passed.
-- [ ] Finish the targeted hardware checks for close retries, short-decay drain, and hung-control recovery; the six minidsp-open consumer bugs are fixed in code.
-- [ ] Keep the two open-sub-optimizer follow-ups: convert playback offsets to the capture rate and budget capture time for playback preparation.
+Settings, measured with the microphone:
 
-Details: [ESP32 audio](docs/TODO1-esp32-usb-audio.md),
-[consumer follow-ups](docs/TODO2-usb-audio-consumer-bugs.md), and the
-[playback contract](docs/ref-playback.md).
+| Setting | Result |
+|---|---|
+| Mutes of outputs, routes and master | 30 to 50 dB quieter |
+| Gains of inputs, outputs and routes, volume | Within 0.15 dB |
+| Input and output PEQ, crossover, FIR filter with 49 taps | 0.23 to 0.43 dB rms from the calculated curve |
+| Everything bypassed again | Within 0.1 dB of the start |
+| Compressor 4:1, 12 dB more input | 8.5 dB held back, 9 would be right |
+| Inverted output | The opposite of the normal signal (correlation -0.999) |
+| Delay from 5 to 40 ms | The sound moved by 35.00 ms |
+| Saved and temporary gain | The saved one survives a preset change and a restart of the MiniDSP, the temporary one is gone |
+| Measurement mode | Filters off, and back within 0.1 dB |
+
+Deep bass during changes, with the MiniDSP on a Mac's USB port on 31 December. A 30 Hz
+tone went in, and the four outputs were recorded over USB as they leave the signal
+processor, after filters, volume and mute:
+
+| Change while the tone plays | Highest bass above the louder of before and after |
+|---|---|
+| Film on, or a stronger film over another, over HTTP or the CLI | 5 dB for 50 ms, which is the calculated overshoot of the new filters |
+| Film off, or a weaker film over another | 0.1 dB |
+| Preset change with and without a film, restored backup | 0.4 dB |
+| Input and output gain, output PEQ, low pass, polarity, mute, FIR filter on and off | 0.8 dB |
+| Delay | 1.1 dB |
+| Source away and back | 0.3 dB, silent for 3 s |
+
+Without a tone, film changes, preset changes and mutes left the outputs digitally silent.
+
+Playback, most of it with USB driver 0.3.0 and the microphone:
+
+| Check | Result |
+|---|---|
+| 44.1 and 48 kHz, 16 and 24 bit | All complete, levels within 0.12 dB of each other |
+| Time from `startedAtUs` to the sound | The same in 35 of 35 runs, to the resolution of the measurement |
+| Distance between the two markers | Within 94 ppm of the plan, including the microphone's clock |
+| Gaps | None in 50 short runs and 8 long ones (152 s) with the microphone, none in 110 runs of 2 to 8 s with the USB packets counted while pages loaded and films changed |
+| Answer time of `/play` | 0.3 to 0.5 s, up to 0.7 s with the network busy |
+| `levelDbfs` | Within 0.1 dB |
+| Rattle levels | Within 0.7 dB |
+| Stop | Fades out without a click; sent while `/play` prepares, nothing sounds |
+| Toslink, also from a cold start | The source comes back after the run |
+| Cable pulled while playing | The run fails, control and audio come back by themselves |
+| Closing the audio interface never returns (forced with a test build) | The board restarts after 31 s and works again |
+| `POST /sync` over WiFi | 14 ms in the median, 12 ms at best |
+
+Everything else on the board:
+
+| Area | Result |
+|---|---|
+| A MiniDSP that stops answering | Freed without help in every state we found or could force, also in the middle of a restore, a film or a `/config` write ([details](docs/ref-device-state-recovery.md)) |
+| A MiniDSP that can't be read when it appears on USB | Usable 14 s later, 21 s if it fails twice (forced with a test build) |
+| WiFi lost | Restart after 10 minutes, then the setup AP and a new try every 5 minutes. The cause was the board's own signal at full power, which it [no longer uses](docs/ref-esp32-boot.md#transmit-power). A signal garbled on purpose: back after 9 s when connected, web server up after 23 to 30 s at a start |
+| Resets of the board in the middle of a play, a save or an update | MiniDSP, volume and source are back after the start |
+| A preset reset or preset write that breaks off | Put in order without help when the board was reset in the middle, the connection was lost, the program that was writing quit, or the MiniDSP restarted with half a preset written ([details](docs/ref-device-state-recovery.md#when-the-write-of-a-preset-breaks-off)) |
+| Another preset selected during a reset | The reset is finished and the selected preset plays, at eleven moments of the reset |
+| Updates | Over WiFi, over the cable and from GitHub. A firmware that can't reach the network is replaced by the old one after about 3.5 minutes |
+| Several clients | Two people loading and clearing films, two TCP bridge clients with a preset copy beside them, pages and Levels during a restore |
+| minidsp-rs 0.1.12 | Its command line and server run through the board's bridge. What both send to a MiniDSP was compared for twelve models ([differences](docs/ref-compatibility.md#deliberate-differences-from-minidsp-rs)) |
+| Original ezBEQ | Loads and clears through `minidsp`, with the board and with the desktop server. 90 of 90 changes in a row worked |
+| MiniDSP's USB firmware | Updated from 1.85 to 1.86 through the board's bridge with the packets Device Console sends. Presets, tokens and settings stayed as they were, and a backup made with 1.85 restores exactly. It needed [its power cut](docs/ref-device-state-recovery.md#after-an-update-of-its-usb-firmware) afterwards |
+| A MiniDSP whose signal processor stands still | Runs again without a thump, recorded with the microphone, with XMOS firmware 1.85 and 1.86 ([details](docs/ref-device-state-recovery.md#when-the-write-of-a-preset-breaks-off)) |
+| Values that hang a MiniDSP | Refused by every route ([list](docs/ref-compatibility.md#values-a-minidsp-cant-take)) |
+
+## Open work
+
+### Playback
+
+- [ ] The open checks in [TODO1-esp32-usb-audio.md](docs/TODO1-esp32-usb-audio.md), among them changing the volume during a rattle session.
+- [ ] Desktop playback with other models and sources, and the rattle finder on desktop audio.
 
 ### Device control and compatibility
 
-- [ ] Find out why the 2x4 HD sometimes stops answering HID over the ESP32 during long write bursts ([bug-usb-hid-write-stall.md](docs/bug-usb-hid-write-stall.md)). The board now recovers by itself: a 20 s grace period, then a USB bus reset, and a snapshot restore resumes from the preset that failed (checked with an injected stall). The next step is long restores over direct USB from a computer, to tell an ESP32-side trigger from a MiniDSP one.
-- [ ] Make the other long ESP32 write paths survive a USB stall the way a snapshot restore does: ezBEQ loads, `preset/reset-all`, measurement mode, `/config`, and writes through the TCP bridge. A stall there fails the request, though the board recovers ([bug-usb-hid-write-stall.md](docs/bug-usb-hid-write-stall.md)).
-- [ ] Serve other ESP32 requests during a snapshot restore. A restore takes about 65 s on the 2x4 HD and holds the board's single HTTP server task the whole time, so `/status`, hosted ezBEQ and new WebSocket connections wait until it finishes. Handing long handlers to a worker task would fix it.
-- [ ] Finish live validation: the ESP32 lane's manual audio, reconnect and Device Console checkpoints, and the desktop direct-USB lane (the MiniDSP on the computer's USB). The ESP32 full destructive profile passes 76 checks with its checkpoints skipped. The desktop daemon lane, driving the 2x4 HD through the ESP32's TCP bridge, passes 51 checks with playback skipped; desktop `restore-mutes` and readback ran there, but desktop playback needs the direct-USB setup.
-- [ ] Keep ezBEQ slot titles honest when another tool rewrites a preset. The active slot follows the MiniDSP, but a title stays what ezBEQ last loaded through a snapshot restore, Device Console or minidsp-rs edits, until the next load or a board restart; the board can't tell which catalogue entry, if any, restored filters match.
-- [ ] Finish runtime compatibility signoff after the [offline source/host audit](docs/NOTES-compatibility-audit.md): Device Console interactive operations plus concurrent HTTP writes/status/levels, two physical USB devices and live indexing, desktop broadcast/multicast discovery, ESP32 no-device discovery, audible compressor behavior, and the actual ezBEQ process/browser rerun. The audit fixes desktop config keys/bindings/CORS, CLI crossover/compressor/routing/file parsing, and padded TCP replies; in-memory host regressions cover the changed paths. Checklist: [docs/todo-checker.md](docs/todo-checker.md).
-- [ ] Run the compatibility stream tests over real sockets/LAN and exercise configured static/network device startup. This audit's sandbox rejects local socket binds, so host HTTP/WebSocket/bridge tests use in-memory duplex streams. New upstream routing/crossover `/config` aliases are desktop-only; ESP32 still needs matching request support before claiming those aliases on both targets.
-- [ ] Finish official Device Console interactive testing through the bridge: status, volume, mute, source, presets, routing, PEQ, and compressor view/edit. Initialize-to-default already passed.
-- [ ] Audibly retest the compressor on loud material with a threshold that triggers it; encoding/address investigation is closed.
-- [ ] Test HT-only bass management and routing polarity on hardware that exposes them, and perform multi-device live verification.
-- [ ] Replace the conservative ESP32 attach-settle delay with earlier readiness polling and a bounded fallback.
-- [x] Turn the canonical Device Console HID capture into labelled fixtures: 54 sanitized exchanges cover 13 opcodes, pass client/queue replay, and cross-check the opcode table in [the capture notes](docs/NOTES-device-console-hid-logging.md); typed probe-selector/DSP-version gaps are documented.
-- [ ] Check desktop meter reads during a preset change: the Device Console capture has one meter reply that took ~2.8 s, longer than the client's 750 ms meter timeout. On the ESP32 a preset change takes about 4 s; HTTP status and meter reads queue behind it, and CLI status reads through the TCP bridge pass now that the bridge waits for it.
-- [ ] Prove the exact runtime identity (hw_id, DSP version, USB PID) of HA-DSP, DDRC-22, DDRC-88 and CDSP-8x12/DL with `minidsp probe` on real units. Static research settled Harmony DSP (Device Console normalizes it to PADSP) and how Device Console selects a definition: [identity and Dirac notes](docs/NOTES-device-identity-and-dirac.md).
-- [ ] Keep importer/codegen changes source-backed and regenerate coverage artifacts when device evidence changes.
-- [ ] Confirm the HT/HTx selectable-source bitmap at `0xFFEA` on live hardware. The typed protocol parser/encoder and tests exist from static research (HT/HTx all-enabled masks: `0x1E`/`0x1F`); no client reads or writes are enabled.
-- [ ] Find the live addresses and value ranges of the advanced Dirac controls (`mux_bypass`, `dirac_delay`, `mixer_fir`, `fir-ctrl`) on a Dirac-capable unit; their preset layouts are documented and there is no standalone `iir-ctrl` descriptor.
-- [ ] Remove the external-component Cargo tracking workaround once esp-idf-sys tracks component directories itself.
-- [ ] Keep PWR-ICE compatibility, later ezBEQ expansion, and custom-PCB VBUS GPIO control deferred. DevKitC boards don't need GPIO-driven VBUS.
+- [ ] The remaining [manual hardware checks](docs/ref-live-validation.md#manual-hardware-checks), above all Device Console through both bridges, two devices at once, and models other than the 2x4 HD.
+- [ ] The 48 kHz mode on a real 2x4 HD or Flex ([part 4](docs/TODO1-hardware-session.md#4-optional-the-48-khz-mode)).
+- [ ] C-DSP 8x12 v3 (`hw_id` 40) gets basic support only. MiniDSP's files describe it, and its own software doesn't list it yet.
+- [ ] Older SigmaStudio units: the sample rates of the miniSHARC and the 10x10 HD come from MiniDSP's files and differ from minidsp-rs. They need a real unit, and so does whether these models answer reads ([what isn't known](docs/ref-legacy-devices.md#not-known)).
+- [ ] Confirm the hardware IDs of HA-DSP, DDRC-22 and DDRC-88, and find those of C-DSP 8x12 DL and Harmony DSP, on real units with `minidsp probe` ([identity notes](docs/NOTES-device-identity-and-dirac.md)).
+- [ ] The HT/HTx selectable-source bitmap at `0xFFEA` and the advanced Dirac controls (`mux_bypass`, `dirac_delay`, `mixer_fir`, `fir-ctrl`) are known from files only.
+- [ ] ezBEQ slot titles follow the active preset but not what other tools write into it. The board can't tell which catalogue entry a set of filters is.
+- [ ] Remove the Cargo workaround for external components once esp-idf-sys tracks component directories itself.
+
+### Security
+
+- [ ] With no password set, a page on a public site can read the board's GET routes through DNS rebinding ([what it can and can't do](SECURITY.md)). Refusing it needs a rule for host names that keeps native clients working.
+- [ ] Checks of the optional board password that are left: protected setup, the BOOT button reset, Home Assistant URL credentials, WebSockets closing after logout.
+- [ ] Password checks use a software hash and take about 0.5 s on the board. The chip's own SHA unit would shorten that.
 
 ### Wi-DG parity
 
-The [parity plan](docs/plan-widg-parity.md) and
-[wire reference](docs/ref-widg-reimplementation.md) retain the detailed gates.
-Current discovery uses a shared 72-byte layout at one-second intervals. Desktop
-already has per-interface/appliance beacons, socket options, multiple clients,
-and default bridge/discovery services. The remaining gates are:
+Details in the [parity plan](docs/plan-widg-parity.md) and the
+[wire reference](docs/ref-widg-reimplementation.md).
 
-- [ ] P0: compare beacon bytes/cadence with a physical Wi-DG; reconcile the branded SoftAP SSID/hostname and AP addressing with the planned DHCP pool/lease and AP+STA behavior; finish ESP32 TCP socket options, multi-client fan-out, and serialization. Verify desktop defaults against the zero-config discovery gate.
-- [ ] P1: reconcile ESP32/desktop mDNS hostname, HTTP service and TXT path with the fingerprint plan; add the planned HTTP-to-HTTPS redirect, certificate and Server header; reconcile STA DHCP hostname; use no-device appliance identity on ESP32 (desktop already does).
-- [ ] P3: default WPA2 provisioning with an opt-in open AP; Wi-DG-style management BasicAuth beyond the optional ESP32 password; certificate lifetime/subject; authenticated-only or absent log serving.
-- [ ] Decide whether desktop discovery should advertise a local USB bridge by default or offer an opt-out.
+- [ ] Compare beacons and access point behaviour with a physical Wi-DG.
+- [ ] Board: the beacon in setup mode, a beacon without a made-up identity while no MiniDSP is connected, `_http._tcp` over mDNS, an HTTPS redirect, and the access point's DHCP pool.
+- [ ] Setup over WPA2 by default, and a password on the log.
+- [ ] Decide whether the desktop server should advertise its USB device by default or offer a way to turn that off.
 
-## Next steps and plans
+### Plans
 
-1. Finish the current 2x4 HD hardware/browser checks above before extending support claims.
-2. Complete the [destructive validation suite](docs/TODO1-destructive-validation-suite.md) hardware gates: staged desktop/ESP32 runs and real audio/recovery/Device Console approvals, the separate direct-USB round-trip, wider ESP32/profile coverage, richer product-specific mutations, FIR/Dirac truthfulness, and multi-device USB indexing.
-3. Finish [ESP32 token sync](docs/TODO2-token-sync.md): token-gated per-preset persistence, mutation/token commit handling, and the optional atomic Device Console XML helper.
-4. Lock in [ATV backend/session rules](docs/TODO2-ATV-Companion.md), then prove ESP32 reconnect/watch feasibility before custom UI and auto-reset work. Keep manual BEQ apply and the planned `/classic` fallback.
-5. Continue Phases 2–5 of the [shared architecture plan](docs/TODO3-shared-arch-codebase.md); Phase 1 pure helpers are shared in `protocol/`. Workflow planners and later phases remain open; keep platform runtimes separate.
-6. Keep [Plex/Trakt enrichment](docs/TODO3-Plex-Trakt-Int.md), [12 V trigger control](docs/TODO4-12v-trigger.md), and [PWR-ICE support](docs/TODO4-pwr-ice-compatibility.md) scoped to their remaining research, implementation, and hardware gates.
-
-## Validation
-
-- `uv run python tools/extract_device_support_matrix.py`
-- `cargo test -p minidsp-protocol`
-- `cargo test`
-- Hardware commands and manual checks: [live validation](docs/ref-live-validation.md).
+- [ ] [Preset tokens](docs/TODO2-token-sync.md): a check with the real Device Console.
+- [ ] [Shared code between both builds](docs/TODO3-shared-arch-codebase.md).
+- [ ] [Apple TV companion](docs/TODO2-ATV-Companion.md): prove reconnecting on the board before building a page for it.
+- [ ] [Plex and Trakt](docs/TODO3-Plex-Trakt-Int.md), [12 V trigger](docs/TODO4-12v-trigger.md), [PWR-ICE](docs/TODO4-pwr-ice-compatibility.md), MQTT for Home Assistant.

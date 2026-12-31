@@ -2,19 +2,24 @@
 
 #[cfg(unix)]
 use crate::discover_daemon_unix;
+use crate::filters;
 use crate::output;
 use crate::{
-    BmCommand, ChannelCommand, Cli, CompressorCommand, CrossoverCommand, FirCommand, PeqCommand,
-    apply_force_kind, connect, connect_all_local, discover_daemon_tcp, discover_network_devices,
+    BmCellArgs, BmCommand, ChannelCommand, Cli, CompressorCommand, connect, connect_all_local,
+    discover_daemon_tcp, discover_network_devices, prepare_client,
 };
 use minidsp::client::MiniDspClient;
 use minidsp::transport::tcp::TcpTransport;
 use minidsp::transport::ws::WsTransport;
 use minidsp_daemon::http::json::{DeviceJson, VersionJson};
+use minidsp_protocol::device::dsp::{BmMixer, PeqBand};
+use minidsp_protocol::harmful::refused_value;
 use minidsp_protocol::rattle::{
     RattleCurrentPhase, RattlePlan, RattleRequest, RattleResponse, RattleRunState, RattleStatus,
 };
-use minidsp_protocol::status::DeviceInfo;
+use minidsp_protocol::status::{
+    BmChannelConfig, BmChannelPatch, BmMixerCellConfig, BmMixerCellPatch, DeviceInfo,
+};
 use tokio::io::AsyncWriteExt;
 
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -72,12 +77,7 @@ pub(crate) async fn rattle(cli: &Cli, args: &RattleArgs) -> Result<(), Box<dyn s
     let authorization = cli.authorization.as_deref();
     let request = args.request();
     RattlePlan::build(request.clone())?;
-    let id = cli
-        .device_index
-        .or(std::env::var("MINIDSP_INDEX")
-            .ok()
-            .and_then(|s| s.parse().ok()))
-        .unwrap_or(0);
+    let id = crate::device_index(cli)?;
     let path = format!("/devices/{id}/rattle");
     let body = serde_json::to_vec(&request)?;
     let interrupt = tokio::signal::ctrl_c();
@@ -358,70 +358,6 @@ fn parse_rattle_http_response(data: &[u8]) -> Result<Vec<u8>, Box<dyn std::error
     Ok(body)
 }
 
-/// TOML config file structure (minidsp-rs compatible).
-#[derive(Debug, serde::Deserialize, Default)]
-#[serde(default)]
-struct DaemonConfig {
-    max_volume_db: Option<f64>,
-    http_server: Option<HttpServerConfig>,
-    #[serde(default, deserialize_with = "one_or_many")]
-    tcp_server: Vec<TcpServerConfig>,
-    static_device: Vec<StaticDeviceConfig>,
-    ignore_advertisements: bool,
-    // Retain the original minidsp-open spelling as an extension.
-    advertise: Option<AdvertiseConfig>,
-}
-
-fn one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Entries<T> {
-        Many(Vec<T>),
-        One(T),
-    }
-    Ok(
-        match <Entries<T> as serde::Deserialize>::deserialize(deserializer)? {
-            Entries::Many(entries) => entries,
-            Entries::One(entry) => vec![entry],
-        },
-    )
-}
-
-#[derive(Debug, serde::Deserialize, Default)]
-#[serde(default)]
-struct HttpServerConfig {
-    bind_address: Option<String>,
-    #[serde(alias = "cors_origin")]
-    allowed_origins: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize, Default)]
-#[serde(default)]
-struct TcpServerConfig {
-    bind_address: Option<String>,
-    device_index: Option<usize>,
-    device_serial: Option<u32>,
-    advertise: Option<AdvertiseConfig>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct StaticDeviceConfig {
-    url: String,
-}
-
-#[derive(Debug, serde::Deserialize, Default)]
-#[serde(default)]
-struct AdvertiseConfig {
-    #[serde(alias = "name")]
-    hostname: Option<String>,
-    ip: Option<String>,
-    bind_address: Option<String>,
-}
-
 fn print_probe_device(
     index: usize,
     product_name: &str,
@@ -519,10 +455,6 @@ fn render_probe_devices(
     devices: &[DeviceJson],
     format: Option<&str>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    if devices.is_empty() {
-        return Ok(false);
-    }
-
     match format {
         Some("jsonline") => {
             for device in devices {
@@ -531,7 +463,7 @@ fn render_probe_devices(
         }
         Some("json") => println!("{}", serde_json::to_string_pretty(devices)?),
         _ => {
-            print_discovered_devices(devices);
+            return Ok(print_discovered_devices(devices));
         }
     }
 
@@ -590,6 +522,8 @@ pub async fn probe(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         } else if url.starts_with("usb://") || url.starts_with("usb:") {
             let client = crate::connect_transport_url(url, 0).await?;
             devices_out.push(device_json_from_info(&client.device_info()));
+        } else {
+            return Err(crate::unsupported_url(url).into());
         }
     } else if let Some(url) = cli.daemon_url.as_deref().or(env_daemon_url.as_deref()) {
         devices_out.extend(
@@ -601,18 +535,18 @@ pub async fn probe(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         devices_out.push(device_json_from_info(&client.device_info()));
     } else {
         #[cfg(unix)]
-        if std::path::Path::new("/tmp/minidsp.sock").exists()
-            && let Ok(devices) = discover_daemon_unix("/tmp/minidsp.sock").await
-        {
-            devices_out.extend(devices);
-        }
-        if devices_out.is_empty() {
+        let daemon = crate::daemon_is_listening().await;
+        #[cfg(not(unix))]
+        let daemon = false;
+        if daemon {
+            #[cfg(unix)]
+            devices_out.extend(discover_daemon_unix(crate::DEFAULT_SOCKET).await?);
+        } else {
             for client in crate::discover_local_clients().await? {
                 devices_out.push(device_json_from_info(&client.device_info()));
             }
         }
     }
-    devices_out.sort_by_key(|device| device.version.serial);
 
     let printed = render_probe_devices(&devices_out, cli.output.as_deref())?;
     if !printed {
@@ -637,240 +571,6 @@ pub async fn probe(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Start the daemon server.
-pub async fn server(
-    bind: &str,
-    config_path: Option<&str>,
-    cli_advertise: Option<&str>,
-    cli_ip: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use minidsp_daemon::http::routes;
-    use minidsp_daemon::state::DaemonState;
-    use std::sync::Arc;
-
-    // Load optional TOML config
-    let mut config = if let Some(path) = config_path {
-        let contents = std::fs::read_to_string(path)?;
-        toml::from_str::<DaemonConfig>(&contents)?
-    } else {
-        DaemonConfig::default()
-    };
-
-    // Override bind address from config if not provided on CLI
-    let http_bind = config
-        .http_server
-        .as_ref()
-        .and_then(|h| h.bind_address.as_deref())
-        .unwrap_or(bind);
-    if config.tcp_server.is_empty() {
-        config.tcp_server.push(TcpServerConfig::default());
-    }
-
-    let state = Arc::new(DaemonState::new());
-    state.load_settings(config.max_volume_db).await?;
-
-    // Upstream indexes successfully probed devices by serial, not HID enumeration order.
-    for (i, client) in crate::discover_local_clients()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-    {
-        tracing::info!(
-            "Device {i}: {} (serial {})",
-            client.profile().name,
-            client.serial()
-        );
-        state.add_device(i, Arc::new(client)).await;
-    }
-
-    if state.device_count().await == 0 {
-        tracing::warn!("No MiniDSP devices found — starting server anyway");
-    }
-
-    for device in &config.static_device {
-        match crate::connect_transport_url(&device.url, 0).await {
-            Ok(client) => {
-                let id = state
-                    .devices
-                    .read()
-                    .await
-                    .keys()
-                    .max()
-                    .map_or(0, |id| id + 1);
-                state.add_device(id, Arc::new(client)).await;
-            }
-            Err(error) => tracing::warn!("Static device {}: {error}", device.url),
-        }
-    }
-
-    // Upstream discovers advertised devices unless explicitly disabled.
-    if !config.ignore_advertisements {
-        let discovery_state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                let devices = tokio::task::spawn_blocking(|| {
-                    crate::discover_network_devices(std::time::Duration::from_secs(8))
-                        .map_err(|error| error.to_string())
-                })
-                .await;
-                if let Ok(Ok(devices)) = devices {
-                    for device in devices {
-                        if device.hw_id == 0xff {
-                            continue;
-                        }
-                        // Do not connect to our own beacons, or duplicate USB/static devices.
-                        if discovery_state
-                            .devices
-                            .read()
-                            .await
-                            .values()
-                            .any(|client| client.serial() == device.serial)
-                        {
-                            continue;
-                        }
-                        let url = format!("tcp://{}:5333", device.ip);
-                        let client = crate::connect_transport_url(&url, 0).await.ok();
-                        if let Some(client) = client {
-                            let id = discovery_state
-                                .devices
-                                .read()
-                                .await
-                                .keys()
-                                .max()
-                                .map_or(0, |id| id + 1);
-                            discovery_state.add_device(id, Arc::new(client)).await;
-                        }
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        });
-    }
-
-    let app = routes::router_with_origins(
-        state.clone(),
-        config
-            .http_server
-            .as_ref()
-            .and_then(|http| http.allowed_origins.as_deref()),
-    )?;
-
-    for tcp in &config.tcp_server {
-        let tcp_state = state.clone();
-        let tcp_addr = tcp
-            .bind_address
-            .clone()
-            .unwrap_or_else(|| "0.0.0.0:5333".into());
-        let index = tcp.device_index;
-        let serial = tcp.device_serial;
-        tokio::spawn(async move {
-            if let Err(e) =
-                minidsp_daemon::tcp::serve_device(&tcp_addr, tcp_state, index, serial).await
-            {
-                tracing::error!("TCP bridge error: {e}");
-            }
-        });
-
-        let advertise = tcp.advertise.as_ref().or(config.advertise.as_ref());
-        let name = cli_advertise
-            .or_else(|| advertise.and_then(|a| a.hostname.as_deref()))
-            .map(str::to_owned);
-        let ip = cli_ip
-            .or_else(|| advertise.and_then(|a| a.ip.as_deref()))
-            .map(str::parse::<std::net::Ipv4Addr>)
-            .transpose()?;
-        let bind_address = advertise.and_then(|a| a.bind_address.clone());
-        let disc_state = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = minidsp_daemon::discovery::broadcast_loop_for_device(
-                disc_state,
-                ip,
-                name,
-                bind_address.as_deref(),
-                index,
-                serial,
-            )
-            .await
-            {
-                tracing::error!("UDP discovery error: {e}");
-            }
-        });
-    }
-
-    // Start Unix socket listener at /tmp/minidsp.sock
-    #[cfg(unix)]
-    {
-        let unix_app = app.clone();
-        tokio::spawn(async move {
-            let sock_path = "/tmp/minidsp.sock";
-            // Remove stale socket file
-            let _ = std::fs::remove_file(sock_path);
-            match tokio::net::UnixListener::bind(sock_path) {
-                Ok(unix_listener) => {
-                    // Set socket permissions to 0o766
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o766));
-                    tracing::info!("Unix socket listening on {sock_path}");
-                    if let Err(e) = axum::serve(unix_listener, unix_app.into_make_service()).await {
-                        tracing::error!("Unix socket server error: {e}");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to bind Unix socket at {sock_path}: {e}");
-                }
-            }
-        });
-    }
-
-    // Start mDNS advertisement unconditionally — `minidsp.local` should
-    // resolve whether or not a DSP is attached so `http://minidsp.local/`
-    // hits the daemon immediately after boot.
-    let (mdns_bind, mdns_port) = match http_bind.parse::<std::net::SocketAddr>() {
-        Ok(addr) => (addr.ip(), addr.port()),
-        Err(_) => (
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            http_bind
-                .rsplit(':')
-                .next()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(5380),
-        ),
-    };
-    let mdns_suffix = state
-        .get_device(0)
-        .await
-        .map(|client| client.serial().to_string());
-    let _mdns_handle = match minidsp_daemon::mdns::advertise(mdns_port, mdns_suffix, mdns_bind) {
-        Ok(mdns) => mdns,
-        Err(e) => {
-            tracing::warn!("mDNS advertisement failed: {e}");
-            None
-        }
-    };
-
-    println!("minidsp-open daemon listening on {http_bind}");
-    println!("  HTTP API: http://{http_bind}/devices");
-    for tcp in &config.tcp_server {
-        println!(
-            "  TCP bridge: {}",
-            tcp.bind_address.as_deref().unwrap_or("0.0.0.0:5333")
-        );
-    }
-    if _mdns_handle.is_some() {
-        println!("  mDNS: _http._tcp.local. (minidsp.local:{mdns_port})");
-    } else {
-        println!("  mDNS: off (HTTP is bound to {mdns_bind})");
-    }
-    #[cfg(unix)]
-    println!("  Unix socket: /tmp/minidsp.sock");
-
-    let listener = tokio::net::TcpListener::bind(http_bind).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
-}
-
 /// Execute commands from a file (minidsp -f <file>).
 pub async fn execute_file(path: &str, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let contents = if path == "-" {
@@ -884,7 +584,7 @@ pub async fn execute_file(path: &str, cli: &Cli) -> Result<(), Box<dyn std::erro
     if cli._all_local_devices {
         let mut clients = connect_all_local(cli).await?;
         for client in &mut clients {
-            apply_force_kind(client, cli).await?;
+            prepare_client(client, cli).await?;
         }
         for (line_num, line) in contents.lines().enumerate() {
             let line = line.trim();
@@ -902,7 +602,7 @@ pub async fn execute_file(path: &str, cli: &Cli) -> Result<(), Box<dyn std::erro
     }
 
     let mut client = connect(cli).await?;
-    apply_force_kind(&mut client, cli).await?;
+    prepare_client(&mut client, cli).await?;
 
     for (line_num, line) in contents.lines().enumerate() {
         let line = line.trim();
@@ -918,7 +618,7 @@ pub async fn execute_file(path: &str, cli: &Cli) -> Result<(), Box<dyn std::erro
 }
 
 /// Execute a single command line (from -f file or interactive).
-async fn execute_line(
+pub(crate) async fn execute_line(
     client: &MiniDspClient,
     line: &str,
     output: Option<&str>,
@@ -943,69 +643,26 @@ async fn execute_line(
     crate::execute_command(client, &parsed).await
 }
 
-type CrossoverFilterArgs = (Vec<usize>, Vec<usize>, PeqCommand);
-
-fn crossover_filter_args(
-    args: &[String],
-) -> Result<CrossoverFilterArgs, Box<dyn std::error::Error>> {
-    use clap::Parser;
-    fn targets(value: &str, count: usize) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
-        if value.eq_ignore_ascii_case("all") {
-            return Ok((0..count).collect());
-        }
-        let value: usize = value.parse()?;
-        if value >= count {
-            return Err("crossover index out of range".into());
-        }
-        Ok(vec![value])
-    }
-    if args.len() < 3 {
-        return Err("expected crossover <group> <index> <set|bypass|clear>".into());
-    }
-    let groups = targets(&args[0], 2)?;
-    let indices = targets(&args[1], 4)?;
-    let parsed = Cli::try_parse_from(
-        ["minidsp", "output", "0", "peq", "0"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(args[2..].iter().cloned()),
-    )?;
-    match parsed.command {
-        Some(crate::Command::Output {
-            cmd: ChannelCommand::Peq { cmd, .. },
-            ..
-        }) => Ok((groups, indices, cmd)),
-        _ => Err("invalid crossover command".into()),
-    }
-}
-
-fn get_peq_addr(
+/// The PEQ bands of a channel.
+fn peq_bands(
     client: &MiniDspClient,
     is_input: bool,
-    ch: u8,
-    band: u8,
-) -> Result<u16, Box<dyn std::error::Error>> {
+    channel: u8,
+) -> Result<&'static [PeqBand], Box<dyn std::error::Error>> {
     let table = client
         .profile()
         .dsp_table
         .ok_or("device does not support PEQ")?;
-    let peq_slice = if is_input {
-        let ch_def = table
-            .inputs
-            .get(ch as usize)
-            .ok_or_else(|| format!("input channel {ch} out of range"))?;
-        ch_def.peq
+    let channel = usize::from(channel);
+    if is_input {
+        table.inputs.get(channel).map(|input| input.peq)
     } else {
-        let ch_def = table
-            .outputs
-            .get(ch as usize)
-            .ok_or_else(|| format!("output channel {ch} out of range"))?;
-        ch_def.peq
-    };
-    let peq = peq_slice
-        .get(band as usize)
-        .ok_or_else(|| format!("PEQ band {band} out of range"))?;
-    Ok(peq.addr)
+        table.outputs.get(channel).map(|output| output.peq)
+    }
+    .ok_or_else(|| {
+        let kind = if is_input { "input" } else { "output" };
+        format!("{kind} channel {channel} out of range").into()
+    })
 }
 
 fn get_channel_gain_addr(
@@ -1060,43 +717,76 @@ fn get_channel_mute_addr(
     }
 }
 
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+fn bm_channel_line(channel: &BmChannelConfig) -> String {
+    format!(
+        "input {}: gain={:+.2} dB  mute={}",
+        channel.index,
+        channel.gain_db,
+        on_off(channel.muted)
+    )
+}
+
+fn bm_cell_line(cell: &BmMixerCellConfig) -> String {
+    format!(
+        "{} -> {}: enable={}  gain={:+.2} dB  invert={}",
+        cell.row,
+        cell.col,
+        on_off(cell.enabled),
+        cell.gain_db,
+        on_off(cell.polarity_inverted)
+    )
+}
+
+async fn bm_cell(
+    client: &MiniDspClient,
+    mixer: BmMixer,
+    row: u8,
+    col: u8,
+    cell: BmCellArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let patch = BmMixerCellPatch {
+        enabled: cell.enable,
+        gain_db: cell.gain,
+        polarity_inverted: cell.invert,
+    };
+    if patch == BmMixerCellPatch::default() {
+        let cell = client.read_bm_mixer_cell(mixer, row, col).await?;
+        println!("{}", bm_cell_line(&cell));
+    } else {
+        client.set_bm_mixer_cell(mixer, row, col, patch).await?;
+    }
+    Ok(())
+}
+
 /// Handle `minidsp bm` subcommands.
 pub async fn bm_command(
     client: &MiniDspClient,
     cmd: BmCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !client.supports_bass_management() {
-        return Err("device does not support bass management (HT 113/115 firmware only)".into());
+        return Err("this device has no bass management".into());
     }
     match cmd {
         BmCommand::Status => {
             let state = client.read_bass_management_state().await?;
-            println!("Bass management ({} × {} mixer):", state.rows, state.cols);
-            println!("  Channels (gain block):");
-            for ch in &state.channels {
-                println!(
-                    "    [{}] gain={:+.2} dB  mute={}",
-                    ch.index,
-                    ch.gain_db,
-                    if ch.muted { "on" } else { "off" }
-                );
+            println!("What the inputs add to the bass sum:");
+            for channel in &state.channels {
+                println!("  {}", bm_channel_line(channel));
             }
-            println!("  Mixer cells:");
+            println!(
+                "Mixer in front of Dirac Live (row {} is the bass sum with the LFE channel):",
+                state.rows - 1
+            );
             for cell in &state.mixer {
-                let lfe_marker = if cell.row + 1 == state.rows {
-                    " (LFE)"
-                } else {
-                    ""
-                };
-                println!(
-                    "    R{}{} -> C{}: enable={}  gain={:+.2} dB  invert={}",
-                    cell.row,
-                    lfe_marker,
-                    cell.col,
-                    if cell.enabled { "on" } else { "off" },
-                    cell.gain_db,
-                    if cell.polarity_inverted { "on" } else { "off" }
-                );
+                println!("  {}", bm_cell_line(cell));
+            }
+            println!("Mixer to the outputs:");
+            for cell in &state.output_mixer {
+                println!("  {}", bm_cell_line(cell));
             }
         }
         BmCommand::Channel {
@@ -1104,47 +794,22 @@ pub async fn bm_command(
             gain,
             mute,
         } => {
-            if gain.is_none() && mute.is_none() {
-                let cfg = client.read_bm_channel(channel).await?;
-                println!(
-                    "BM channel {}: gain={:+.2} dB  mute={}",
-                    cfg.index,
-                    cfg.gain_db,
-                    if cfg.muted { "on" } else { "off" }
-                );
-                return Ok(());
-            }
-            let patch = minidsp_protocol::status::BmChannelPatch {
+            let patch = BmChannelPatch {
                 muted: mute,
                 gain_db: gain,
             };
-            client.set_bm_channel(channel, patch).await?;
-        }
-        BmCommand::Mixer {
-            row,
-            col,
-            enable,
-            gain,
-            invert,
-        } => {
-            if enable.is_none() && gain.is_none() && invert.is_none() {
-                let cell = client.read_bm_mixer_cell(row, col).await?;
-                println!(
-                    "BM mixer R{} -> C{}: enable={}  gain={:+.2} dB  invert={}",
-                    cell.row,
-                    cell.col,
-                    if cell.enabled { "on" } else { "off" },
-                    cell.gain_db,
-                    if cell.polarity_inverted { "on" } else { "off" }
-                );
-                return Ok(());
+            if patch == BmChannelPatch::default() {
+                let channel = client.read_bm_channel(channel).await?;
+                println!("{}", bm_channel_line(&channel));
+            } else {
+                client.set_bm_channel(channel, patch).await?;
             }
-            let patch = minidsp_protocol::status::BmMixerCellPatch {
-                enabled: enable,
-                gain_db: gain,
-                polarity_inverted: invert,
-            };
-            client.set_bm_mixer_cell(row, col, patch).await?;
+        }
+        BmCommand::Mixer { row, col, cell } => {
+            bm_cell(client, BmMixer::Bass, row, col, cell).await?;
+        }
+        BmCommand::OutputMixer { row, col, cell } => {
+            bm_cell(client, BmMixer::Output, row, col, cell).await?;
         }
     }
     Ok(())
@@ -1160,7 +825,7 @@ pub async fn channel_command(
     match cmd {
         ChannelCommand::Gain { db } => {
             let addr = get_channel_gain_addr(client, is_input, channel)?;
-            client.set_channel_gain(addr, db).await?;
+            client.set_channel_gain(addr, db, true).await?;
         }
         ChannelCommand::Mute { state } => {
             let addr = get_channel_mute_addr(client, is_input, channel)?;
@@ -1182,9 +847,11 @@ pub async fn channel_command(
             let delay_addr = ch_def
                 .delay
                 .ok_or("output channel does not have delay control")?;
-            let samples = client.profile().delay_ms_to_samples(ms);
+            let delay = std::time::Duration::try_from_secs_f32(ms / 1000.0)
+                .map_err(|_| "a delay must be 0 ms or longer")?;
+            let samples = client.profile().delay_samples(delay)?;
             client
-                .set_channel_delay_samples(delay_addr, samples)
+                .set_channel_delay_samples(delay_addr, samples, true)
                 .await?;
         }
         ChannelCommand::Invert { state } => {
@@ -1206,65 +873,8 @@ pub async fn channel_command(
             client.set_invert(polarity, state).await?;
         }
         ChannelCommand::Peq { ref index, ref cmd } => {
-            if index == "all" {
-                // Apply to all PEQ bands on this channel
-                let table = client
-                    .profile()
-                    .dsp_table
-                    .ok_or("device does not support PEQ")?;
-                let bands = if is_input {
-                    table
-                        .inputs
-                        .get(channel as usize)
-                        .map(|ch| ch.peq)
-                        .ok_or_else(|| format!("input channel {channel} out of range"))?
-                } else {
-                    table
-                        .outputs
-                        .get(channel as usize)
-                        .map(|ch| ch.peq)
-                        .ok_or_else(|| format!("output channel {channel} out of range"))?
-                };
-                for band in bands {
-                    match cmd {
-                        PeqCommand::Set { b0, b1, b2, a1, a2 } => {
-                            client
-                                .write_biquad(band.addr, &[*b0, *b1, *b2, *a1, *a2])
-                                .await?;
-                        }
-                        PeqCommand::Bypass { state } => {
-                            client.bypass_filter(band.addr, *state).await?;
-                        }
-                        PeqCommand::Clear => {
-                            client
-                                .write_biquad(band.addr, &[1.0, 0.0, 0.0, 0.0, 0.0])
-                                .await?;
-                            client.bypass_filter(band.addr, false).await?;
-                        }
-                    }
-                }
-            } else {
-                let band_idx: u8 = index.parse().map_err(|_| {
-                    format!("invalid PEQ index '{index}' (expected number or 'all')")
-                })?;
-                let addr = get_peq_addr(client, is_input, channel, band_idx)?;
-                match cmd {
-                    PeqCommand::Set { b0, b1, b2, a1, a2 } => {
-                        client
-                            .write_biquad(addr, &[*b0, *b1, *b2, *a1, *a2])
-                            .await?;
-                    }
-                    PeqCommand::Bypass { state } => {
-                        client.bypass_filter(addr, *state).await?;
-                    }
-                    PeqCommand::Clear => {
-                        client
-                            .write_biquad(addr, &[1.0, 0.0, 0.0, 0.0, 0.0])
-                            .await?;
-                        client.bypass_filter(addr, false).await?;
-                    }
-                }
-            }
+            let bands = peq_bands(client, is_input, channel)?;
+            filters::peq(client, bands, index, cmd).await?;
         }
         ChannelCommand::Crossover { ref cmd } => {
             if is_input {
@@ -1278,74 +888,10 @@ pub async fn channel_command(
                 .outputs
                 .get(channel as usize)
                 .ok_or_else(|| format!("output channel {channel} out of range"))?;
-            let xover = ch_def
-                .crossover
-                .ok_or("output channel does not have crossover")?;
-            match cmd {
-                CrossoverCommand::Compatibility(args) => {
-                    let (groups, indices, command) = crossover_filter_args(args)?;
-                    for group in groups {
-                        let base = [xover.lpf_addr, xover.hpf_addr][group];
-                        match command {
-                            PeqCommand::Set { b0, b1, b2, a1, a2 } => {
-                                for index in &indices {
-                                    client
-                                        .write_biquad(
-                                            base + *index as u16 * 5,
-                                            &[b0, b1, b2, a1, a2],
-                                        )
-                                        .await?;
-                                }
-                            }
-                            PeqCommand::Bypass { state } => {
-                                client.bypass_filter(base, state).await?
-                            }
-                            PeqCommand::Clear => {
-                                for index in 0..4 {
-                                    client
-                                        .write_biquad(base + index * 5, &[1.0, 0.0, 0.0, 0.0, 0.0])
-                                        .await?;
-                                }
-                            }
-                        }
-                    }
-                }
-                CrossoverCommand::Set {
-                    group,
-                    coefficients,
-                } => {
-                    // Group 0 = LPF, Group 1 = HPF. Each group has 4 biquads (20 coefficients).
-                    let base_addr = match *group {
-                        0 => xover.lpf_addr,
-                        1 => xover.hpf_addr,
-                        n => {
-                            return Err(format!(
-                                "crossover group must be 0 (LPF) or 1 (HPF), got {n}"
-                            )
-                            .into());
-                        }
-                    };
-                    if coefficients.len() != 20 {
-                        return Err(format!(
-                            "crossover needs exactly 20 coefficients (4 biquads x 5), got {}",
-                            coefficients.len()
-                        )
-                        .into());
-                    }
-                    for (i, chunk) in coefficients.chunks(5).enumerate() {
-                        let addr = base_addr + (i * 5) as u16;
-                        client
-                            .write_biquad(addr, &[chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]])
-                            .await?;
-                    }
-                }
-                CrossoverCommand::Bypass { state } => {
-                    // Crossover bypass is group-level; write the group base only.
-                    for base in [xover.lpf_addr, xover.hpf_addr] {
-                        client.bypass_filter(base, *state).await?;
-                    }
-                }
+            if ch_def.crossover.is_empty() {
+                return Err("output channel does not have crossover".into());
             }
+            filters::crossover(client, ch_def.crossover, cmd).await?;
         }
         ChannelCommand::Compressor {
             ref cmd,
@@ -1369,18 +915,26 @@ pub async fn channel_command(
             let comp = ch_def
                 .compressor
                 .ok_or("output channel does not have compressor")?;
-            if let Some(bypass) = bypass {
-                client.set_status_bypass(comp.bypass, bypass).await?;
-            }
-            for (value, addr) in [
+            let values = [
                 (threshold, comp.threshold),
                 (ratio, comp.ratio),
                 (attack, comp.attack),
                 (release, comp.release),
-            ] {
-                if let Some(value) = value {
-                    client.write_dsp(addr, value, true).await?;
-                }
+            ];
+            let values = || {
+                let given = values.into_iter();
+                given.filter_map(|(value, addr)| Some((addr, value?)))
+            };
+            let mut refused =
+                values().filter_map(|(addr, value)| refused_value(client.profile(), addr, value));
+            if let Some(reason) = refused.next() {
+                return Err(reason.into());
+            }
+            if let Some(bypass) = bypass {
+                client.set_status_bypass(comp.bypass, bypass).await?;
+            }
+            for (addr, value) in values() {
+                client.set_compressor_value(addr, value).await?;
             }
             match cmd {
                 None => {}
@@ -1399,25 +953,14 @@ pub async fn channel_command(
                     if *ratio < 1.0 {
                         return Err("ratio must be >= 1.0".into());
                     }
-                    // Verify the suspect scalar fields first so a 2x4 HD no-op
-                    // fails before we partially apply threshold.
-                    client
-                        .write_dsp_verified(comp.ratio, *ratio, true, "set compressor ratio")
-                        .await?;
-                    client
-                        .write_dsp_verified(comp.attack, *attack, true, "set compressor attack")
-                        .await?;
-                    client
-                        .write_dsp_verified(comp.release, *release, true, "set compressor release")
-                        .await?;
-                    client
-                        .write_dsp_verified(
-                            comp.threshold,
-                            *threshold,
-                            true,
-                            "set compressor threshold",
-                        )
-                        .await?;
+                    for (addr, value) in [
+                        (comp.ratio, *ratio),
+                        (comp.attack, *attack),
+                        (comp.release, *release),
+                        (comp.threshold, *threshold),
+                    ] {
+                        client.set_compressor_value(addr, value).await?;
+                    }
                 }
             }
         }
@@ -1441,20 +984,7 @@ pub async fn channel_command(
                     .fir
                     .ok_or("output channel does not have FIR filter")?
             };
-            match cmd {
-                FirCommand::Bypass { state } => {
-                    client.set_status_bypass(fir.bypass, *state).await?;
-                }
-                FirCommand::Load { file } => {
-                    let contents = std::fs::read_to_string(file)?;
-                    let coeffs: Vec<f32> = contents
-                        .lines()
-                        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-                        .map(|l| l.trim().parse::<f32>())
-                        .collect::<Result<Vec<_>, _>>()?;
-                    client.load_fir_coefficients(fir, &coeffs).await?;
-                }
-            }
+            filters::fir(client, fir, cmd).await?;
         }
         ChannelCommand::Routing {
             output,
@@ -1466,41 +996,45 @@ pub async fn channel_command(
             if !is_input {
                 return Err("routing only available on input channels".into());
             }
-            let table = client
-                .profile()
-                .dsp_table
-                .ok_or("device does not support routing")?;
-            let routing = table.routing;
-            if channel >= routing.rows || output >= routing.cols {
-                return Err("routing index out of range".into());
-            }
-            let cell = channel as u16 * routing.cols as u16 + output as u16;
+            let mut enable = false;
             match gain_db.as_str() {
                 "gain" => {
                     client
-                        .set_channel_gain(
-                            routing.gain_base + cell,
+                        .set_routing_gain(
+                            channel,
+                            output,
                             value.ok_or("missing routing gain")?.parse()?,
+                            true,
                         )
                         .await?
                 }
                 "enable" => {
-                    client
-                        .set_channel_mute(
-                            routing.status_base + cell,
-                            !crate::parse_on_off(&value.ok_or("missing routing state")?)?,
-                        )
-                        .await?
+                    enable = crate::parse_on_off(&value.ok_or("missing routing state")?)?;
+                    if !enable {
+                        client
+                            .set_routing_enabled(channel, output, false, true)
+                            .await?;
+                    }
                 }
                 _ => {
-                    client
-                        .set_routing(channel, output, !off, gain_db.parse()?)
-                        .await?
+                    let gain = gain_db.parse()?;
+                    enable = !off;
+                    if off {
+                        client
+                            .set_routing_enabled(channel, output, false, true)
+                            .await?;
+                    }
+                    client.set_routing_gain(channel, output, gain, true).await?;
                 }
             }
             if let Some(inverted) = invert {
                 client
                     .set_routing_polarity(channel, output, inverted)
+                    .await?;
+            }
+            if enable {
+                client
+                    .set_routing_enabled(channel, output, true, true)
                     .await?;
             }
         }
@@ -1513,169 +1047,8 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    // minidsp-rs 8e987f9, minidsp/src/bin/minidsp/handlers.rs:240-243:
-    // PEQ clear writes identity and removes bypass. Exercise the command-file path.
-    #[tokio::test]
-    async fn command_file_clear_enables_identity_filter_and_accepts_crossover() {
-        use minidsp::transport::{Transport, TransportError};
-        use std::{
-            collections::VecDeque,
-            future::Future,
-            pin::Pin,
-            sync::{Arc, Mutex},
-        };
-        struct ScriptTransport {
-            responses: Mutex<VecDeque<Vec<u8>>>,
-            sent: Arc<Mutex<Vec<Vec<u8>>>>,
-        }
-        impl Transport for ScriptTransport {
-            fn send_frame(
-                &self,
-                payload: &[u8],
-            ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
-                self.sent.lock().unwrap().push(payload.to_vec());
-                Box::pin(async { Ok(()) })
-            }
-            fn recv_frame(
-                &self,
-                _: u64,
-            ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + '_>>
-            {
-                Box::pin(async {
-                    Ok(self
-                        .responses
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or_else(|| vec![1]))
-                })
-            }
-            fn is_connected(&self) -> bool {
-                true
-            }
-            fn close(
-                &self,
-            ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn url(&self) -> String {
-                "usb:compatibility-test".into()
-            }
-        }
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let client = MiniDspClient::connect(Box::new(ScriptTransport {
-            responses: Mutex::new(VecDeque::from([
-                vec![0x31, 1, 13, 10],
-                vec![5, 100],
-                vec![5, 0x30, 0x39],
-                vec![5, 0, 0, 40, 0],
-            ])),
-            sent: sent.clone(),
-        }))
-        .await
-        .unwrap();
-        execute_line(&client, "input 0 peq 0 clear", None)
-            .await
-            .unwrap();
-        assert_eq!(sent.lock().unwrap().last().unwrap()[..2], [0x19, 0x00]);
-        execute_line(&client, "output 0 crossover 1 2 set -- 1 0 0 0 0", None)
-            .await
-            .unwrap();
-        assert_eq!(sent.lock().unwrap().last().unwrap()[0], 0x30);
-        execute_line(&client, "output 0 crossover 1 2 bypass off", None)
-            .await
-            .unwrap();
-        assert_eq!(sent.lock().unwrap().last().unwrap()[..2], [0x19, 0x00]);
-    }
-
-    // minidsp-rs 8e987f9, daemon/src/config.rs:5-22, 49-84.
     #[test]
-    fn upstream_config_arrays_selectors_and_unknown_keys() {
-        let config: DaemonConfig = toml::from_str(
-            r#"
-ignore_advertisements = true
-future_option = 1
-[http_server]
-bind_address = "127.0.0.1:5381"
-allowed_origins = "https://example.com"
-[[tcp_server]]
-bind_address = "127.0.0.1:5334"
-device_index = 1
-advertise = { ip = "192.0.2.1", name = "First", bind_address = "0.0.0.0:0" }
-[[tcp_server]]
-device_serial = 912345
-[[static_device]]
-url = "tcp://192.0.2.2:5333"
-"#,
-        )
-        .unwrap();
-        assert!(config.ignore_advertisements);
-        assert_eq!(config.tcp_server.len(), 2);
-        assert_eq!(config.tcp_server[0].device_index, Some(1));
-        assert_eq!(config.tcp_server[1].device_serial, Some(912345));
-        assert_eq!(
-            config.tcp_server[0]
-                .advertise
-                .as_ref()
-                .unwrap()
-                .hostname
-                .as_deref(),
-            Some("First")
-        );
-        assert_eq!(
-            config.http_server.unwrap().allowed_origins.as_deref(),
-            Some("https://example.com")
-        );
-        assert_eq!(config.static_device[0].url, "tcp://192.0.2.2:5333");
-        assert!(
-            toml::from_str::<DaemonConfig>("[tcp_server]\nbind_address = \"127.0.0.1:5333\"")
-                .is_ok()
-        );
-        let config: DaemonConfig =
-            toml::from_str("[http_server]\ncors_origin = \"https://ui.example\"").unwrap();
-        assert_eq!(
-            config.http_server.unwrap().allowed_origins.as_deref(),
-            Some("https://ui.example")
-        );
-    }
-
-    // ezBEQ bd981bf, ezbeq/minidsp.py:1185-1198 emits this crossover syntax;
-    // minidsp-rs 8e987f9, minidsp/src/bin/minidsp/main.rs:353-384.
-    #[test]
-    fn upstream_crossover_and_compressor_arguments() {
-        let cli = Cli::try_parse_from([
-            "minidsp",
-            "output",
-            "0",
-            "crossover",
-            "1",
-            "2",
-            "set",
-            "--",
-            "1",
-            "0",
-            "0",
-            "0",
-            "0",
-        ])
-        .unwrap();
-        let Some(crate::Command::Output {
-            cmd:
-                ChannelCommand::Crossover {
-                    cmd: CrossoverCommand::Compatibility(args),
-                },
-            ..
-        }) = cli.command
-        else {
-            panic!("expected crossover");
-        };
-        let (groups, indices, command) = crossover_filter_args(&args).unwrap();
-        assert_eq!(groups, vec![1]);
-        assert_eq!(indices, vec![2]);
-        assert!(matches!(command, PeqCommand::Set { b0: 1.0, .. }));
-        let (_, indices, _) =
-            crossover_filter_args(&["all", "all", "bypass", "off"].map(str::to_owned)).unwrap();
-        assert_eq!(indices, vec![0, 1, 2, 3]);
+    fn upstream_compressor_and_routing_arguments() {
         let cli = Cli::try_parse_from([
             "minidsp",
             "output",
@@ -1907,19 +1280,5 @@ url = "tcp://192.0.2.2:5333"
                 .collect()
         };
         assert!(parse(env!("CARGO_PKG_VERSION")) > parse("0.1.12"));
-    }
-
-    #[test]
-    fn advertise_config_accepts_upstream_name_and_legacy_hostname() {
-        for key in ["name", "hostname"] {
-            let config: DaemonConfig = toml::from_str(&format!(
-                "[advertise]\n{key} = \"Living room\"\nip = \"192.168.1.2\""
-            ))
-            .unwrap();
-            assert_eq!(
-                config.advertise.unwrap().hostname.as_deref(),
-                Some("Living room")
-            );
-        }
     }
 }

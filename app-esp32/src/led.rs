@@ -5,8 +5,7 @@ use esp_idf_hal::rmt::{PinState, Pulse, Symbol, TxChannelDriver};
 use esp_idf_hal::units::Hertz;
 use esp_idf_sys::EspError;
 use log::{error, info};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,7 +21,12 @@ const WS2812_T0L: Duration = Duration::from_nanos(800);
 const WS2812_T1H: Duration = Duration::from_nanos(700);
 const WS2812_T1L: Duration = Duration::from_nanos(600);
 
-static GLOBAL_CONTROLLER: OnceLock<LedController> = OnceLock::new();
+static STATUS: Mutex<LedStatus> = Mutex::new(LedStatus {
+    mode: LedMode::Booting,
+    device_ready: false,
+    background_update: false,
+    recovery: false,
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LedMode {
@@ -101,11 +105,6 @@ fn lerp_channel(start: u8, end: u8, t: f32) -> u8 {
     ((start as f32) + ((end as f32) - (start as f32)) * t).round() as u8
 }
 
-#[derive(Clone)]
-pub struct LedController {
-    tx: Sender<LedCommand>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LedStatus {
     mode: LedMode,
@@ -114,26 +113,7 @@ struct LedStatus {
     recovery: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum LedCommand {
-    Mode(LedMode),
-    DeviceReady(bool),
-    BackgroundUpdate(bool),
-    Recovery(bool),
-}
-
 pub struct BackgroundUpdateGuard;
-
-impl Default for LedStatus {
-    fn default() -> Self {
-        Self {
-            mode: LedMode::Booting,
-            device_ready: false,
-            background_update: false,
-            recovery: false,
-        }
-    }
-}
 
 impl LedStatus {
     fn resolve(self) -> LedState {
@@ -158,92 +138,45 @@ impl LedStatus {
     }
 }
 
-impl LedController {
-    fn spawn() -> Result<Self, String> {
-        let (tx, rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        // GPIO/RMT only, never flash: its stack can live in PSRAM.
-        crate::threads::spawn_psram_thread(
-            c"rgb_led",
-            "rgb_led",
-            LED_THREAD_STACK_BYTES,
-            move || match Led::new() {
-                Ok(led) => {
-                    let _ = ready_tx.send(Ok(()));
-                    run_led_controller(led, rx);
-                }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("RGB LED init failed: {e}")));
-                }
-            },
-        )
-        .map_err(|e| format!("RGB LED thread spawn failed: {e}"))?;
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self { tx }),
-            Ok(Err(e)) => Err(e),
-            Err(e) => Err(format!("RGB LED thread did not report readiness: {e}")),
-        }
-    }
-
-    pub fn set_mode(&self, mode: LedMode) {
-        let _ = self.tx.send(LedCommand::Mode(mode));
-    }
-
-    pub fn set_device_ready(&self, ready: bool) {
-        let _ = self.tx.send(LedCommand::DeviceReady(ready));
-    }
-
-    pub fn set_background_update(&self, active: bool) {
-        let _ = self.tx.send(LedCommand::BackgroundUpdate(active));
-    }
-
-    pub fn set_recovery(&self, held: bool) {
-        let _ = self.tx.send(LedCommand::Recovery(held));
-    }
-}
-
 impl Drop for BackgroundUpdateGuard {
     fn drop(&mut self) {
-        set_background_update(false);
+        status().background_update = false;
     }
 }
 
-pub fn start_global_controller() -> Result<LedController, String> {
-    if let Some(controller) = GLOBAL_CONTROLLER.get() {
-        return Ok(controller.clone());
-    }
-    let controller = LedController::spawn()?;
-    let _ = GLOBAL_CONTROLLER.set(controller.clone());
-    Ok(controller)
+fn status() -> MutexGuard<'static, LedStatus> {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn start() -> Result<(), String> {
+    // GPIO/RMT only, never flash: its stack can live in PSRAM.
+    crate::threads::spawn_psram_thread(c"rgb_led", "rgb_led", LED_THREAD_STACK_BYTES, || {
+        match Led::new() {
+            Ok(led) => show_status(led),
+            Err(e) => error!("RGB LED init failed: {e}"),
+        }
+    })
+    .map(drop)
 }
 
 pub fn set_mode(mode: LedMode) {
-    if let Some(controller) = GLOBAL_CONTROLLER.get() {
-        controller.set_mode(mode);
+    let mut status = status();
+    if status.mode != LedMode::Fatal {
+        status.mode = mode;
     }
 }
 
 pub fn set_device_ready(ready: bool) {
-    if let Some(controller) = GLOBAL_CONTROLLER.get() {
-        controller.set_device_ready(ready);
-    }
-}
-
-pub fn set_background_update(active: bool) {
-    if let Some(controller) = GLOBAL_CONTROLLER.get() {
-        controller.set_background_update(active);
-    }
+    status().device_ready = ready;
 }
 
 /// Overlays the BOOT-hold recovery pattern; clearing it restores the current mode.
 pub fn set_recovery(held: bool) {
-    if let Some(controller) = GLOBAL_CONTROLLER.get() {
-        controller.set_recovery(held);
-    }
+    status().recovery = held;
 }
 
 pub fn begin_background_update() -> BackgroundUpdateGuard {
-    set_background_update(true);
+    status().background_update = true;
     BackgroundUpdateGuard
 }
 
@@ -332,10 +265,6 @@ impl<'d> Led<'d> {
         }
     }
 
-    pub(crate) fn off(&mut self) -> Result<(), EspError> {
-        self.write(Rgb::BLACK)
-    }
-
     pub(crate) fn write(&mut self, color: Rgb) -> Result<(), EspError> {
         if self.last_color == Some(color) {
             return Ok(());
@@ -389,59 +318,21 @@ impl<'d> Led<'d> {
     }
 }
 
-fn run_led_controller(mut led: Led<'static>, rx: Receiver<LedCommand>) {
-    let mut status = LedStatus::default();
-    let mut active_state = status.resolve();
-    let mut active_since = Instant::now();
-
-    info!("LED controller active on GPIO48");
-    if let Err(e) = led.render_state_frame(active_state, Duration::ZERO) {
-        error!("LED initial write failed: {e}");
-    }
-
+fn show_status(mut led: Led<'static>) {
+    let mut shown = LedState::Booting;
+    let mut since = Instant::now();
+    info!("LED active on GPIO48");
     loop {
-        while let Ok(command) = rx.try_recv() {
-            apply_command(&mut status, command);
+        let state = status().resolve();
+        if state != shown {
+            info!("LED state: {shown:?} -> {state:?}");
+            shown = state;
+            since = Instant::now();
         }
-
-        let resolved = status.resolve();
-        if resolved != active_state {
-            info!("LED state: {active_state:?} -> {resolved:?}");
-            active_state = resolved;
-            active_since = Instant::now();
-        }
-
-        let elapsed = Instant::now().saturating_duration_since(active_since);
-        if let Err(e) = led.render_state_frame(active_state, elapsed) {
+        if let Err(e) = led.render_state_frame(shown, since.elapsed()) {
             error!("LED render failed: {e}");
             thread::sleep(Duration::from_secs(1));
         }
-
-        // On ESP-IDF, std mpsc recv_timeout() can busy-yield through pthread/
-        // sched_yield, which starves IDLE0 and trips the task watchdog.
-        // Sleep explicitly across a FreeRTOS tick boundary, then poll again.
         thread::sleep(BREATH_STEP);
-        match rx.try_recv() {
-            Ok(command) => apply_command(&mut status, command),
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                let _ = led.off();
-                break;
-            }
-        }
-    }
-}
-
-fn apply_command(status: &mut LedStatus, command: LedCommand) {
-    match command {
-        LedCommand::Mode(LedMode::Fatal) => status.mode = LedMode::Fatal,
-        LedCommand::Mode(mode) => {
-            if status.mode != LedMode::Fatal {
-                status.mode = mode;
-            }
-        }
-        LedCommand::DeviceReady(ready) => status.device_ready = ready,
-        LedCommand::BackgroundUpdate(active) => status.background_update = active,
-        LedCommand::Recovery(held) => status.recovery = held,
     }
 }

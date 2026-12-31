@@ -1,113 +1,100 @@
-# Bug: the 2x4 HD stops answering HID over the ESP32
+# USB transfers lost at a frame boundary
 
-Status: open. Recovery is automatic; the cause is unknown.
+Why the board (ESP32-S3) sometimes lost a USB transfer for good, the fix, and what the
+firmware does when the MiniDSP stops answering. Read it before you change
+`app-esp32/src/usb_dwc.rs`, `usb_hid.rs` or a route that writes many values. Fixed on
+2026-12-28. The desktop build isn't affected.
 
-## What happens
+## What happened
 
 During a long burst of HID writes, usually a snapshot restore, one write from
-the ESP32 to the MiniDSP never completes. From then on the MiniDSP answers
-nothing over HID. Until 2026-10-30 the board also froze: its HTTP server stopped
-answering until the stall supervisor restarted it 30 s later, and the restore in
-flight failed.
+the ESP32 to the MiniDSP never completed. From then on the MiniDSP answered
+nothing over HID until the USB port was power-cycled. It hit about one restore
+in 25 to 60. USB audio had the same fault: playback stopped, and the board
+stayed busy until it was restarted.
 
-Seen only on a 2x4 HD driven by the ESP32-S3. The desktop direct-USB path has
-not been run against the same workload.
+## Cause
 
-Frequency on 2026-10-30:
+The ESP32-S3's USB controller (Synopsys DWC2) loses the transfer, not the
+MiniDSP. USB time is divided into 1 ms frames. To start an interrupt or
+isochronous transfer, ESP-IDF fills in a channel's registers and then sets its
+enable bit. If a frame ends in the middle of that, the controller sometimes
+never serves the channel: it stays enabled with its descriptor active, no packet
+goes out, and no error or interrupt follows. This is
+[esp-usb#627](https://github.com/espressif/esp-usb/issues/627), which was still
+open in espressif/usb 1.7.0 (2026-12-17), which we use.
 
-- 3 stalls in about 10 snapshot restores during suite runs (one right after a
-  MiniDSP reboot, one right after a preset copy, one in a boot that had played no
-  audio).
-- 2 stalls in about 115 restores across dedicated loops: one right after a short
-  `/play` stream, one in the suite right after `POST /preset/copy`.
-- 0 in 35 back-to-back restores with nothing else running, 0 in 40 rounds of
-  `/play` then restore, 0 in 15 rounds of preset copy then restore.
+Measured on a 2x4 HD with a test build that starts transfers at a chosen moment:
 
-So it is rare and doesn't reproduce on demand. Every stall so far started at
-the first write of a `write_biquad`, but most restore commands are biquad
-writes, so that may mean nothing.
+| Starts | Crossed a frame boundary | Transfers lost |
+|---|---|---|
+| About 16,000 aimed at the last 1-2 µs of a frame | most | about 7 |
+| 51,394 aimed the same way, with the guard | 0 | 0 |
+| 200,606 at ordinary timing under network load, with the guard | 0 | 0 |
 
-## Evidence
+Audio transfers aimed the same way stopped playback within 0.3 s. While a
+transfer was lost, 10 ms of watching the FIFO and the DMA pointer showed no
+attempt to send it, so it isn't the MiniDSP that refuses it. The multi count field, a
+suggested workaround, made no difference.
 
-The ESP32 logs the USB OTG controller (Synopsys DWC2) registers when a write
-times out and again 2 s into the halt that follows (`USB DWC …` lines; the same
-registers are at `GET /debug/usb`). From the two dumps captured:
+## Fix
 
-- The HID OUT channel (endpoint 0x02, interrupt) is enabled and scheduled in all
-  32 frame-list slots. Its transfer descriptor is still active with all 64 bytes
-  pending (`qtd=86000040`), and no channel interrupt is pending (`hcint=0`).
-- The DMA address register (`hcdmab`) sits 0x40 past the descriptor's buffer,
-  so the controller fetched the packet and tried to send it.
-- Frames keep running (the frame number advances 3 per 3 ms), the port is
-  enabled at full speed and not suspended, and the periodic TX FIFO and request
-  queue are empty.
-- In the second stall the board also polled the HID IN endpoint before giving
-  up. That channel showed the same state: enabled, descriptor active, nothing
-  received within 500 ms.
+`app-esp32/src/usb_dwc.rs` wraps ESP-IDF's `usb_dwc_hal_chan_activate()` with the
+linker's `--wrap` option. For interrupt and isochronous channels it first waits
+until the current frame has at least 100 µs left and is at least 20 µs old. The
+wait is at most about 120 µs, and most starts don't wait at all. The slowest
+start measured under heavy network load took 38 µs, so 100 µs leaves room.
 
-Read together: the controller keeps offering the transfers and the MiniDSP
-NAKs them in both directions. The device side, or the bus state the device sees,
-stops making progress.
+If espressif/usb gets its own fix, remove the wrapper, its linker argument in
+`app-esp32/build.rs` and the HAL include in `app-esp32/usb_host_bindings.h`.
 
-The board-side freeze is a separate, understood problem. Cleanup halts the
-stuck channel, and ESP-IDF's host library waits for the halt interrupt with no
-timeout (`_pipe_cmd_halt`, `ulTaskNotifyTake(..., portMAX_DELAY)` in
-`hcd_dwc.c`). For a periodic channel the device keeps NAKing in descriptor-DMA
-mode, that interrupt never comes: with ChEna and ChDis both set, the channel
-stayed enabled for as long as we watched. Linux's dwc2 driver records the same
-missing ChHalted in descriptor DMA (`hcd_ddma.c`, "Channel halted but no
-subsequent ChHalted interrupt") and releases the channel without waiting. It
-also leaves descriptor DMA off for full-speed devices by default; ESP-IDF's host
-stack only supports descriptor DMA.
+## Recovery
 
-## Ruled out
+It stays in place for anything else that stops the MiniDSP from answering. A MiniDSP
+whose own command side is stuck isn't cured by it and gets
+[restarted over USB](ref-device-state-recovery.md#a-minidsp-that-takes-no-commands).
 
-- **Leftover data in the periodic TX FIFO.** The FIFO holds 150 words; the
-  dump's 150 free words are its idle state, measured at boot with no audio.
-- **The MiniDSP holding a report it wants read first.** Polling IN at the
-  timeout returned nothing; the device NAKed IN too.
-- **Command rate.** A restore issues about 55 commands a second, well under the
-  measured safe rate of about 100.
-- **Audio streaming.** One stall happened in a boot that had played nothing.
-- **Logging.** The per-write log lines cost about 3 s per restore, and the stall
-  happens at WARN level too.
+1. A write that gets no completion within its timeout (5 s by default) powers
+   the root port off, cleans up and powers it on. Power-on is retried every
+   250 ms for up to 10 s. The board stays on WiFi and keeps serving HTTP.
+2. A response that never arrives (the IN side) resets the bus the same way. The
+   exception is a preset or source change, where the session is kept and the
+   caller checks what happened.
+3. A transfer that fails to submit or completes with an error ends the session,
+   and the main loop reconnects.
+4. A snapshot restore, or a preset copy that has begun to write, waits up to 60 s for
+   the lost MiniDSP, then resumes on the new connection from the preset that failed.
+   The presets written before the stall are recorded as written; the writes are absolute
+   values, so redoing a partly written preset is safe. It recovers once. If it can't,
+   the device stays muted.
+5. ezBEQ loads, clears, slot edits and coefficient uploads, preset resets,
+   `peq/reset`, measurement mode and `POST /config` wait the same way, then start
+   over once from the beginning. Their filter, gain and route values are absolute,
+   so writing them twice is safe.
+   - During the wait every new request for the MiniDSP gets 409 at once.
+   - Volume and mute are never written a second time, because someone may have
+     turned the device down since. A request whose volume or mute wasn't set yet
+     fails instead of starting over.
+   - A request that means the active preset stops with 500 if the MiniDSP comes back
+     on another one: the first try may have written part of it, and 409 would say
+     that nothing was.
+6. The stall supervisor restarts the board if an endpoint halt, or a driver call
+   that stops or closes USB audio, still waits past 30 s, from any task. Both can
+   wait forever: ESP-IDF's host library has no timeout there
+   ([esp-usb#633](https://github.com/espressif/esp-usb/issues/633)).
 
-## What the firmware does now
+These still fail on a stall, though the board recovers: `/config` with a source
+change or a FIR filter (a failed FIR load leaves the device muted on purpose),
+switching a slot without loading anything, backups, a preset copy that is still
+reading or that the MiniDSP makes [by itself](ref-device-state-recovery.md#copying-a-preset),
+and writes through the TCP bridge.
 
-1. A write that gets no completion in 5 s gets 20 s more, and the board logs
-   `USB OUT accepted … after the 5s timeout` if it then completes. No stall has
-   come back within that window yet.
-2. If the write is still stuck, the board powers the root port off, cleans up
-   (with the port invalid, the host library marks the channels halted without
-   waiting), and powers it on. The MiniDSP re-enumerates and answers about
-   22 s later. The board stays on WiFi and keeps serving HTTP.
-3. A snapshot restore that loses the MiniDSP this way waits for it, then resumes
-   on the new connection from the preset that failed. The presets written before
-   the stall are recorded as restored; the restore's writes are absolute values,
-   so redoing a partly written preset is safe. It recovers once per restore.
-4. The stall supervisor restarts the board if any endpoint halt still waits past
-   30 s, from any task, as a last resort.
+## Diagnostics
 
-Other long write paths don't resume yet: measurement mode, `preset/reset-all`,
-ezBEQ loads, and writes through the TCP bridge or `/config`. A stall there still
-fails that request, but the board recovers.
-
-## Testing the recovery
-
-- `POST /debug/usb/reset-bus` runs step 2 on demand.
+- The board logs the controller's registers when a write gets no completion, and
+  again if a halt or an audio stop is still waiting after 2 s (`USB DWC ...`
+  lines). `GET /debug/usb` reads the same registers.
+- `POST /debug/usb/reset-bus` runs recovery step 1 on demand. It is refused
+  during playback.
 - `POST /debug/usb/stall {"afterCommands": N}` makes the Nth next HID command
-  behave as a stall: bus reset, then a timeout. A 2x4 HD restore issues fewer
-  than 1,500 commands. With `afterCommands: 600` a restore stopped in preset 2 of 4,
-  resumed, and finished in 97 s instead of 65 s; a fresh export was strict and
-  matched the baseline exactly.
-
-## Next steps
-
-- Run long snapshot restores over direct USB from a computer. If the MiniDSP
-  never stalls there, the trigger is on the ESP32 side (scheduling, timing or
-  descriptor-DMA behaviour) and is worth chasing in the host stack. If it stalls
-  there too (minidsp-rs retries failed writes up to 10 times, 250 ms apart, which
-  could hide it), it's the MiniDSP firmware and recovery is the best we can do.
-- Watch for `USB OUT accepted … after the 5s timeout`. If the MiniDSP comes back
-  by itself within the grace period, a longer timeout alone avoids the bus reset.
-- Make the other long write paths resumable the same way if stalls show up there.
+  behave as a stall: bus reset, then a timeout. `0` disarms it.

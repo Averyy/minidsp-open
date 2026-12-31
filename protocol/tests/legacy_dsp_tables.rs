@@ -1,363 +1,296 @@
-use std::collections::HashSet;
+mod common;
 
+use common::{Channel, Family, Matrix, Names, bands, check, compressor, numbered, some};
 use minidsp_protocol::device::{dsp::DspTable, probe};
-use serde::Deserialize;
+use serde_json::Value;
 
-const DEVICE_MATRIX_JSON: &str = include_str!("../../docs/generated/device-support-matrix.json");
-
-#[derive(Debug, Deserialize)]
-struct DeviceMatrix {
-    legacy_configs: Vec<LegacyConfigRow>,
+fn load(hw_id: u8, dsp_version: u8) -> (Names, &'static DspTable) {
+    let matrix: Value = serde_json::from_str(include_str!(
+        "../../docs/generated/device-support-matrix.json"
+    ))
+    .expect("device matrix JSON");
+    let row = matrix["legacy_configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["hw_id"].as_u64() == Some(hw_id.into())
+                && row["dsp_version"].as_u64().unwrap_or(0) == u64::from(dsp_version)
+        })
+        .expect("legacy config row");
+    let names = ["items", "filters"]
+        .into_iter()
+        .flat_map(|key| row[key].as_array().unwrap())
+        .filter_map(|item| {
+            let addr = u16::try_from(item["addr"].as_u64()?).unwrap();
+            Some((item["name"].as_str()?.to_string(), addr))
+        })
+        .collect();
+    (
+        Names(names),
+        probe::identify(hw_id, dsp_version).dsp_table.unwrap(),
+    )
 }
 
-#[derive(Debug, Deserialize)]
-struct LegacyConfigRow {
-    hw_id: u8,
-    dsp_version: Option<u8>,
-    name: String,
-    items: Vec<LegacyItem>,
-    filters: Vec<LegacyFilter>,
-    fir_blocks: Vec<LegacyFirBlock>,
+fn peq(channel: usize, count: usize) -> Vec<String> {
+    bands(&format!("PEQ_{channel}_"), count)
 }
 
-#[derive(Debug, Deserialize)]
-struct LegacyItem {
-    addr: u16,
+fn crossover(channel: usize) -> Vec<String> {
+    vec![format!("BPF_{channel}_1"), format!("BPF_{channel}_5")]
 }
 
-#[derive(Debug, Deserialize)]
-struct LegacyFilter {
-    addr: Option<u16>,
+fn sigma_input(n: usize, mute: String, gain: usize, bands: usize) -> Channel {
+    Channel {
+        mute: some(mute),
+        gain: some(format!("Gain1940AlgNS{gain}")),
+        peq: peq(10 + n, bands),
+        ..Default::default()
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct LegacyFirBlock {
-    addr: Option<u16>,
+fn sigma_output(n: usize, delayed: bool, bands: usize) -> Channel {
+    Channel {
+        mute: some(format!("MuteNoSlewAlg{n}mute")),
+        gain: some(format!("Gain1940AlgNS{n}")),
+        delay: delayed.then(|| format!("MultCtrlDelGrowAlg{n}")),
+        polarity: some(format!("EQ1940Invert{n}gain")),
+        peq: peq(n, bands),
+        crossover: crossover(n),
+        ..Default::default()
+    }
+}
+
+fn check_2x8_outputs(hw_id: u8, dsp_version: u8) {
+    let (names, table) = load(hw_id, dsp_version);
+    let family = Family {
+        inputs: (1..=4)
+            .map(|n| sigma_input(n, format!("MuteNoSlewAlg7{n}mute"), 10 + n, 5))
+            .collect(),
+        outputs: (1..=10).map(|n| sigma_output(n, n <= 8, 5)).collect(),
+        routing: Some(Matrix {
+            rows: 4,
+            cols: 10,
+            cell: |input, output| format!("MuteNoSlewAlg{}mute", 11 + output * 6 + input),
+        }),
+        routing_only_switches: true,
+        ..Default::default()
+    };
+    check(&names, table, &family);
 }
 
 #[test]
-fn source_backed_legacy_tables_reference_known_config_indexes() {
-    let matrix: DeviceMatrix =
-        serde_json::from_str(DEVICE_MATRIX_JSON).expect("parse device matrix json");
+fn hd_4x10_matches_its_xml() {
+    check_2x8_outputs(1, 0);
+}
 
-    for (hw_id, dsp_version, expected_name) in [
-        (1_u8, 0_u8, "4x10 HD"),
-        (1_u8, 51_u8, "10x10 HD"),
-        (2_u8, 22_u8, "miniDSP 2x4"),
-        (2_u8, 54_u8, "NanoDigi 2x8"),
-        (4_u8, 0_u8, "miniSHARC 4x8"),
-        (6_u8, 95_u8, "DDRC-88BM"),
-        (11_u8, 97_u8, "C-DSP 8x12 v2"),
+#[test]
+fn nanodigi_matches_its_xml() {
+    check_2x8_outputs(2, 54);
+}
+
+#[test]
+fn hd_10x10_matches_its_xml() {
+    let (names, table) = load(1, 51);
+    let family = Family {
+        inputs: (1..=10)
+            .map(|n| {
+                let mute = if n == 10 { 80 } else { 70 + n };
+                sigma_input(n, format!("MuteNoSlewAlg{mute}mute"), 10 + n, 6)
+            })
+            .collect(),
+        outputs: (1..=10)
+            .map(|n| {
+                let mut output = sigma_output(n, true, 5);
+                output.peq.push(format!("PEQ_{n}_6"));
+                output
+            })
+            .collect(),
+        routing: Some(Matrix {
+            rows: 10,
+            cols: 10,
+            cell: |input, output| {
+                let first = if output < 6 { 11 } else { 21 };
+                format!("MuteNoSlewAlg{}mute", first + output * 10 + input)
+            },
+        }),
+        routing_only_switches: true,
+        ..Default::default()
+    };
+    check(&names, table, &family);
+}
+
+#[test]
+fn m2x4_matches_its_xml() {
+    let (names, table) = load(2, 22);
+    let bands = |block: &str| {
+        (1..=6)
+            .rev()
+            .map(|b| format!("EQ_{block}_{b}_B0"))
+            .collect::<Vec<_>>()
+    };
+    let family = Family {
+        inputs: (1..=2)
+            .map(|n| Channel {
+                mute: some(format!("MuteNoSlewAlg{n}mute")),
+                gain: some(format!("Gain1940AlgNS{n}")),
+                polarity: some(format!("EQ1940Invert{n}gain")),
+                peq: bands(&format!("ch{n}_1")),
+                ..Default::default()
+            })
+            .collect(),
+        outputs: [("ch1", 2, 4), ("ch1", 3, 5), ("ch2", 2, 4), ("ch2", 3, 5)]
+            .into_iter()
+            .zip(1..)
+            .map(|((side, eq, xover), n)| Channel {
+                mute: some(format!("MuteNoSlewAlg{}mute", n + 2)),
+                gain: some(format!("Gain1940AlgNS{}", n + 2)),
+                delay: some(format!("MultCtrlDelGrowAlg{n}")),
+                polarity: some(format!("EQ1940Invert{}gain", n + 2)),
+                peq: bands(&format!("{side}_{eq}")),
+                crossover: vec![
+                    format!("EQ_{side}_{xover}_1_B0"),
+                    format!("EQ_{side}_{xover}_5_B0"),
+                ],
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    check(&names, table, &family);
+}
+
+fn sharc_channel(c: usize, bands: usize) -> Channel {
+    Channel {
+        mute: some(format!("DGain_{c}_0_status")),
+        gain: some(format!("DGain_{c}_0")),
+        peq: peq(c, bands),
+        ..Default::default()
+    }
+}
+
+fn sharc_output(c: usize, polarity: String) -> Channel {
+    Channel {
+        delay: some(format!("Delay_{c}_0")),
+        polarity: some(polarity),
+        crossover: crossover(c),
+        compressor: compressor(c),
+        ..sharc_channel(c, 10)
+    }
+}
+
+#[test]
+fn minisharc_matches_its_xml() {
+    let (names, table) = load(4, 0);
+    let family = Family {
+        inputs: (1..=4)
+            .map(|n| Channel {
+                polarity: some(format!("polarity_in_1_{}", n - 1)),
+                ..sharc_channel(n, 10)
+            })
+            .collect(),
+        outputs: (5..=12)
+            .map(|c| Channel {
+                fir: Some((format!("FIR_{c}_0_status"), format!("FIR_{c}_0_Taps"))),
+                ..sharc_output(c, format!("polarity_out_1_{}", c - 1))
+            })
+            .collect(),
+        routing: Some(Matrix {
+            rows: 4,
+            cols: 8,
+            cell: |r, c| format!("MixerNxMSmoothed1_{r}_{c}"),
+        }),
+        input_meters: numbered("Meter04_C1_", 0..=3),
+        output_meters: numbered("Meter10_C2_", 0..=7),
+        ..Default::default()
+    };
+    check(&names, table, &family);
+}
+
+#[test]
+fn ddrc_88bm_matches_its_xml() {
+    let (names, table) = load(6, 95);
+    let family = Family {
+        inputs: (1..=8)
+            .map(|n| Channel {
+                mute: some(format!("BM_DGain_{n}_status")),
+                gain: some(format!("BM_DGain_{n}")),
+                ..Default::default()
+            })
+            .collect(),
+        outputs: (1..=8)
+            .map(|n| {
+                let mut output = sharc_output(n, format!("polarity_out_{n}_0"));
+                let bass = [format!("BPF_{}_1", n + 8), format!("BPF_{}_5", n + 16)];
+                output.crossover.extend(bass);
+                output
+            })
+            .collect(),
+        routing: Some(Matrix {
+            rows: 9,
+            cols: 8,
+            cell: |r, c| format!("BM_Mixer_{}_{}", r + 1, c + 1),
+        }),
+        output_mixer: Some(Matrix {
+            rows: 8,
+            cols: 8,
+            cell: |r, c| format!("Out_Mixer_{r}_{c}"),
+        }),
+        input_meters: numbered("Meter_In_", 1..=8),
+        output_meters: numbered("Meter_Out_", 1..=8),
+        ..Default::default()
+    };
+    check(&names, table, &family);
+}
+
+#[test]
+fn cdsp_8x12_matches_its_xml() {
+    let (names, table) = load(11, 97);
+    let family = Family {
+        inputs: (1..=8)
+            .map(|n| Channel {
+                polarity: some(format!("polarity_out_{n}_0")),
+                ..sharc_channel(n, 10)
+            })
+            .collect(),
+        outputs: (9..=20)
+            .map(|c| sharc_output(c, format!("polarity_out_{c}_0")))
+            .collect(),
+        routing: Some(Matrix {
+            rows: 8,
+            cols: 12,
+            cell: |r, c| format!("Mixer_{r}_{c}"),
+        }),
+        routing_polarity: true,
+        input_meters: numbered("Meter_In_", 1..=8),
+        output_meters: numbered("Meter_Out_", 1..=12),
+        ..Default::default()
+    };
+    check(&names, table, &family);
+}
+
+#[test]
+fn legacy_delays_use_the_dsp_rate_and_stay_within_delay_memory() {
+    for (hw_id, dsp_version, five_ms, longest) in [
+        (1, 0, 480, 864),
+        (2, 54, 480, 864),
+        (1, 51, 240, 384),
+        (4, 66, 240, 1440),
+        (4, 67, 480, 2880),
+        (11, 97, 960, 4800),
     ] {
-        let row = matrix
-            .legacy_configs
-            .iter()
-            .find(|row| row.hw_id == hw_id && row.dsp_version.unwrap_or(0) == dsp_version)
-            .unwrap_or_else(|| {
-                panic!("missing generated legacy config row for hw {hw_id} dsp {dsp_version}")
-            });
         let profile = probe::identify(hw_id, dsp_version);
-        assert_eq!(profile.name, expected_name);
-
-        let table = profile
-            .dsp_table
-            .unwrap_or_else(|| panic!("missing legacy dsp table for {expected_name}"));
-
-        let known_indexes: HashSet<u16> = row
-            .items
-            .iter()
-            .map(|item| item.addr)
-            .chain(row.filters.iter().filter_map(|filter| filter.addr))
-            .chain(row.fir_blocks.iter().filter_map(|fir| fir.addr))
-            .collect();
-        assert!(
-            !known_indexes.is_empty(),
-            "generated legacy metadata for {} is unexpectedly empty",
-            row.name
+        assert_eq!(
+            profile.delay_ms_to_samples(5.0),
+            five_ms,
+            "{}",
+            profile.name
         );
-        assert_channel_control_indexes_known(expected_name, table, &known_indexes);
-    }
-}
-
-fn assert_channel_control_indexes_known(
-    profile_name: &str,
-    table: &DspTable,
-    known_indexes: &HashSet<u16>,
-) {
-    for (channel, input) in table.inputs.iter().enumerate() {
-        if let Some(addr) = input.mute {
-            assert_known_index(profile_name, "input.mute", channel, addr, known_indexes);
-        }
-        if let Some(addr) = input.gain {
-            assert_known_index(profile_name, "input.gain", channel, addr, known_indexes);
-        }
-        if let Some(addr) = input.polarity {
-            assert_known_index(profile_name, "input.polarity", channel, addr, known_indexes);
-        }
-        for (band, peq) in input.peq.iter().enumerate() {
-            assert_known_index(
-                profile_name,
-                "input.peq",
-                channel * 100 + band,
-                peq.addr,
-                known_indexes,
-            );
-        }
-        if let Some(fir) = input.fir {
-            assert_known_index(
-                profile_name,
-                "input.fir.bypass",
-                channel,
-                fir.bypass,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "input.fir.taps_count",
-                channel,
-                fir.taps_count,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "input.fir.data_start",
-                channel,
-                fir.data_start,
-                known_indexes,
-            );
-        }
-    }
-
-    for (channel, output) in table.outputs.iter().enumerate() {
-        assert_known_index(
-            profile_name,
-            "output.mute",
-            channel,
-            output.mute,
-            known_indexes,
-        );
-        assert_known_index(
-            profile_name,
-            "output.gain",
-            channel,
-            output.gain,
-            known_indexes,
-        );
-        if let Some(addr) = output.delay {
-            assert_known_index(profile_name, "output.delay", channel, addr, known_indexes);
-        }
-        if let Some(addr) = output.polarity {
-            assert_known_index(
-                profile_name,
-                "output.polarity",
-                channel,
-                addr,
-                known_indexes,
-            );
-        }
-        for (band, peq) in output.peq.iter().enumerate() {
-            assert_known_index(
-                profile_name,
-                "output.peq",
-                channel * 100 + band,
-                peq.addr,
-                known_indexes,
-            );
-        }
-        if let Some(fir) = output.fir {
-            assert_known_index(
-                profile_name,
-                "output.fir.bypass",
-                channel,
-                fir.bypass,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "output.fir.taps_count",
-                channel,
-                fir.taps_count,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "output.fir.data_start",
-                channel,
-                fir.data_start,
-                known_indexes,
-            );
-        }
-        if let Some(crossover) = output.crossover {
-            assert_known_index(
-                profile_name,
-                "output.crossover.lpf",
-                channel,
-                crossover.lpf_addr,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "output.crossover.hpf",
-                channel,
-                crossover.hpf_addr,
-                known_indexes,
-            );
-        }
-        if let Some(compressor) = output.compressor {
-            assert_known_index(
-                profile_name,
-                "output.compressor.bypass",
-                channel,
-                compressor.bypass,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "output.compressor.threshold",
-                channel,
-                compressor.threshold,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "output.compressor.gain",
-                channel,
-                compressor.gain,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "output.compressor.ratio",
-                channel,
-                compressor.ratio,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "output.compressor.knee",
-                channel,
-                compressor.knee,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "output.compressor.attack",
-                channel,
-                compressor.attack,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "output.compressor.release",
-                channel,
-                compressor.release,
-                known_indexes,
-            );
-        }
-    }
-
-    for row in 0..table.routing.rows as usize {
-        for col in 0..table.routing.cols as usize {
-            let entry = row * table.routing.cols as usize + col;
-            assert_known_index(
-                profile_name,
-                "routing.status",
-                entry,
-                table.routing.status_base + entry as u16,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "routing.gain",
-                entry,
-                table.routing.gain_base + entry as u16,
-                known_indexes,
-            );
-            if let Some(base) = table.routing.polarity_base {
-                assert_known_index(
-                    profile_name,
-                    "routing.polarity",
-                    entry,
-                    base + entry as u16,
-                    known_indexes,
-                );
-            }
-        }
-    }
-
-    for (channel, addr) in table.meters.input.iter().enumerate() {
-        assert_known_index(profile_name, "meters.input", channel, *addr, known_indexes);
-    }
-    for (channel, addr) in table.meters.output.iter().enumerate() {
-        assert_known_index(profile_name, "meters.output", channel, *addr, known_indexes);
-    }
-    for (channel, addr) in table.meters.compressor.iter().enumerate() {
-        assert_known_index(
-            profile_name,
-            "meters.compressor",
-            channel,
-            *addr,
-            known_indexes,
+        assert_eq!(
+            profile.delay_ms_to_samples(100.0),
+            longest,
+            "{}",
+            profile.name
         );
     }
-
-    if let Some(bm) = table.bass_management {
-        assert_known_index(
-            profile_name,
-            "bass_management.global_lpf",
-            0,
-            bm.global_lpf_addr,
-            known_indexes,
-        );
-        assert_known_index(
-            profile_name,
-            "bass_management.global_hpf",
-            0,
-            bm.global_hpf_addr,
-            known_indexes,
-        );
-        assert_known_index(
-            profile_name,
-            "bass_management.gain_status_base",
-            0,
-            bm.gain_status_base,
-            known_indexes,
-        );
-        assert_known_index(
-            profile_name,
-            "bass_management.gain_base",
-            0,
-            bm.gain_base,
-            known_indexes,
-        );
-        for (channel, (lpf, hpf)) in bm.per_channel_bpf.iter().enumerate() {
-            assert_known_index(
-                profile_name,
-                "bass_management.channel_lpf",
-                channel,
-                *lpf,
-                known_indexes,
-            );
-            assert_known_index(
-                profile_name,
-                "bass_management.channel_hpf",
-                channel,
-                *hpf,
-                known_indexes,
-            );
-        }
-    }
-}
-
-fn assert_known_index(
-    profile_name: &str,
-    field: &str,
-    channel: usize,
-    addr: u16,
-    known_indexes: &HashSet<u16>,
-) {
-    assert!(
-        known_indexes.contains(&addr),
-        "{profile_name} field {field} entry {channel} uses addr {addr}, but that index is absent from source-backed legacy config metadata",
-    );
 }

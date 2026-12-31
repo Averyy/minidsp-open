@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WiFi saved · miniDSP-Open</title>
+<style>
+:root{color-scheme:light;--bg:#f7f6f1;--ink:#20211e;--dim:#565952;--rule:#d2d3cb;--edge:#878980;--field:#fff;--hot:#ae3e10;--on:#fff;--ok:#176a50;--err:#aa3026}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#141513;--ink:#efeee7;--dim:#adb0a6;--rule:#363832;--edge:#70746b;--field:#1e201c;--hot:#ff9160;--on:#221710;--ok:#7ad5ac;--err:#ff998e}}
+*{box-sizing:border-box}
+body{margin:auto;padding:0 clamp(1rem,5vw,3rem) 3rem;background:var(--bg);color:var(--ink);font:1rem/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;border-bottom:1px solid var(--rule)}
+.brand{display:flex;align-items:center;gap:.6rem;font-size:1.16rem;font-weight:670;letter-spacing:-.04em;padding:1.35rem 0}
+.brand svg{width:1.7rem;flex:none;fill:var(--hot)}
+h1,h2,p,dl,dd{margin:0}
+h1{font-size:clamp(1.75rem,5vw,2.25rem);line-height:1.15;letter-spacing:-.045em;font-weight:600}
+a{color:var(--hot);text-underline-offset:.2em}
+:focus-visible{outline:3px solid var(--hot);outline-offset:3px}
+body{max-width:35rem}
+main{padding-top:clamp(2rem,9vh,6rem)}
+p{margin:1rem 0;color:var(--dim);line-height:1.65}
+main a{display:inline-flex;align-items:center;min-height:2.75rem;max-width:100%;font-weight:600}
+</style></head>
+<body><header><div class="brand"><svg viewBox="0 0 28 26" aria-hidden="true"><path d="M0 9h4v8H0zm6-5h4v18H6zm6-4h4v26h-4zm6 6h4v14h-4zm6 4h4v6h-4z"/></svg>miniDSP-Open</div></header>
+<main><h1>Settings saved</h1>
+<p>The board is restarting to join your WiFi. Your phone will leave the setup network automatically.</p>
+<p>On that same WiFi, open<br><a href="http://{{address}}">http://{{address}}</a></p>
+<p>If it doesn’t open, find the board’s IP address in your router’s device list and open it with :5380 at the end.</p>
+<p>If the setup network comes back after about a minute, reconnect to it to see what went wrong and try again.</p></main>
+</body></html>

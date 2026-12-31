@@ -73,7 +73,7 @@ fn show_state_for(led: &mut Led<'_>, state: LedState, duration: Duration) -> Res
     run_animation(led, duration, |led, elapsed| {
         led.render_state_frame(state, elapsed)
     })?;
-    led.off()?;
+    led.write(Rgb::BLACK)?;
     thread::sleep(TRANSITION_GAP);
     Ok(())
 }
@@ -86,7 +86,7 @@ fn show_color(
 ) -> Result<(), EspError> {
     info!("LED color demo: {label}");
     run_animation(led, duration, |led, _| led.write(color))?;
-    led.off()?;
+    led.write(Rgb::BLACK)?;
     thread::sleep(TRANSITION_GAP);
     Ok(())
 }

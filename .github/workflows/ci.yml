@@ -19,12 +19,13 @@ env:
   CARGO_TERM_COLOR: always
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   host:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -47,22 +48,46 @@ jobs:
       # From the repository root, so the firmware crate formats with stable
       # rustfmt rather than its Xtensa toolchain.
       - run: cargo fmt --manifest-path app-esp32/Cargo.toml -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo build --workspace
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --locked
+
+  host-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: host-windows-latest-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: host-windows-latest-${{ hashFiles('Cargo.lock') }}-
+      - run: cargo test --workspace --locked --no-fail-fast
 
   # Host tests for the catalogue builder, the live-validation harness and the
   # ESP32 status page. They need no network, hardware or Python packages.
   tools:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
       - run: uv run --no-project python tools/test-build-catalogue.py
       - run: uv run --offline --no-project python tools/test-live-validation.py
-      - run: node --test tools/test-status-page.cjs
+      - run: node --test tools/test-status-page.cjs tools/test-ezbeq-shim.cjs
 
   esp32:
     runs-on: ubuntu-latest
@@ -101,4 +126,8 @@ jobs:
           if ! command -v ldproxy >/dev/null; then cargo +stable install ldproxy --locked; fi
       - name: Build ESP32 release firmware
         run: |
-          tools/esp-cargo build --release
+          tools/esp-cargo build --release --locked
+      - name: Lint ESP32 firmware
+        run: tools/esp-cargo clippy --release --locked
+      - name: Build ESP32 firmware with the updater override
+        run: tools/esp-cargo build --release --locked --features dev-updater-override

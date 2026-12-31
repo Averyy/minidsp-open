@@ -1,41 +1,180 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>miniDSP-Open Status</title><style>
-:root{color-scheme:light dark;--bg:#f4f5f8;--card:#fff;--text:#182131;--muted:#586477;--border:#d7dce4;--accent:#175cc4;--active:#e3eeff}
-@media(prefers-color-scheme:dark){:root{--bg:#10131a;--card:#191f2b;--text:#e8edf6;--muted:#aab6ca;--border:#354054;--accent:#8ab8ff;--active:#233d60}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}main{max-width:800px;margin:auto;padding:1rem}header{display:flex;align-items:baseline;justify-content:space-between;gap:1rem}h1{font-size:1.5rem}h2{font-size:1.15rem;margin:0 0 .75rem}section{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1rem;margin:1rem 0}a{color:var(--accent)}dl{display:grid;grid-template-columns:auto 1fr;gap:.3rem 1rem;margin:0}dt,.muted{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.7rem}label{display:block;font-size:.9rem}.wide{grid-column:1/-1}input,button{font:inherit;border:1px solid var(--border);border-radius:6px;padding:.6rem;background:var(--card);color:var(--text);width:100%;min-height:44px}input{margin-top:.25rem}button{cursor:pointer;color:var(--accent);font-weight:600}button:disabled{opacity:.45;cursor:default}.buttons{display:flex;gap:.7rem;margin-top:1rem}#tone{font-size:clamp(1.8rem,6vw,3rem);font-weight:700;line-height:1.2;margin:1.2rem 0 .4rem}#schedule{max-height:320px;overflow:auto;padding-left:2.2rem}#schedule li{padding:.3rem .5rem;border-radius:4px}#schedule .current{background:var(--active);font-weight:700}#message,#result{white-space:pre-wrap;overflow-wrap:anywhere}.error{color:#d43c3c}@media(prefers-color-scheme:dark){.error{color:#ff9696}}p{margin:.6rem 0}#connection:empty,#message:empty,#result:empty{display:none}
-</style></head><body><main>
-<header><h1>miniDSP-Open</h1><a href="/update">Firmware updates</a></header>
-<p id="connection" role="status" class="error"></p>
-<section><h2>Device</h2><dl><dt>Firmware</dt><dd id="firmware">…</dd><dt>Uptime</dt><dd id="uptime">…</dd><dt>WiFi</dt><dd id="wifi">…</dd><dt>IP</dt><dd id="ip">…</dd><dt>miniDSP</dt><dd id="device">…</dd><dt>Serial</dt><dd id="serial">…</dd></dl></section>
-<section><h2>miniDSP</h2><dl><dt>Master volume</dt><dd id="volume">Unknown</dd><dt>Mute</dt><dd id="mute">Unknown</dd><dt>Source</dt><dd id="source">Unknown</dd><dt>Preset</dt><dd id="preset">Unknown</dd></dl><p id="hid" class="muted"></p>
-<form id="settings-form"><label>Maximum volume (dB; blank disables the ceiling)<input id="max-volume" type="number" min="-127" max="0" step="0.5" placeholder="No ceiling" disabled></label><p id="max-volume-current" class="muted">Checking maximum volume…</p><button id="save-settings" type="submit" disabled>Save maximum volume</button><p id="settings-message" role="status"></p></form>
-<p class="muted">The miniDSP front-panel knob and IR remote bypass this ceiling.</p></section>
-<section><h2>Device settings</h2><h3>Password</h3><p id="password-state">Checking…</p><p class="muted">Optional. Password protection disables Device Console/mobile TCP access. HTTP sends credentials without encryption.</p><form id="password-form"><input name="username" value="admin" autocomplete="username" readonly hidden><label>Current password (required to change or clear)<input id="current-password" type="password" autocomplete="current-password"></label><label>New password<input id="new-password" type="password" autocomplete="new-password"></label><div class="buttons"><button type="submit">Save password</button><button id="clear-password" type="button">Clear password</button><button id="logout" type="button">Log out</button></div><p id="password-message" role="status"></p></form></section>
-<section><h2>Playback state</h2><p id="playback" role="status">Checking…</p></section>
-<section><h2>Rattle finder</h2><form id="form"><div class="fields">
-<label class="wide">Tones (Hz, comma separated)<input id="tones" value="20,25,31.5,40,50,63,80,100,125,160,200" required></label>
-<label>Tone seconds<input id="hold" type="number" min="0.5" max="600" step="any" value="4" required></label>
-<label>Gap seconds<input id="gap" type="number" min="0" max="600" step="any" value="1" required></label>
+<title>Status · miniDSP-Open</title>
+<style>
+:root{color-scheme:light;--bg:#f7f6f1;--ink:#20211e;--dim:#565952;--rule:#d2d3cb;--edge:#878980;--field:#fff;--hot:#ae3e10;--on:#fff;--ok:#176a50;--err:#aa3026}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#141513;--ink:#efeee7;--dim:#adb0a6;--rule:#363832;--edge:#70746b;--field:#1e201c;--hot:#ff9160;--on:#221710;--ok:#7ad5ac;--err:#ff998e}}
+*{box-sizing:border-box}
+body{margin:auto;padding:0 clamp(1rem,5vw,3rem) 3rem;background:var(--bg);color:var(--ink);font:1rem/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;border-bottom:1px solid var(--rule)}
+.brand{display:flex;align-items:center;gap:.6rem;font-size:1.16rem;font-weight:670;letter-spacing:-.04em;padding:1.35rem 0}
+.brand svg{width:1.7rem;flex:none;fill:var(--hot)}
+h1,h2,p,dl,dd{margin:0}
+h1{font-size:clamp(1.75rem,5vw,2.25rem);line-height:1.15;letter-spacing:-.045em;font-weight:600}
+a{color:var(--hot);text-underline-offset:.2em}
+:focus-visible{outline:3px solid var(--hot);outline-offset:3px}
+nav{display:flex;flex-wrap:wrap;gap:0 1.6rem}
+nav a{display:flex;align-items:center;min-height:4.45rem;text-decoration:none;color:var(--dim);font-weight:550;font-size:.94rem;border-bottom:2px solid transparent}
+nav a:hover,nav [aria-current]{color:var(--ink);border-color:var(--hot)}
+@media(max-width:36rem){.brand{padding-bottom:0}nav{width:100%;gap:0 .8rem;justify-content:space-between}nav a{min-height:3.35rem}}
+input,button{width:100%;min-width:0;min-height:3.15rem;border-radius:.45rem;border:1px solid var(--edge);font:inherit;color:inherit;padding:.65rem .8rem;background:var(--field)}
+input{margin-top:.4rem;accent-color:var(--hot)}
+input::placeholder{color:var(--dim);opacity:1}
+button{cursor:pointer;border-color:transparent;color:var(--on);background:var(--hot);font-weight:650}
+button:disabled{background:var(--rule);color:var(--dim);cursor:default}
+button:enabled:hover{filter:brightness(1.06)}
+label{font-size:.94rem;font-weight:550}
+label input{font-size:1rem;font-weight:400}
+summary{display:flex;align-items:center;justify-content:space-between;gap:.5rem;cursor:pointer;list-style:none;font-weight:560;min-height:3.6rem;border-top:1px solid var(--rule)}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"";width:.5rem;height:.5rem;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);margin:0 .4rem .25rem;flex:none}
+details[open]>summary:after{transform:rotate(225deg);margin-top:.45rem}
+
+[hidden]{display:none!important}
+body{max-width:68rem}
+h1,h2,#facts>div{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.3rem .65rem}
+h1,h2{font-size:1.38rem;font-weight:600;letter-spacing:-.035em}
+h1{margin-top:2rem}
+h2{margin-bottom:1rem}
+p,dt,#playback,#busy,#connection,#volume-hint{color:var(--dim);font-size:.92rem;letter-spacing:0;font-weight:400}
+#connection{color:var(--ok);font-weight:550}
+#connection:before{content:"";display:inline-block;width:.55rem;height:.55rem;border-radius:50%;background:currentColor;margin-right:.5rem}
+.error,#connection.error{color:var(--err)}
+#hid{min-height:2em;margin:.5rem 0 .25rem}
+#readout,.cols{display:grid;gap:1.6rem}
+#readout{align-items:center}
+#level{font-size:min(20vw,7.5rem);line-height:1;font-weight:480;letter-spacing:-.055em}
+#level small{font-size:.34em;letter-spacing:-.04em;color:var(--dim)}
+#scale{display:block;width:100%;height:19px;color:var(--rule);margin:.9rem 0 .3rem}
+.ticks{display:grid;grid-template-columns:1fr 2fr 2fr 2fr 1fr;text-align:center;font-size:.78rem;color:var(--dim)}
+.ticks span:first-child{text-align:left}
+.ticks span:last-child{text-align:right}
+#state{display:flex;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
+#state dd{font-size:1.17rem;font-weight:570}
+.cols{border-top:1px solid var(--rule);margin-top:2rem;padding-top:2rem;gap:2.5rem}
+#facts>div{padding:.4rem 0}
+details{margin-top:1rem}
+details+details{margin:0}
+details[open]{padding-bottom:1rem}
+.fields{display:flex;flex-wrap:wrap;gap:1rem .65rem;margin:1.3rem 0 .7rem}
+.fields label{flex:1 0 5rem}
+.fields .wide{flex-basis:100%}
+label{display:block;min-width:0}
+button,details p,details label,#message:not(:empty),#result:not(:empty){margin:.85rem 0}
+#password-form button{margin:.35rem 0}
+#beq-outputs{display:grid;grid-template-columns:1fr 1fr;max-width:23rem}
+#beq-outputs label{display:flex;align-items:center;gap:.6rem;min-height:2.75rem;margin:0;cursor:pointer}
+#beq-outputs input{width:1.25rem;height:1.25rem;min-height:0;margin:0}
+#beq strong{color:var(--ink)}
+#clear-password,#logout{color:var(--ink);background:none;border-color:var(--edge)}
+#schedule{padding-left:2.5rem;max-height:17rem;overflow:auto;font-size:.9rem}
+li{padding:.35rem}
+.current,#tone{color:var(--hot)}
+#result{white-space:pre-line}
+#run{text-align:center;padding:clamp(2rem,7vh,5rem) 0;border-bottom:1px solid var(--rule)}
+#run:not([hidden])~#readout,#run:not([hidden])~.cols section:first-child h2{display:none}
+#run:not([hidden])~.cols{margin-top:0;padding-top:0;border:none;gap:1rem 8%}
+#run:not([hidden])~.cols h2{margin-top:1rem}
+#tone{font-size:min(24vw,11rem);line-height:1.25;letter-spacing:-.045em;font-weight:530}
+#tone.long{font-size:min(18vw,9rem)}
+#phase{font-size:1.6rem;color:var(--ink)}
+progress{appearance:none;border:none;width:100%;height:.5rem;background:var(--rule);accent-color:var(--hot);margin:1rem 0}
+progress::-webkit-progress-bar{background:var(--rule)}
+progress::-webkit-progress-value{background:var(--hot)}
+#dock{position:sticky;bottom:0;background:var(--bg);text-align:center;padding-bottom:env(safe-area-inset-bottom)}
+#stop{font-size:1.25rem;min-height:4rem;max-width:32rem}
+@media(min-width:46em){#readout,.cols{grid-template-columns:1.35fr 1fr;gap:8%}#state{display:block}#state div{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;padding:.6rem 0}#state div+div{border-top:1px solid var(--rule)}#level{font-size:min(11vw,7.5rem)}}
+</style></head>
+<body><header><div class="brand"><svg viewBox="0 0 28 26" aria-hidden="true"><path d="M0 9h4v8H0zm6-5h4v18H6zm6-4h4v26h-4zm6 6h4v14h-4zm6 4h4v6h-4z"/></svg>miniDSP-Open</div><nav aria-label="Main"><a href="/">ezBEQ</a><a href="/status" aria-current="page">Status</a><a href="/update">Firmware</a></nav></header>
+<main>
+<section id="run" aria-label="Rattle finder" tabindex="-1" hidden>
+<p>Rattle finder</p><div id="tone"></div><p id="phase"></p>
+<progress id="progress" aria-label="Test progress"></progress>
+<p id="position"></p>
+</section>
+<h1><span id="device">miniDSP</span><span id="connection" role="status">Connecting…</span></h1>
+<p id="hid"></p>
+<div id="readout">
+<div><p>Master volume</p>
+<div id="level"><span id="volume">—</span> <small>dB</small></div>
+<svg id="scale" viewBox="0 0 604 20" preserveAspectRatio="none" aria-hidden="true">
+<pattern id="marks" width="50" height="20" patternUnits="userSpaceOnUse"><path d="M2 0v20M12 10v10m10-10v10m10-10v10m10-10v10" stroke="white" stroke-width="4"/></pattern>
+<mask id="cut"><path fill="url(#marks)" d="M0 0h604v20H0z"/></mask>
+<g mask="url(#cut)"><rect width="604" height="20" fill="currentColor"/><rect id="lit" width="0" height="20" fill="var(--hot)"/></g>
+</svg>
+<div class="ticks" aria-hidden="true"><span>−120</span><span>−90</span><span>−60</span><span>−30</span><span>0</span></div></div>
+<dl id="state"><div><dt>Mute</dt><dd id="mute">—</dd></div><div><dt>Source</dt><dd id="source">—</dd></div><div><dt>Preset</dt><dd id="preset">—</dd></div></dl>
+</div>
+<div class="cols"><section>
+<h2>Rattle finder <span id="playback" role="status">Checking…</span><span id="busy" hidden>Audio playing</span></h2>
+<p id="result" role="status"></p>
+<form id="form">
+<p>Play test tones through your speakers. Start quietly.</p>
+<div class="fields">
+<label class="wide">Tones (Hz, separated by commas)<input id="tones" value="20,25,31.5,40,50,63,80,100,125,160,200" required></label>
+<label>Tone (s)<input id="hold" type="number" min="0.5" max="600" step="any" value="4" required></label>
+<label>Gap (s)<input id="gap" type="number" min="0" max="600" step="any" value="1" required></label>
 <label>Cycles<input id="cycles" type="number" min="1" step="1" value="1" required></label>
-<label class="wide">Volumes (dB, comma separated, 0.5 dB steps)<span id="volume-hint" class="muted"></span><input id="volumes" value="-35" required></label>
-</div><p class="muted">Plays through your speakers. Start quietly. The previous master volume and source are restored afterwards; volume restoration is skipped if audio cannot be confirmed stopped.</p>
-<div class="buttons"><button id="start" type="submit" disabled>Start</button><button id="stop" type="button" disabled>Stop with fade</button></div></form>
-<p id="message" role="alert"></p><div id="tone" aria-live="polite">Ready</div><p id="position" class="muted"></p><p id="result" role="status"></p><p id="schedule-position" class="muted"></p><ol id="schedule" aria-label="Tone schedule"></ol>
-</section></main><script>
+<label class="wide">Volumes (dB) <span id="volume-hint"></span><input id="volumes" value="-35" required></label>
+</div>
+<p>Separate volumes with commas. Use 0.5 dB steps.</p>
+<p>The board restores your source after the test. It restores volume only once playback has stopped.</p>
+<button id="start" disabled>Start test</button>
+<p id="message" role="alert"></p>
+</form>
+<details id="log" hidden><summary>Tone list <span id="schedule-position"></span></summary><ol id="schedule" aria-label="Tone schedule"></ol></details>
+</section>
+<section><h2>Board</h2>
+<dl id="facts"><div><dt>Firmware</dt><dd id="firmware">—</dd></div><div><dt>Uptime</dt><dd id="uptime">—</dd></div><div><dt>WiFi</dt><dd id="wifi">—</dd></div><div><dt>IP address</dt><dd id="ip">—</dd></div><div><dt>Serial</dt><dd id="serial">—</dd></div></dl>
+<details><summary>Maximum volume</summary>
+<form id="settings-form">
+<p id="max-volume-current">Checking maximum volume…</p>
+<label>Maximum volume (dB)<input id="max-volume" type="number" min="-127" max="0" step="0.5" placeholder="No limit" disabled></label>
+<p>Leave blank for no limit. The front knob and remote bypass this setting.</p>
+<button id="save-settings" disabled>Save maximum volume</button>
+<p id="settings-message" role="status"></p>
+</form></details>
+<details id="beq" hidden><summary>Outputs for BEQ filters</summary>
+<form id="beq-form">
+<p id="beq-why"></p>
+<p id="beq-pick">Choose the outputs that play bass, such as your subwoofer outputs.</p>
+<div id="beq-outputs" role="group" aria-labelledby="beq-pick" aria-describedby="beq-risk"></div>
+<p id="beq-risk"><strong>Loading a film replaces the PEQ filters on the selected outputs.</strong> This can erase your subwoofer correction.</p>
+<button>Save outputs</button>
+<p id="beq-message" role="status"></p>
+</form></details>
+<details><summary>Device password</summary>
+<p id="password-state">Checking…</p>
+<p>A password disables Device Console and mobile TCP access. Passwords travel over HTTP without encryption.</p>
+<form id="password-form"><input name="username" value="admin" autocomplete="username" readonly hidden>
+<label id="current">Current password<input id="current-password" type="password" autocomplete="current-password"></label>
+<label>New password<input id="new-password" type="password" autocomplete="new-password" required></label>
+<button>Save password</button><button id="clear-password" type="button">Clear password</button><button id="logout" type="button">Log out</button>
+<p id="password-message" role="status"></p></form></details>
+</section></div>
+<div id="dock" hidden><p id="stop-status" role="status"></p><button id="stop" type="button" disabled>Stop test</button></div>
+</main>
+<script>
 'use strict';
 const $ = id => document.getElementById(id);
 let rattle = {playing:false}, playBusy = false, pending = false, scheduleKey = '', activeStep = -1, connected = false, maxVolumeDb = null, settingsLoaded = false, settingsDirty = false;
 async function request(path, options) {
-  const response = await fetch(path, {cache:'no-store', ...options});
+  const response = await fetch(path, {cache:'no-store', signal:options ? undefined : globalThis.AbortSignal?.timeout?.(8000), ...options});
   if (response.status === 401) { location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search)); throw new Error('Login required'); }
   const data = await response.json();
   if (!response.ok) { const error = new Error([data.error, data.volumeRestoreError, data.sourceRestoreError].filter(Boolean).join('\n') || ('HTTP ' + response.status)); error.status = response.status; throw error; }
   return data;
 }
 async function passwordState() {
-  try { const state = await request('/settings/password'); $('password-state').textContent = state.passwordSet ? 'Password protection is on.' : 'Open LAN control (no password).'; $('clear-password').disabled = !state.passwordSet; $('logout').hidden = !state.passwordSet; }
-  catch(e) { $('password-message').textContent = e.message; }
+  try {
+    const {passwordSet} = await request('/settings/password');
+    $('password-state').textContent = passwordSet ? 'Password protection is on.' : 'Anyone on your network can control the board.';
+    $('current').hidden = $('clear-password').hidden = $('logout').hidden = !passwordSet;
+    $('current-password').required = passwordSet;
+  } catch(e) {
+    $('password-state').textContent = 'Reload the page to check password protection.';
+    $('password-form').hidden = true;
+  }
 }
 async function savePassword(clear) {
   try {
@@ -46,22 +185,26 @@ async function savePassword(clear) {
 }
 $('password-form').onsubmit = event => { event.preventDefault(); savePassword(false); };
 $('clear-password').onclick = () => savePassword(true);
-$('logout').onclick = async () => { await request('/logout', {method:'POST'}); location.assign('/login?next=/status'); };
+$('logout').onclick = async () => { try { await request('/logout', {method:'POST'}); location.assign('/login?next=/status'); } catch(e) { $('password-message').textContent = e.message; } };
 passwordState();
 function message(text, error = false) { $('message').textContent = text; $('message').className = error ? 'error' : ''; }
-function buttons() { $('start').disabled = pending || !connected || playBusy || rattle.playing; $('stop').disabled = pending || !rattle.playing || rattle.last?.state !== 'playing'; }
+function buttons() {
+  $('start').disabled = pending || !connected || !playRead || deviceDown || playDown || playBusy || rattle.playing;
+  $('stop').disabled = pending || !rattle.playing || rattle.last?.state !== 'playing';
+}
 function displaySource(source) {
   return ({__proto__:null, Usb:'USB', Toslink:'TOSLINK', Spdif:'S/PDIF', Analog:'Analog'})[source] ?? source;
 }
 function renderSchedule(run, current) {
-  const count = run ? run.schedule.frequenciesHz.length * run.schedule.volumesDb.length * run.schedule.cycles : 0;
+  const count = run?.schedule ? run.schedule.frequenciesHz.length * run.schedule.volumesDb.length * run.schedule.cycles : 0;
   const sameRun = run && scheduleKey.startsWith(String(run.startedAtUs) + ':');
-  const step = current ? current.step : sameRun && activeStep >= 0 ? activeStep : 0;
+  const step = current ? current.step : run?.state === 'completed' ? count - 1 : sameRun && activeStep >= 0 ? activeStep : 0;
   const key = run ? `${run.startedAtUs}:${step}:${!!current}` : '';
   if (key === scheduleKey) return;
   scheduleKey = key; activeStep = step; $('schedule').replaceChildren();
-  $('schedule-position').textContent = count ? `Step ${step + 1} of ${count}` : '';
-  if (!run) return;
+  $('schedule-position').textContent = current ? `Step ${step + 1} of ${count}` : count ? `${count} ${count === 1 ? 'step' : 'steps'}` : '';
+  $('log').hidden = !count;
+  if (!count) return;
   const s = run.schedule, fragment = document.createDocumentFragment();
   const first = Math.max(0, step - 10), end = Math.min(count, step + 21);
   $('schedule').start = first + 1;
@@ -75,40 +218,88 @@ function renderSchedule(run, current) {
   }
   $('schedule').appendChild(fragment);
 }
-function render(status) {
-  rattle = status; renderSchedule(status.last, status.current);
-  const c = status.current;
-  if (c) {
-    $('tone').textContent = c.label;
-    const phase = c.phase === 'leadIn' ? 'Lead-in' : c.phase === 'gap' ? 'Gap' : 'Tone';
-    $('position').textContent = `Step ${c.step + 1} of ${c.steps} · cycle ${c.cycle + 1} of ${c.cycles} · ${phase}: ${c.remainingSec.toFixed(1)} s left`;
-  } else {
-    $('tone').textContent = status.playing ? 'Finishing…' : 'Ready';
-    $('position').textContent = '';
+let deviceDown = false, playDown = false, checked = false, starting = false, playRead = false;
+function say(id, text) {
+  if ($(id).textContent !== text) $(id).textContent = text;
+}
+function connection() {
+  const down = deviceDown || playDown;
+  const busy = playBusy || rattle.playing;
+  say('connection', down ? 'Board offline' : !checked ? 'Connecting…' : connected ? 'Connected' : 'Disconnected');
+  $('connection').className = down || (checked && !connected) ? 'error' : '';
+  say('hid', down ? 'Check power and WiFi. Retrying…' : !checked ? '' : !connected ? 'Check miniDSP power and USB.' : busy ? 'Readings paused during playback.' : '');
+  if (down || !connected) {
+    for (const id of ['volume','mute','source','preset']) say(id,'—');
+    $('lit').setAttribute?.('width',0);
+    $('mute').className = '';
   }
-  const run = status.last;
-  $('result').textContent = run && run.state !== 'playing' ? ['Last run: ' + run.state, run.error, run.volumeRestoreError, run.sourceRestoreError].filter(Boolean).join('\n') : '';
-  $('result').className = run && (run.error || run.volumeRestoreError || run.sourceRestoreError) ? 'error' : '';
-  $('playback').textContent = status.playing ? 'Rattle running' : playBusy ? '/play running' : 'Idle';
+  if (playDown) {
+    if (rattle.playing) say('position','Connection lost. Playback may continue.');
+    else {
+      $('busy').hidden = true;
+      $('playback').hidden = false;
+      say('playback','Unavailable');
+    }
+  }
   buttons();
+}
+function render(status) {
+  const changed = rattle.playing !== status.playing;
+  rattle = status;
+  const c = status.current, run = status.last;
+  renderSchedule(run, c);
+  $('run').hidden = $('dock').hidden = !status.playing;
+  $('form').hidden = status.playing;
+  if (c) {
+    const [tone, volume] = c.label.split(' @ ');
+    $('tone').className = tone.length > 7 ? 'long' : '';
+    say('tone', tone);
+    say('phase', volume || '');
+    const phase = c.phase === 'leadIn' ? 'Lead-in' : c.phase === 'gap' ? 'Gap' : 'Tone';
+    $('progress').max = c.steps;
+    $('progress').value = c.step + 1;
+    $('position').textContent = `Step ${c.step + 1} of ${c.steps} · Cycle ${c.cycle + 1} of ${c.cycles} · ${phase} ${c.remainingSec.toFixed(1)} s`;
+  } else {
+    say('tone','');
+    say('phase', starting ? 'Starting…' : 'Finishing…');
+    say('position','');
+    $('progress').value = starting ? 0 : $('progress').max;
+  }
+  const done = run && !status.playing;
+  say('result', done ? ['Last test ' + run.state + '.', run.error, run.volumeRestoreError, run.sourceRestoreError].filter(Boolean).join('\n') : '');
+  $('result').className = done && (run.state === 'failed' || run.error || run.volumeRestoreError || run.sourceRestoreError) ? 'error' : '';
+  say('playback', status.playing ? 'Rattle running' : playBusy ? '/play running' : 'Idle');
+  $('playback').hidden = playBusy && !status.playing;
+  $('busy').hidden = !$('playback').hidden;
+  if (changed) {
+    say('stop-status','');
+    if (status.playing && starting) {
+      $('run').scrollIntoView?.();
+      $('run').focus?.({preventScroll:true});
+    }
+  }
+  connection();
 }
 async function pollRattle() {
   try {
-    // Read the shared busy flag first: completion between these reads must
-    // never pair an old busy=true with a newly completed rattle status.
     const play = await request('/devices/0/play');
+    if (play.playing) playBusy = true;
+    playRead = true;
+    const prior = rattle;
     const status = await request('/devices/0/rattle');
-    playBusy = play.playing;
-    if (rattle.playing && !status.playing) playBusy = (await request('/devices/0/play')).playing;
-    render(status); $('connection').textContent = '';
+    if (prior === rattle) {
+      playBusy = rattle.playing && !status.playing ? (await request('/devices/0/play')).playing : play.playing;
+      playDown = starting = false;
+      render(status);
+    }
   }
-  catch (e) { $('connection').textContent = 'Status unavailable: ' + e.message; }
+  catch (e) { playDown = true; connection(); }
   setTimeout(pollRattle, rattle.playing ? 300 : 1800);
 }
 function renderSettings(settings) {
   maxVolumeDb = settings.maxVolumeDb; settingsLoaded = true;
-  $('max-volume-current').textContent = maxVolumeDb === null ? 'Current maximum: no ceiling (off).' : `Current maximum: ${maxVolumeDb} dB.`;
-  $('volume-hint').textContent = maxVolumeDb === null ? ' · No ceiling' : ` · Maximum ${maxVolumeDb} dB`;
+  $('max-volume-current').textContent = maxVolumeDb === null ? 'No limit set.' : `Now ${maxVolumeDb} dB.`;
+  $('volume-hint').textContent = maxVolumeDb === null ? ' · No limit' : ` · Maximum ${maxVolumeDb} dB`;
   if (!settingsDirty) $('max-volume').value = maxVolumeDb ?? '';
   $('max-volume').disabled = false; $('save-settings').disabled = false;
 }
@@ -120,11 +311,44 @@ $('settings-form').onsubmit = async event => {
   $('save-settings').disabled = true;
   try {
     const current = await request('/settings');
-    if ((next === null || (current.maxVolumeDb !== null && next > current.maxVolumeDb)) && !confirm('Raise or disable the maximum volume? LAN clients will be able to play louder.')) return;
+    if ((next === null || (current.maxVolumeDb !== null && next > current.maxVolumeDb)) && !confirm('Raise or disable the maximum volume? Other apps on your network could play louder.')) return;
     const saved = await request('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({maxVolumeDb:next})});
     settingsDirty = false; renderSettings(saved); $('settings-message').textContent = 'Maximum volume saved.';
   } catch (e) { $('settings-message').textContent = e.message; }
   finally { $('save-settings').disabled = false; }
+};
+let beqSerial, beqDirty = false;
+function renderBeq({inputBands, outputCount, outputs, serial}) {
+  beqSerial = serial; beqDirty = false;
+  $('beq').hidden = inputBands >= 10 || !outputCount;
+  $('beq-why').textContent = inputBands ? `Each input holds ${inputBands} filters. Some films need up to 10. The extra filters go to the outputs you choose.` : 'This miniDSP has no input filters. Choose at least one output before loading a film.';
+  if (!inputBands && !outputs.length) $('beq').open = true;
+  $('beq-outputs').replaceChildren(...Array.from({length:outputCount}, (_, output) => {
+    const label = document.createElement('label'), box = document.createElement('input');
+    box.type = 'checkbox'; box.value = output; box.checked = outputs.includes(output);
+    label.append(box, `Output ${output + 1}`);
+    return label;
+  }));
+}
+async function readBeq(serial) {
+  if (serial === beqSerial) return;
+  $('beq').hidden = true;
+  try { renderBeq(await request('/settings/beq-outputs')); } catch (e) {}
+}
+$('beq').ontoggle = async () => {
+  if (!$('beq').open || beqDirty) return;
+  beqMessage('');
+  try { renderBeq(await request('/settings/beq-outputs')); } catch (e) {}
+};
+function beqMessage(text, error) { $('beq-message').textContent = text; $('beq-message').className = error ? 'error' : ''; }
+$('beq-form').onchange = () => { beqDirty = true; beqMessage(''); };
+$('beq-form').onsubmit = async event => {
+  event.preventDefault();
+  const outputs = Array.from($('beq-outputs').querySelectorAll(':checked'), box => Number(box.value));
+  try {
+    renderBeq(await request('/settings/beq-outputs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({outputs, serial:beqSerial})}));
+    beqMessage('Outputs saved.');
+  } catch (e) { beqMessage(e.message, true); }
 };
 async function pollDevice() {
   try {
@@ -133,17 +357,25 @@ async function pollDevice() {
     $('firmware').textContent = info.firmware;
     $('uptime').textContent = `${Math.floor(info.uptime_secs / 3600)}h ${Math.floor(info.uptime_secs / 60) % 60}m ${info.uptime_secs % 60}s`;
     $('wifi').textContent = info.wifi.connected ? `${info.wifi.ssid || 'Connected'} · ${info.wifi.rssi ?? '?'} dBm` : 'Disconnected';
-    $('ip').textContent = info.wifi.ip || '—'; $('device').textContent = info.usb.device || 'Disconnected'; $('serial').textContent = info.usb.serial ?? '—';
-    // HID is refused (409) while audio plays; skip the request rather than log
-    // a failed fetch every poll. A session starting between polls still 409s.
-    if (rattle.playing || playBusy) $('hid').textContent = 'Last known values · busy while audio plays';
-    else try {
-      const status = await request('/devices/0'), m = status.master;
-      $('volume').textContent = m.volume + ' dB'; $('mute').textContent = m.mute ? 'Muted' : 'Unmuted';
-      $('source').textContent = displaySource(m.source); $('preset').textContent = String(m.preset + 1); $('hid').textContent = '';
-    } catch (e) { $('hid').textContent = e.status === 409 ? 'Last known values · busy while audio plays' : e.message; }
-    render(rattle);
-  } catch (e) { connected = false; buttons(); $('connection').textContent = 'Device unavailable: ' + e.message; }
+    $('ip').textContent = info.wifi.ip || '—'; $('device').textContent = 'miniDSP' + (info.usb.device ? ' ' + info.usb.device.replace('2x4HD','2x4 HD') : ''); $('serial').textContent = info.usb.serial ?? '—';
+    checked = true;
+    deviceDown = false;
+    if (connected) await readBeq(info.usb.serial);
+    if (connected && playRead && !rattle.playing && !playBusy && !playDown) try {
+      const m = (await request('/devices/0')).master;
+      $('volume').textContent = m.volume.toFixed(1).replace('-','−');
+      $('lit').setAttribute('width', Math.max(0, 604 + m.volume * 5));
+      $('mute').textContent = m.mute ? 'On' : 'Off';
+      $('mute').className = m.mute ? 'error' : '';
+      $('source').textContent = displaySource(m.source);
+      $('preset').textContent = String(m.preset + 1);
+    } catch (e) {
+      if (e.status === 409) playBusy = true;
+      else if (e.status) connected = false;
+      else deviceDown = true;
+    }
+    connection();
+  } catch (e) { deviceDown = true; connection(); }
   setTimeout(pollDevice, 4000);
 }
 function numbers(id) {
@@ -152,7 +384,8 @@ function numbers(id) {
   return parts.map(Number);
 }
 $('form').onsubmit = async event => {
-  event.preventDefault(); if (pending || rattle.playing || playBusy) return;
+  event.preventDefault(); if (pending || !connected || deviceDown || playDown || rattle.playing || playBusy) return;
+  pending = true; buttons();
   try {
     renderSettings(await request('/settings'));
     if (!settingsLoaded) throw new Error('Maximum volume is unavailable.');
@@ -161,16 +394,17 @@ $('form').onsubmit = async event => {
     if (volumes.some(v => !Number.isInteger(v * 2))) throw new Error('Volumes must use multiples of 0.5 dB.');
     if (maxVolumeDb !== null && volumes.some(v => v > maxVolumeDb)) throw new Error(`Volumes must not exceed the maximum of ${maxVolumeDb} dB.`);
     if (volumes.some(v => v > -20) && !confirm('A volume above -20 dB can be very loud. Start this speaker test?')) return;
-    pending = true; buttons(); message('Starting…');
+    message('Starting…');
     const response = await request('/devices/0/rattle', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({frequenciesHz:frequencies, toneSec:Number($('hold').value), gapSec:Number($('gap').value), cycles:Number($('cycles').value), volumesDb:volumes})});
+    starting = true;
     render({playing:true,last:{startedAtUs:response.startedAtUs, schedule:response.schedule, state:'playing'}}); message('');
   } catch (e) { message(e.message, true); }
   finally { pending = false; buttons(); }
 };
 $('stop').onclick = async () => {
-  pending = true; buttons();
-  try { render(await request('/devices/0/rattle/stop', {method:'POST'})); message('Stop requested; fading out…'); }
-  catch (e) { message(e.message, true); }
+  starting = false; pending = true; buttons();
+  try { render(await request('/devices/0/rattle/stop', {method:'POST'})); say('stop-status','Fading out…'); }
+  catch (e) { say('stop-status', 'Couldn’t stop. ' + e.message); }
   finally { pending = false; buttons(); }
 };
 pollRattle(); pollDevice();

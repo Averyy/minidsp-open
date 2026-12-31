@@ -4,6 +4,7 @@
 //! upgrade passes `gate` (after the Origin check) and the auth endpoints are
 //! answered by `route`. Password derivation runs outside the state lock.
 
+use crate::service_input::parse_json;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::*;
 use minidsp_protocol::auth::{self, BasicCache, PasswordRecord, RateLimiter, Sessions};
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 /// Matches the HTTP server's `max_open_sockets`.
 const MAX_SOCKETS: usize = 13;
 const MAX_BODY_BYTES: usize = 768;
+const BODY_DEADLINE: Duration = Duration::from_secs(5);
 const RECOVERY_HOLD: Duration = Duration::from_secs(10);
 /// IDF marks a socket as a WebSocket only after sending 101, which follows
 /// the pre-handshake grant; `tick` keeps grants this long meanwhile.
@@ -30,7 +32,6 @@ static PROVISIONING: AtomicBool = AtomicBool::new(false);
 static PARTITION: OnceLock<EspDefaultNvsPartition> = OnceLock::new();
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static SERVER: AtomicUsize = AtomicUsize::new(0);
-static TCP_FD: Mutex<i32> = Mutex::new(-1);
 
 #[derive(Clone, Copy)]
 enum Grant {
@@ -143,29 +144,7 @@ pub fn set_password(password: Option<&str>) -> Result<(), String> {
     PROTECTED.store(record.is_some(), Ordering::Release);
     drop(s);
     close_websockets();
-    if record.is_some() {
-        let fd = TCP_FD.lock().unwrap();
-        if *fd >= 0 {
-            unsafe {
-                libc::shutdown(*fd, libc::SHUT_RDWR);
-            }
-        }
-    }
     Ok(())
-}
-
-/// Called with a live stream owned by the bridge thread; clear before dropping it.
-pub fn tcp_connected(fd: i32) {
-    *TCP_FD.lock().unwrap() = fd;
-    if protected() {
-        unsafe {
-            libc::shutdown(fd, libc::SHUT_RDWR);
-        }
-    }
-}
-
-pub fn tcp_disconnected() {
-    *TCP_FD.lock().unwrap() = -1;
 }
 
 fn server() -> httpd_handle_t {
@@ -348,8 +327,7 @@ unsafe fn ip(req: *mut httpd_req_t) -> u32 {
     }
 }
 
-/// Sends a JSON reply. A request body left unread closes the connection, so
-/// httpd never parses leftover body bytes as the next request.
+/// Sends a JSON reply. A body that isn't at its end soon closes the connection.
 unsafe fn respond(
     req: *mut httpd_req_t,
     status: &CStr,
@@ -364,10 +342,10 @@ unsafe fn respond(
         httpd_resp_set_hdr(req, key.as_ptr(), value.as_ptr());
     }
     httpd_resp_send(req, body.as_ptr().cast(), body.len() as isize);
-    if !body_read && (*req).content_len > 0 {
-        ESP_FAIL
-    } else {
+    if body_read || crate::http::read_rest(req, BODY_DEADLINE) {
         ESP_OK
+    } else {
+        ESP_FAIL
     }
 }
 
@@ -381,7 +359,6 @@ unsafe fn from_browser(req: *mut httpd_req_t) -> bool {
         .any(|name| httpd_req_get_hdr_value_len(req, name.as_ptr()) > 0)
 }
 
-/// Gate rejection; the request body is never read.
 unsafe fn unauthorized(req: *mut httpd_req_t) -> esp_err_t {
     let navigation = (*req).method as u32 == http_method_HTTP_GET
         && header(req, c"Accept").is_some_and(|h| h.contains("text/html"))
@@ -576,7 +553,11 @@ unsafe fn read_body(req: *mut httpd_req_t) -> Result<Vec<u8>, ()> {
     }
     let mut bytes = vec![0; len];
     let mut used = 0;
+    let started = Instant::now();
     while used < len {
+        if started.elapsed() >= BODY_DEADLINE {
+            return Err(());
+        }
         let count = httpd_req_recv(req, bytes[used..].as_mut_ptr().cast(), len - used);
         if count <= 0 {
             return Err(());
@@ -638,7 +619,7 @@ unsafe fn login(req: *mut httpd_req_t) -> esp_err_t {
     if !protected() {
         return bad_request(req, r#"{"error":"password is disabled"}"#);
     }
-    let Ok(login) = serde_json::from_slice::<Login>(&bytes) else {
+    let Ok(login) = parse_json::<Login>(&bytes) else {
         return bad_request(req, r#"{"error":"expected {\"password\":\"...\"}"}"#);
     };
     if let Err(result) = check_password(
@@ -694,7 +675,7 @@ unsafe fn change_password(req: *mut httpd_req_t) -> esp_err_t {
     let Ok(bytes) = read_body(req) else {
         return bad_body(req);
     };
-    let Ok(change) = serde_json::from_slice::<PasswordChange>(&bytes) else {
+    let Ok(change) = parse_json::<PasswordChange>(&bytes) else {
         return bad_request(req, r#"{"error":"invalid password settings"}"#);
     };
     if change.clear == change.new.is_some() {

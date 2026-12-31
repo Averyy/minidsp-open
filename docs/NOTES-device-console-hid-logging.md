@@ -1,276 +1,203 @@
-# Device Console HID Logging
+# Device Console's USB traffic
 
-Goal: capture the official MiniDSP Device Console HID traffic while changing settings on a real device, so we can compare its exact request/response frames against `minidsp-open`.
+What MiniDSP's Device Console sends to a real 2x4 HD (USB firmware 1.85), how to record
+it, and what the unit doesn't report. Read it before you change an encoder, a reply
+parser or a readback rule. The layout of each command is in
+[PROJECT.md](../PROJECT.md#opcodes).
 
-## Canonical Capture
+## The recording
 
-The current canonical raw capture is kept in the gitignored local `app/` folder at:
+| What | Where |
+|---|---|
+| Fixture, in the repository | [`minidsp/tests/fixtures/device-console-hid.json`](../minidsp/tests/fixtures/device-console-hid.json) |
+| Whole recording | `app/minidsp-console-app-log.jsonl` |
+| Older recordings | `app/minidsp-snapshots/` |
+| App log of an earlier session | `app/minidsp-snapshots/20260409-151113-device-console-session/device-console-main-session.log` |
 
-- `app/minidsp-console-app-log.jsonl`
+`app/` is gitignored: these files exist only on the maintainer's computer.
 
-This private working copy is used locally when implementing or validating shared protocol behavior; it is not distributed with the repository. Point-in-time local archive copies belong under:
+The fixture has 54 labelled exchanges out of 1,592 requests with 13 opcodes, without the
+repeated level reads and flash chunks. Each has the 64-byte reports in both directions,
+their line numbers in the recording, the decoded arguments, the expected reply and what
+the user did. The user's actions are inferred from the bytes and the DSP 100 addresses.
+The app log confirms the names of the commands, but it is from another session.
 
-- `app/minidsp-snapshots/`
+The reports are cleaned examples, not exact copies:
 
-The companion high-level app log from an earlier session in this round of RE is:
-
-- `app/minidsp-snapshots/20260409-151113-device-console-session/device-console-main-session.log`
-
-## Shareable capture fixture and replay
-
-The committed, sanitized copy is
-[`minidsp/tests/fixtures/device-console-hid.json`](../minidsp/tests/fixtures/device-console-hid.json):
-54 labelled exchanges selected from 1,592 requests (13 opcodes), with repeated meter
-polls and flash chunks deduplicated. Each exchange records request/reply direction,
-64-byte HID report hex, source line ordinals, decoded arguments/expected reply
-fields, and the inferred user action. Actions are inferred from the wire fields
-and DSP100 address table. The companion app log corroborates command names but
-belongs to an earlier session; its timestamps do not identify individual exchanges
-in the canonical capture.
-
-Privacy normalization happens before fixture output: host metadata and timestamps
-are omitted, serial EEPROM bytes are re-encoded as `30 39` (synthetic serial
-912345 minus 900000), and modification tokens use consistent synthetic values.
-The full serial is hexadecimal `000debd9`; its low-u16 `ebd9` is **not** the
-EEPROM encoding. Request checksums are recalculated. Unused response buffer tails
-are replaced with `ff`, including stale bytes after `0xAB` and finish-block
-messages. Unframed write acknowledgements retain the echoed command; flash-block
-acknowledgements retain seven header/status bytes and normalize the remainder.
-These reports are sanitized representatives, not byte-identical private originals.
+- Host data and times are left out.
+- The serial number is 912345. In flash that is `30 39`, the number minus 900000. The low 16 bits of the full number (`000DEBD9`) are `EB D9`, which is not what the flash holds.
+- Modification tokens are replaced, the same token always by the same value.
+- Checksums of requests are recalculated. Unused bytes at the end of replies are `FF`. Acknowledgements keep the echoed command, those of flash chunks their first seven bytes.
 
 `cargo test -p minidsp --test device_console_capture` checks:
 
-- Every selected request against the matching command encoder and HID framing,
-  including flash reads, token writes, preset values/bypass blocks, scalar/selector/
-  delay writes, PEQ/crossover coefficients, bypass, source, volume and preset modes.
-- Every selected reply through HID decoding and request-aware response parsing,
-  including exact float bits/raw words, flash fields, hardware ID and completion ACKs.
-- Queue replay for all 13 opcodes, late `AudioSrcChanged` frames, wrong-address
-  stale float/flash replies, and both finish-block ACK shapes.
-- Client identity, volume/source verification, PEQ and bypass writes. The client
-  reads four-byte master status; the console reads preset/source/volume-mute
-  separately. Only that client's status response is reconstructed from the
-  captured fields, rather than claimed as an observed four-byte exchange.
+- each request against the encoder and the framing
+- each reply through the HID decoder and the parser, floats bit by bit
+- the queue with all 13 opcodes, late source messages, late replies for another address, and both replies to the end of a flash block
+- the client's identification, volume, source, PEQ and bypass writes. The client reads the master status in one piece, Device Console in three, so that one reply is put together from the recorded ones
 
-Typed coverage limits: hardware probes with selectors `0`/`1` have no typed
-request builder (raw passthrough works). `0x40` has an encoder, but its captured
-`20 00` response bytes remain `Response::Unknown` via `execute_raw`, with no typed
-DSP-version decoder. No new parser/encoder/queue bug was exposed. Interactive
-channel gain uses the client's existing RAM-only control byte `0xA0`; console
-scalar edits use reload control `0x80`. The fixture checks the encoder's matching
-`save=true` form without changing that client policy.
+Two requests have no typed support: `0x31` with a selector (`00` or `01`) works as a raw
+command only, and the reply to `0x40` isn't parsed.
 
-The canonical request opcode counts are `04:3`, `05:14`, `06:1102`, `07:2`,
-`13:51`, `14:369`, `19:2`, `25:4`, `30:10`, `31:8`, `34:3`, `40:1`, `42:23`.
-There is no separate ReadMemory opcode here: raw word reads share `0x14` with
-ReadFloats. Reset/`0xAA`, CopyPreset, FIR capacity/upload, full-address flash,
-firmware/bootloader, display/DRE, Dirac, Bluetooth, DFlash and eARC/WiSA are absent
-from this capture; the fixture makes no claim about their live behavior.
+| Recorded requests | |
+|---|---|
+| Flash | `0x04` 3, `0x05` 14, `0x06` 1102, `0x07` 2 |
+| DSP memory | `0x13` 51, `0x14` 369, `0x19` 2, `0x30` 10 |
+| Others | `0x25` 4, `0x31` 8, `0x34` 3, `0x40` 1, `0x42` 23 |
 
-Pacing evidence: requests are serialized, with observed reply-to-next-request
-gaps down to 0 ms (median 1 ms); no universal fixed sleep is supported. Most
-round trips are 1–5 ms, while normal preset changes take about 2.8 s and one
-meter request also waits about 2.8 s. Queue serialization and its deadline loop
-fit this evidence; no timing policy was changed. The replay uses no wall-clock
-capture timing and does not prove hardware latency or the client's 750 ms meter
-timeout adequate during transitions.
+Not in the recording: reset, preset copy, FIR size and upload, flash by full address,
+firmware and bootloader, display, DRE, Dirac, Bluetooth, DFlash, eARC and WiSA.
 
-## Why patch `node-hid`
+## Record a session
 
-The macOS Device Console bundle is an Electron app. Its MiniDSP USB traffic ultimately goes through `node-hid`, not the obfuscated `build/src/usbListener.js` business logic.
+This works on macOS with the copy of Device Console in `app/`, not with an installed one.
+It needs `npx` and the unpacked app in `app/app-extracted/`.
 
-The generic interception point is:
+All USB traffic of the app goes through `app/app-extracted/node_modules/node-hid/nodehid.js`.
+The local copy of that file is patched to write each open, write, read and close to a log.
+The patch must never change what is sent or received, and an error while logging is
+ignored.
 
-- `app/app-extracted/node_modules/node-hid/nodehid.js`
+1. Pack the patched files into the app. The script keeps the original `app.asar` and `Info.plist` as `.original`, updates the checksum in `Info.plist` and signs the app ad hoc:
 
-Patching that wrapper is the cleanest option because it logs every HID open, write, read, and close without reverse-engineering each higher-level command path first.
+   ```bash
+   tools/repack_device_console_with_hid_logging.sh
+   ```
 
-## What the patch does
+2. Start the app and make the change:
 
-The patched `nodehid.js` logs JSON lines by default to:
+   ```bash
+   open -na 'app/MiniDSP Device Console.app'
+   ```
 
-- `/tmp/minidsp-device-console-hid.jsonl`
+3. Read the log. `MINIDSP_DC_HID_LOG` sets another path:
 
-You can still override the destination with `MINIDSP_DC_HID_LOG` if needed.
+   ```bash
+   tail -f /tmp/minidsp-device-console-hid.jsonl
+   ```
 
-- `open`
-- `tx`
-- `tx-result`
-- `rx`
-- `rx-error`
-- `tx-error`
-- `close`
+4. Keep a useful recording. This replaces the one in `app/`:
 
-Each frame includes:
+   ```bash
+   cp /tmp/minidsp-device-console-hid.jsonl app/minidsp-console-app-log.jsonl
+   ```
 
-- timestamp
-- process id
-- constructor args for the HID device, usually the device path
-- byte length
-- full space-separated hex payload
+5. Put the original app back:
 
-Logging is strictly best-effort and must never alter HID behavior.
+   ```bash
+   tools/restore_device_console_app.sh
+   ```
 
-## Repack workflow
+Each line is a JSON object with the time, the process ID, `dir` (`open`, `tx`,
+`tx-result`, `rx`, `rx-error`, `tx-error`, `close`), `device_args` (usually the device
+path), `len` and `hex`.
 
-1. Repack the app bundle with the patched extracted tree:
+## What Device Console does
 
-```bash
-tools/repack_device_console_with_hid_logging.sh
-```
+**Timing.** It sends one command at a time, the next one 1 ms after a reply (median, at
+least 0 ms). Most replies take 1 to 5 ms. A normal preset change takes about 2.8 s, and
+one level read took as long.
 
-2. Launch the app:
+**Single values.** It writes them with `0x13` and control byte `0x80`, which saves them.
+minidsp-open does the same, and uses `0xA0` for gains, delays and routes with
+[`"persist": false`](ref-compatibility.md#additions-to-config-writes).
 
-```bash
-open -na 'app/MiniDSP Device Console.app'
-```
+**Compressor.** Threshold (`-35.0` dBFS), ratio (`9.9` for 9.9:1), attack and release
+(`30.0` and `220.0` ms) are plain float32 values at the
+[known addresses](ref-address-tables.md#dsp-99-and-100-2x4-hd-flex). The bypass word is `2`
+for active and `3` for bypassed. It never wrote the knee (default `20.0`) and never read a
+compressor value back. The reads of word 70 (`14 00 46 01`) are the compressor's level
+meter.
 
-3. Make the change in Device Console.
+**Saving a whole preset** ("Initialize to default Settings"):
 
-4. Inspect the captured traffic:
+1. `06 01`, then `06 81` for the following chunks: the preset's values, 34,967 bytes. `07 01` ends the block and is answered with `02 01`.
+2. `06 02`, then `06 82`: which filters are bypassed, one record of 3 bytes for each of the 68 filters. A record is a type and a u16 big-endian address. Type `01` is PEQ, `04` a crossover filter, and bit 7 is set if it is bypassed. `07 02` ends the block and is answered with `02 02`.
+3. `05 ff a3 01` checks the result.
+4. `04 ff c8 ...` writes the token.
+5. `25 slot 01` loads the preset again.
 
-```bash
-tail -f /tmp/minidsp-device-console-hid.jsonl
-```
+The image holds the default values, not what was set with `0x13` before.
 
-5. Save the run into the canonical gitignored local log when it contains useful coverage:
+The acknowledgement of each chunk ends with a u32 little-endian number that grows with
+the data: from `0x32000` in the first block and from `0x44C00` in the second, for
+preset 1. That's the address in flash, where `0x3D`
+[reads the stored preset](ref-device-state-recovery.md#how-the-2x4-hd-stores-a-preset).
+Device Console uses that command only for Dirac Live's channel setup, from `0x0C0000` on.
 
-```bash
-cp /tmp/minidsp-device-console-hid.jsonl app/minidsp-console-app-log.jsonl
-```
+**Modification tokens.** It reads the token when it connects and after each preset change,
+and compares it with its own file (`device token is the same as XML token` in the app log).
+It writes a new token once per preset, after the first changed value, and then none until
+it connects again. The app log shows the token saved to the device first, then to the file.
+minidsp-open has [its own rules](ref-compatibility.md#modification-tokens).
 
-6. Restore the original app bundle when done:
+**FIR.** The number of taps shown comes from the app's own settings file (`_Taps`), never
+from the unit. Only before an upload it asks for the space with `0x39` and the channel:
+`04 39 08 00` means 2048 taps.
 
-```bash
-tools/restore_device_console_app.sh
-```
+**Preset change.** With mode `00` it waits for the plain acknowledgement, with any other
+mode for `02 AB` ([modes and timing](ref-command-pacing.md#loading-a-preset)). A reset ends
+with `02 AA`. Whatever follows these two bytes in the report is left over from earlier.
 
-## Notes
+**Default routes** of DSP 100: input 1 to output 1 and input 2 to output 2 are on, the
+others off, all route gains are 0 dB.
 
-- The repack script updates `ElectronAsarIntegrity` in `Info.plist` to match the new `app.asar`.
-- The script also attempts an ad-hoc `codesign --deep` so the modified app is launchable locally.
-- This workflow is intended for the repo-local copy of Device Console under `app/`, not a system-installed copy elsewhere.
+**Over TCP** it needs exact replies. Which ones is in the
+[bridge contract](ref-compatibility.md#tcp-bridge-contract);
+`encode_device_console_tcp_response` in
+[protocol/src/packet.rs](../protocol/src/packet.rs) produces them for both bridges.
 
-## Immediate Learnings
+## Names of the commands in Device Console
 
-- The raw capture is sufficient for RE because it includes the actual HID request/response pairs, not just app-level debug logs.
-- The official app definitely uses these command families on the physical `2x4 HD`:
-  - `0x31` hardware/probe reads
-  - `0x05` flash reads
-  - `0x14` DSP float/meter reads
-  - `0x42` master volume writes
-  - `0x34` source writes
-  - `0x25` preset/config writes
-  - `0x13` scalar DSP writes for selector/compressor-style slots
-  - `0x19` bypass writes
-  - `0x30` biquad/filter writes
-- The captured output-0 compressor edit sequence is now identified:
-  - `0x13 0x0016 <- 2/3` for the compressor/FIR-style bypass selector slot
-  - `0x13 0x0028 <- threshold (float32-LE, dBFS value e.g. -35.0)`
-  - `0x13 0x002a <- ratio (float32-LE, direct ratio value e.g. 9.9 for 9.9:1)`
-  - `0x13 0x002c <- attack (float32-LE, direct milliseconds e.g. 30.0)`
-  - `0x13 0x002d <- release (float32-LE, direct milliseconds e.g. 220.0)`
-  - all writes use ctrl byte `0x80` (reloadFlag=true) in the 3-byte address prefix
-  - those addresses match the repo's DSP100 table, so the remaining compressor gap is not a wrong opcode/address-family choice
-  - knee (0x002b) is present in the device XML with default float32 `20.0` but Device Console never writes it interactively in any captured session — it may be a hardware-only parameter
-  - Device Console **never** reads back compressor param addresses via `0x14` after writing them
-- The interleaved `0x14 0x0046 0x01` polls in that same session are compressor-meter reads (`DSP_100.meters.compressor[0]`), not authoritative parameter readback.
-- The remaining "unknown" command families from that session are now identified:
-  - `0x40` is the DSP-version query (`GetDspVersionCmd`)
-  - `0x06` is `WriteFlashBlock` and `0x07` is `FinishFlashBlock`
-  - on the physical 2x4 HD they appear in the preset-save pipeline as:
-    - `0x06 0x01` / `0x06 0x81` chunks for the `presetVals` block (~34,967-byte image)
-    - `0x07 0x01` to finish that block (response frame: `rx 02 01`; subsequent bytes are stale)
-    - `0x06 0x02` / `0x06 0x82` chunks for the `presetBypass` block (3-byte records: type+flags byte + 16-bit BE address; type 0x01=PEQ, 0x04=BPF/crossover, 0x80 bit set when bypass≠0)
-    - `0x07 0x02` to finish that block (response frame: `rx 02 02`; subsequent bytes are stale)
-    - then `0x05 ff a3 01`, `0x04 ff c8 ....`, and `0x25 slot 0x01`
-  - the `presetVals` block written by "Initialize to default Settings" contains **default** values — it does NOT reflect live-edited values at the time of capture; live `0x13` edits and flash saves are independent operations
-- That means `0x06` / `0x07` are flash-persistence traffic, not the missing authoritative runtime readback path for DSP100 compressor or routing state.
-- The companion `device-console-main-session.log` tightens the same conclusion:
-  - it logs `device token is the same as XML token` before update/save decisions
-  - after audio-proc updates it logs `MMM: Saving modification-token to device` and then `MMM: Saving modification-token to file`
-  - so modification tokens are not passive runtime-state mirrors on this path; the controller explicitly rewrites them as part of its local-state/save model
-- The desktop daemon now mirrors that controller behavior for `/config` and measurement-mode preset-content writes by saving a fresh active-preset token before persisting shadow state.
+For searching its code. "Seen" means sent to a real 2x4 HD in one of the recordings.
 
-## FIR Tap Count Model (2026-04-10 RE)
+| Opcode | Name | Seen | Not in PROJECT.md |
+|--------|------|------|-------|
+| `0x03` | Reset | | |
+| `0x04` | WriteFlash | yes | |
+| `0x05` | ReadFlash | yes | |
+| `0x06` | WriteFlashBlock | yes | The acknowledgement is `06`, the block and four more bytes ([see above](#what-device-console-does)) |
+| `0x07` | FinishFlashBlock | yes | |
+| `0x11` | LoadDspProgram | | Raw chunk of DSP firmware |
+| `0x13` | LoadDspParam | yes | |
+| `0x14` | ReadDspParam | yes | The reply repeats the address, not the count. Also used for whole numbers; there is no other command to read memory |
+| `0x17` | SetMute | | Only in the old Android app. minidsp-open uses it for the master mute |
+| `0x19` | BypassDspFilter | yes | |
+| `0x1A` | DreStatus | | minidsp-open sends it as the display's brightness. Neither has been tried on a unit |
+| `0x1B` | OledIdleTime | | |
+| `0x1E` | SetDreStatus | | |
+| `0x21` | BluetoothAtCmd | | AT command as text, such as `ATI0\r`. Models with Bluetooth only |
+| `0x24` | ReloadE2promHdr | | No payload |
+| `0x25` | ChangePresetSlot | yes | |
+| `0x27` | CopyPreset | yes | Copies preset 0, whichever is active. Device Console selects that one first |
+| `0x30` | SetDspFilterBiquads | yes | |
+| `0x31` | GetHardwareId | yes | Also with selector `00` or `01`. The reply is the same |
+| `0x34` | SetDigitalSource | yes | `05 ff a9 source` (AudioSrcChanged) follows the acknowledgement. It is no list of sources |
+| `0x39` | GetNumFirTaps | | |
+| `0x3C` | WriteFlashFullAddr | | 3-byte address, then at most 32 bytes |
+| `0x3D` | ReadFlashFullAddr | | The answer repeats the address and ends with one stray byte |
+| `0x3E` | EnterBootloader | | The unit leaves the USB bus |
+| `0x3F` | BypassFIR | | Old Android app: bypass of the master FIR filter |
+| `0x40` | GetDspVersion | yes | Reply `40 20 00`; `40 00 00` when [the signal processor hangs](ref-device-state-recovery.md#the-whole-signal-processor-hangs). Not the DSP ID, which is at `0xFFA1` |
+| `0x42` | SetMasterVolume | yes | |
+| `0x45` | DiracDelayGain | | `A1` reads a delay and a gain for each channel |
+| `0x46` | ReadDFlashId | | Reads 32 bytes, called OTP |
+| `0x49` | WriteDFlashId | | Writes 32 bytes, called OTP |
+| `0x50` | EraseFlash | | No payload |
+| `0x52` | ComFwUpgrade | | XMOS firmware: the phase and 32 bytes |
+| `0xAA` | ResetCompleted | | |
+| `0xAB` | PresetChangeCompleted | yes | |
 
-Device Console does NOT read FIR tap count from hardware address `0x0054` (or any other
-parameter-space address). The hardware low-address tap-count slot reads back garbage on DSP100.
+## DSP100 readback and write behaviour (physical 2x4 HD)
 
-Actual model used by Device Console:
-- **Configured taps**: read from local XML `_Taps` values in the saved preset/settings file
-- **Available tap capacity**: queried via opcode `0x39` (`GetNumFirTaps`) — a dedicated command
-  sent before FIR coefficient upload (during `deviceFlash.writeFirTapsToFlash`)
-  - Wire format: `[len=0x03, cmd=0x39, channel_byte, checksum]`
-  - Response: 4-byte DSP message; tap count = `response.readUInt16BE(0x02)`
-  - Example: `[0x04, 0x39, 0x08, 0x00]` → available taps = `0x0800 = 2048`
-  - NOT called during startup/attach; only when FIR data is about to be written
+Measured on the unit. How it rounds gains and which settings always read the same is in
+[ref-command-pacing.md](ref-command-pacing.md#what-the-device-reports).
 
-Note: the `[0x39, 0x08, 0x00]` bytes described in `docs/NOTES-cli-verification.md` section 6
-under "FirLoadStart" are the response bytes for this `GetNumFirTaps (0x39)` command. The old
-label "FirLoadStart" was the pre-identification name for what is now confirmed as `0x39`.
-
-## Preset Change Notification (0xAB)
-
-After a `0x25` preset-change command with a non-zero flag byte, the device sends an async
-notification:
-
-- Opcode `0xAB` = `PresetChangeCompleted`
-- Logical payload: just 2 bytes `[0x02, 0xAB]` (the `size=0x02` tells the parser this is the full message)
-- Trailing bytes in the 64-byte HID report buffer are stale/irrelevant and are not decoded
-- `streamDevice.changePresetSlot(preset, flag)`: flag=0 → wait for sync `result-ok`; flag≠0 → wait for async `0xAB`
-- Wire format of `0x25`: `[len=0x04, cmd=0x25, preset_byte, flag_byte, checksum]`
-
-Also: opcode `0xAA` = `ResetCompleted` (async notification after device reset via `0x03`)
-
-## Full Opcode Table (2026-04-10 RE — all confirmed or identified)
-
-Commands confirmed on the physical 2x4 HD across live captures are marked with ★.
-The canonical fixture covers only the 13 request opcodes listed above; in particular,
-CopyPreset and FIR capacity are identified from other evidence, not this capture.
-
-| Opcode | Name | Direction | Notes |
-|--------|------|-----------|-------|
-| `0x03` | Reset | TX | Zero payload; `0xAA` async response |
-| `0x04` | WriteFlash | TX | `[addrHB, addrLB, ...data]`; used for token writes ★ |
-| `0x05` | ReadFlash | TX/RX | `[addrHB, addrLB, len]`; returns flash data ★ |
-| `0x06` | WriteFlashBlock | TX | `[block_id (first) or block_id\|0x80 (continuation), ≤32 data bytes]`; preset-save blocks 1/2; RX unframed OK/status ★ |
-| `0x07` | FinishFlashBlock | TX | `[block_id]`; canonical RX `[02 01]` for block 1, `[02 02]` for block 2 (remaining HID bytes stale) ★ |
-| `0x11` | LoadDspProgram | TX | Raw DSP program chunk (DSP firmware upload only) |
-| `0x13` | LoadDspParam | TX | `[ctrl, addrHB, addrLB, ...4n bytes]`; ctrl=`0x80` reloads; scalar floats and selector/delay integers are LE ★ |
-| `0x14` | ReadDspParam | TX/RX | TX `[addrHB, addrLB, wordCount]`; canonical RX `[14, addrHB, addrLB, ...4n LE bytes]`, no count echo ★ |
-| `0x17` | SetMute (legacy) | TX | Old APK only: `[value]` quick-control |
-| `0x19` | BypassDspFilter | TX | `[enable? 0x80:0x00, addrHB, addrLB, ...]` ★ |
-| `0x1A` | DreStatus | TX/RX | DRE feature; device-specific |
-| `0x1B` | OledIdleTime | TX | `[secs]`; display idle timeout |
-| `0x1E` | SetDreStatus | TX | DRE enable/disable |
-| `0x21` | BluetoothAtCmd | TX/RX | Raw AT command bytes (e.g. `ATI0\r`); Bluetooth devices only |
-| `0x24` | ReloadE2promHdr | TX | Zero payload |
-| `0x25` | ChangePresetSlot | TX | `[preset, flag]`; flag=0 sync, flag≠0 async (0xAB response) ★ |
-| `0x27` | CopyPreset | TX | Sync form `0x27 0x00`; current best evidence is "copy the active preset to the remaining preset slots"; ~23 s on physical 2x4 HD ★ |
-| `0x30` | SetDspFilterBiquads | TX | `[0x80, addrHB, addrLB, auxHB, auxLB, 5×float32-LE]` ★ |
-| `0x31` | GetHardwareId | TX/RX | No payload or selector `00`/`01`; canonical RX `[31, 01, 55, 0a, ...]` (firmware 1.85, hardware 10) ★ |
-| `0x34` | SetDigitalSource | TX | `[source_id]` ★ |
-| `0x39` | GetNumFirTaps | TX/RX | `[channel]`; response tap count at bytes [2..3] uint16BE |
-| `0x3C` | WriteFlashFullAddr | TX | `[addrB2, addrB1, addrB0, ...≤32 bytes]`; 24-bit address |
-| `0x3D` | ReadFlashFullAddr | TX/RX | `[addrB2, addrB1, addrB0, len≤0x3A]`; 24-bit address |
-| `0x3E` | EnterBootloader | TX | Zero payload; disconnects after send |
-| `0x3F` | BypassFIR (legacy) | TX | Old APK: master FIR bypass `[value]` |
-| `0x40` | GetDspVersion | TX/RX | Canonical TX `[40]`, RX `[40, 20, 00]`; distinct from DSP ID 100 at flash `0xFFA1` ★ |
-| `0x42` | SetMasterVolume | TX | `[volume_byte]` ★ |
-| `0x45` | DiracDelayGain | TX/RX | Subcommand `0xA1`; reads delay+gain tuples per channel |
-| `0x46` | ReadDFlashId | TX/RX | OTP read; `[selector]` → 32 bytes |
-| `0x49` | WriteDFlashId | TX | OTP write; `[selector, ...32 bytes]` |
-| `0x50` | EraseFlash | TX | Zero payload; standalone flash erase |
-| `0x52` | ComFwUpgrade | TX | XMOS firmware chunks `[phase, 32 bytes]` |
-| `0x05` / `0xFFA9` | AudioSrcChanged | RX | Unsolicited `[05, ff, a9, source]` after synchronous source ACK; not a selectable-source list ★ |
-| `0xAA` | ResetCompleted | RX | Async notification: `[0x02, 0xAA]` |
-| `0xAB` | PresetChangeCompleted | RX | Async notification: `[0x02, 0xAB]` |
-
-## DSP100 Routing Defaults
-
-Confirmed from "Initialize to default Settings" flash-save capture (2026-04-10):
-- Diagonal pattern only: `Input 0 → Output 0` and `Input 1 → Output 1` are active; cross-routes are inactive
-- Selector word encoding: `2 = active`, `1 = inactive`
-- Default values at addresses 6..13: `6=2, 7=1, 8=1, 9=1, 10=1, 11=2, 12=1, 13=1`
-- Routing gain at addresses 32..39: all `0.00000000` (float32 `0x00000000`, i.e. 0 dB)
+- The status words of the routes (`6..13`) aren't zero whether a route is on or off. Reading all of the DSP's memory (`0..34959`) before and after switching one route showed no other copy of it, and the tokens at `0xFFC8` didn't change.
+- The bypass words of FIR filters and compressors read `1` or `3` for bypassed and `2` for active.
+- Status words are whole numbers. Read as floats they mean nothing. Examples: `22..23` read `1, 1`, `24..25` read `2, 1`, `43` read `1`.
+- The number of FIR taps at word 84 reads `0` or garbage (`0x4A039901` seen).
+- PEQ addresses read zeros. The filters and their bypass switches can only be read from the [stored preset](ref-device-state-recovery.md#how-the-2x4-hd-stores-a-preset).
+- `0x02` is no usable read command: the request came back without a frame, followed by garbage.
+- The end of a FIR load (`0x3B`) is answered with a bare `01`, but only after [2.8 s](ref-command-pacing.md#timing-measured-on-a-2x4-hd-dsp-100-firmware-185). minidsp-rs runs into its timeout on the same unit.
+- The compressor's default threshold is -30 dBFS, so a quiet test signal never triggers it. An audible test needs loud material or a lower threshold.

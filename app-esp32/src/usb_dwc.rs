@@ -1,4 +1,7 @@
-//! Read-only snapshot of the USB OTG controller (Synopsys DWC2) registers.
+//! The USB OTG controller (Synopsys DWC2): a guard that keeps interrupt and
+//! isochronous channels from starting at a frame boundary, where one can get
+//! lost for good (docs/bug-usb-hid-write-stall.md), and late audio from
+//! standing still (usb_schedule.rs), and a read-only snapshot of its registers.
 //!
 //! Logged when a HID transfer never completes and again while the host
 //! library's channel halt is still waiting. That halt waits for a channel
@@ -6,8 +9,14 @@
 //! channel that is still being scheduled from one that stopped, or from one
 //! that halted with an interrupt nobody serviced.
 
+use crate::usb_schedule::{start_slot, Descriptor, LIST_LEN};
+use esp_idf_svc::sys::{
+    usb_dwc_hal_chan_t, usb_dwc_xfer_type_t_USB_DWC_XFER_TYPE_INTR as INTERRUPT,
+    usb_dwc_xfer_type_t_USB_DWC_XFER_TYPE_ISOCHRONOUS as ISOCHRONOUS,
+};
 use log::warn;
 use serde_json::{json, Value};
+use std::ffi::{c_int, c_void};
 use std::time::Duration;
 
 /// `USB_DWC` in the ESP32-S3 peripheral map.
@@ -35,12 +44,20 @@ const HCTSIZ: usize = 0x10;
 const HCDMA: usize = 0x14;
 const HCDMAB: usize = 0x1C;
 const HCCHAR_CHENA: u32 = 1 << 31;
+const HCCHAR_EPDIR_IN: u32 = 1 << 15;
 
+#[inline(always)]
 fn reg(offset: usize) -> u32 {
     // SAFETY: fixed MMIO addresses of the OTG controller, which the host
     // library has powered and clocked. None of these registers changes state
     // on read (the interrupt registers clear on write, not read).
     unsafe { core::ptr::read_volatile((DWC_BASE + offset) as *const u32) }
+}
+
+/// Also true for a device that couldn't be read when it was plugged in or started.
+pub fn is_port_connected() -> bool {
+    const CONNECTED: u32 = 1;
+    reg(HPRT) & CONNECTED != 0
 }
 
 /// The controller only fetches descriptors and the frame list from internal
@@ -55,6 +72,56 @@ fn readable_ram(addr: u32, len: usize) -> bool {
 fn read_word(addr: u32) -> u32 {
     // SAFETY: callers check the address with `readable_ram` first.
     unsafe { core::ptr::read_volatile(addr as usize as *const u32) }
+}
+
+const FRAME_TICKS_PER_US: u32 = 48;
+const MIN_TICKS_LEFT_IN_FRAME: u32 = 100 * FRAME_TICKS_PER_US;
+const MAX_TICKS_LEFT_IN_FRAME: u32 = 980 * FRAME_TICKS_PER_US;
+const MAX_FRAME_READS: u32 = 8_192;
+
+extern "C" {
+    fn __real_usb_dwc_hal_chan_activate(
+        channel: *mut usb_dwc_hal_chan_t,
+        descriptors: *mut c_void,
+        count: c_int,
+        first: c_int,
+    );
+}
+
+#[no_mangle]
+#[link_section = ".iram1.usb_dwc_activate"]
+unsafe extern "C" fn __wrap_usb_dwc_hal_chan_activate(
+    channel: *mut usb_dwc_hal_chan_t,
+    descriptors: *mut c_void,
+    count: c_int,
+    mut first: c_int,
+) {
+    let kind = (*channel).type_;
+    if kind == INTERRUPT || kind == ISOCHRONOUS {
+        wait_for_mid_frame();
+    }
+    if kind == ISOCHRONOUS && count == LIST_LEN as c_int && is_out(channel) {
+        let list = &mut *descriptors.cast::<[Descriptor; LIST_LEN]>();
+        let next_frame = (reg(HFNUM) & 0xFFFF) as usize + 1;
+        first = start_slot(list, first as usize, next_frame) as c_int;
+    }
+    __real_usb_dwc_hal_chan_activate(channel, descriptors, count, first);
+}
+
+#[inline(always)]
+unsafe fn is_out(channel: *const usb_dwc_hal_chan_t) -> bool {
+    core::ptr::read_volatile((*channel).regs.cast::<u32>()) & HCCHAR_EPDIR_IN == 0
+}
+
+#[inline(always)]
+#[allow(clippy::manual_range_contains)]
+fn wait_for_mid_frame() {
+    for _ in 0..MAX_FRAME_READS {
+        let left = reg(HFNUM) >> 16;
+        if left >= MIN_TICKS_LEFT_IN_FRAME && left <= MAX_TICKS_LEFT_IN_FRAME {
+            return;
+        }
+    }
 }
 
 pub fn log_controller_state(context: &str) {
@@ -109,6 +176,40 @@ pub fn log_controller_state(context: &str) {
             reg(base + HCDMAB),
         );
     }
+}
+
+pub fn log_retry_activity() {
+    let busy: Vec<usize> = (0..NUM_CHANNELS)
+        .filter(|&ch| reg(HC_BASE + ch * HC_STRIDE + HCCHAR) & HCCHAR_CHENA != 0)
+        .collect();
+    let idle_free = reg(HPTXSTS) & 0xFFFF;
+    let (mut samples, mut dips, mut min_free) = (0u32, 0u32, idle_free);
+    let mut last: Vec<u32> = busy
+        .iter()
+        .map(|&ch| reg(HC_BASE + ch * HC_STRIDE + HCDMAB))
+        .collect();
+    let mut moves = vec![0u32; busy.len()];
+    let first_frame = reg(HFNUM) & 0xFFFF;
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(10) {
+        let free = reg(HPTXSTS) & 0xFFFF;
+        if free < idle_free {
+            dips += 1;
+        }
+        min_free = min_free.min(free);
+        for (i, &ch) in busy.iter().enumerate() {
+            let now = reg(HC_BASE + ch * HC_STRIDE + HCDMAB);
+            if now != last[i] {
+                moves[i] += 1;
+                last[i] = now;
+            }
+        }
+        samples += 1;
+    }
+    warn!(
+        "USB DWC activity: {} frames, {samples} samples, periodic FIFO dips {dips} (free {idle_free}, low {min_free}), busy channels {busy:?} DMA pointer moves {moves:?}",
+        (reg(HFNUM) & 0xFFFF).wrapping_sub(first_frame)
+    );
 }
 
 /// The same registers as JSON, for `GET /debug/usb`.

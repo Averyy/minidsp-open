@@ -16,11 +16,25 @@ impl PeqBand {
     }
 }
 
-/// Crossover filter addresses (LPF and HPF, each 20 addresses for up to 8th order).
-#[derive(Debug, Clone, Copy)]
-pub struct Crossover {
-    pub lpf_addr: u16,
-    pub hpf_addr: u16,
+pub const BIQUAD_WORDS: u16 = 5;
+
+/// A low pass or high pass of an output: biquads in a row with one bypass
+/// switch, that of the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrossoverGroup {
+    pub addr: u16,
+    pub filters: u8,
+}
+
+impl CrossoverGroup {
+    /// Where each of its biquads starts.
+    pub fn biquads(self) -> impl Iterator<Item = u16> {
+        (0..self.filters).map(move |index| self.addr + u16::from(index) * BIQUAD_WORDS)
+    }
+}
+
+const fn group(addr: u16) -> CrossoverGroup {
+    CrossoverGroup { addr, filters: 4 }
 }
 
 /// Compressor addresses.
@@ -33,6 +47,20 @@ pub struct Compressor {
     pub knee: u16,
     pub attack: u16,
     pub release: u16,
+}
+
+impl Compressor {
+    /// The addresses of its float values, without the bypass switch.
+    pub const fn values(&self) -> [u16; 6] {
+        [
+            self.threshold,
+            self.gain,
+            self.ratio,
+            self.knee,
+            self.attack,
+            self.release,
+        ]
+    }
 }
 
 /// FIR filter addresses.
@@ -54,7 +82,9 @@ pub struct OutputChannel {
     pub polarity: Option<u16>,
     pub peq: &'static [PeqBand],
     pub fir: Option<FirFilter>,
-    pub crossover: Option<Crossover>,
+    /// Numbered as in minidsp-rs: 0 low pass, 1 high pass. With bass management
+    /// 2 and 3 are the ones of that.
+    pub crossover: &'static [CrossoverGroup],
     pub compressor: Option<Compressor>,
 }
 
@@ -68,14 +98,93 @@ pub struct InputChannel {
     pub fir: Option<FirFilter>,
 }
 
-/// Routing matrix definition.
+/// An input with nothing of its own to set: only its routes.
+const ROUTED_INPUT: InputChannel = InputChannel {
+    mute: None,
+    gain: None,
+    polarity: None,
+    peq: &[],
+    fir: None,
+};
+
+/// The addresses of one input→output route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub status: u16,
+    pub gain: Option<u16>,
+    pub polarity: Option<u16>,
+}
+
+/// Input→output routes.
 #[derive(Debug, Clone, Copy)]
-pub struct RoutingMatrix {
-    pub status_base: u16,
-    pub gain_base: u16,
-    pub polarity_base: Option<u16>,
-    pub rows: u8,
-    pub cols: u8,
+pub enum RoutingMatrix {
+    /// A block of status words, one of gains and maybe one of polarities, each
+    /// input by input.
+    Mixer {
+        status_base: u16,
+        gain_base: u16,
+        polarity_base: Option<u16>,
+        inputs: u8,
+        outputs: u8,
+    },
+    /// A switch per route and no gain: for each output, one address per input.
+    Switches(&'static [&'static [u16]]),
+}
+
+impl RoutingMatrix {
+    pub fn inputs(&self) -> u8 {
+        match self {
+            Self::Mixer { inputs, .. } => *inputs,
+            Self::Switches(outputs) => outputs.first().map_or(0, |inputs| inputs.len() as u8),
+        }
+    }
+
+    pub fn outputs(&self) -> u8 {
+        match self {
+            Self::Mixer { outputs, .. } => *outputs,
+            Self::Switches(outputs) => outputs.len() as u8,
+        }
+    }
+
+    pub fn route(&self, input: u8, output: u8) -> Option<Route> {
+        match *self {
+            Self::Mixer {
+                status_base,
+                gain_base,
+                polarity_base,
+                inputs,
+                outputs,
+            } => (input < inputs && output < outputs).then(|| {
+                let cell = u16::from(input) * u16::from(outputs) + u16::from(output);
+                Route {
+                    status: status_base + cell,
+                    gain: Some(gain_base + cell),
+                    polarity: polarity_base.map(|base| base + cell),
+                }
+            }),
+            Self::Switches(outputs) => {
+                let inputs = outputs.get(usize::from(output))?;
+                inputs.get(usize::from(input)).map(|&status| Route {
+                    status,
+                    gain: None,
+                    polarity: None,
+                })
+            }
+        }
+    }
+
+    /// The routes of one input, with the output each leads to.
+    pub fn from_input(self, input: u8) -> impl Iterator<Item = (u8, Route)> {
+        (0..self.outputs()).filter_map(move |output| Some((output, self.route(input, output)?)))
+    }
+
+    /// Every route with its input and output, input by input.
+    pub fn routes(self) -> impl Iterator<Item = (u8, u8, Route)> {
+        (0..self.inputs()).flat_map(move |input| {
+            self.from_input(input)
+                .map(move |(output, route)| (input, output, route))
+        })
+    }
 }
 
 /// Meter addresses.
@@ -83,116 +192,20 @@ pub struct RoutingMatrix {
 pub struct Meters {
     pub input: &'static [u16],
     pub output: &'static [u16],
-    pub compressor: &'static [u16],
-    pub dirac_in: &'static [u16],
-    pub dirac_out: &'static [u16],
 }
 
-/// Dirac block definition.
-#[derive(Debug, Clone, Copy)]
-pub struct DiracBlock {
-    pub base_addr: u16,
-    pub size: u16,
-    pub channels: u8,
-    pub fir_taps: u16,
+/// The two matrices of a model with bass management.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BmMixer {
+    /// The one in front of Dirac Live, [`DspTable::routing`].
+    Bass,
+    /// The one behind it, [`DspTable::output_mixer`].
+    Output,
 }
 
-/// Bass management block (DSP 113/115).
-#[derive(Debug, Clone)]
-pub struct BassManagement {
-    pub global_lpf_addr: u16,
-    pub global_hpf_addr: u16,
-    /// Base address of the per-channel `BM_DGain_*_status` words (8 entries).
-    pub gain_status_base: u16,
-    /// Base address of the per-channel `BM_DGain_*` gain values (8 entries).
-    pub gain_base: u16,
-    pub per_channel_bpf: &'static [(u16, u16)], // (lpf, hpf) per channel
-    /// 9 × 8 bass-management routing matrix. The 9th row is the LFE virtual
-    /// channel from the `LFE_CHN STANDALONE_DSP_MODULE`. Each cell has its own
-    /// status, gain, and polarity address. See
-    /// `protocol/assets/audio_firmware/113/DSP_default_parameters.xml` for the
-    /// canonical layout.
-    pub bm_routing: BmMatrixMixer,
-}
-
-/// 9 × 8 bass-management matrix mixer (`BM_MATRIX_MIXER`) shared by HT/HTx
-/// firmware (DSP 113 and 115). The 9th input row is the LFE virtual channel
-/// declared as a `STANDALONE_DSP_MODULE type="LFE_CHN" CHN_NUM="9"` in the
-/// official structure layout.
-///
-/// Each cell occupies one parameter index in three contiguous regions
-/// (status / gain / polarity), strided row-major. Row indices are 1-based in
-/// the XML name (`BM_Mixer_R_C_*`); the address math here is 0-based.
-#[derive(Debug, Clone, Copy)]
-pub struct BmMatrixMixer {
-    /// Total rows including the LFE virtual row at index 8 (= row 9 in XML).
-    pub rows: u8,
-    /// Output column count.
-    pub cols: u8,
-    /// Base address of `BM_Mixer_R_C_status` words (`rows * cols` entries,
-    /// row-major). Status semantics match the regular routing matrix:
-    /// `2 = enabled`, `1 = disabled`, `3 = ?` (rare in defaults).
-    pub status_base: u16,
-    /// Base address of `BM_Mixer_R_C` gain values (`rows * cols` entries),
-    /// stored as float32 dB.
-    pub gain_base: u16,
-    /// Base address of `BM_Mixer_R_C_pol` polarity words (`rows * cols`
-    /// entries), stored as 1-byte-per-cell integers (0 = normal, 1 = inverted).
-    pub polarity_base: u16,
-}
-
-impl BmMatrixMixer {
-    /// Number of cells in the matrix.
-    pub const fn cell_count(&self) -> u16 {
-        self.rows as u16 * self.cols as u16
-    }
-
-    /// Compute the cell offset (`row * cols + col`) for 0-based row, col.
-    /// Returns `None` if the indices are out of range.
-    pub const fn cell_offset(&self, row: u8, col: u8) -> Option<u16> {
-        if row >= self.rows || col >= self.cols {
-            return None;
-        }
-        Some((row as u16) * (self.cols as u16) + (col as u16))
-    }
-
-    /// Address of the status word for cell (row, col).
-    pub const fn status_addr(&self, row: u8, col: u8) -> Option<u16> {
-        match self.cell_offset(row, col) {
-            Some(off) => Some(self.status_base + off),
-            None => None,
-        }
-    }
-
-    /// Address of the gain word for cell (row, col).
-    pub const fn gain_addr(&self, row: u8, col: u8) -> Option<u16> {
-        match self.cell_offset(row, col) {
-            Some(off) => Some(self.gain_base + off),
-            None => None,
-        }
-    }
-
-    /// Address of the polarity word for cell (row, col).
-    pub const fn polarity_addr(&self, row: u8, col: u8) -> Option<u16> {
-        match self.cell_offset(row, col) {
-            Some(off) => Some(self.polarity_base + off),
-            None => None,
-        }
-    }
-
-    /// True if `row` is the LFE virtual row (index `rows - 1` for HT
-    /// families). Useful for clients that want to render an LFE-aware UI.
-    pub const fn is_lfe_row(&self, row: u8) -> bool {
-        row + 1 == self.rows
-    }
-}
-
-/// Per-family delay range in milliseconds. Derived from the official
-/// `DSP_default_parameters.xml` delay `<range>`/`<step>` metadata per family.
-/// Used to clamp HTTP/CLI delay writes so invalid out-of-range floats never
-/// reach DSP memory. See `docs/ref-address-tables.md` for per-family values
-/// and `protocol/assets/audio_firmware/{family}/DSP_default_parameters.xml`
-/// for source.
+/// Per-family delay range in milliseconds, from the `<range>` and `<step>` of
+/// `protocol/assets/audio_firmware/{family}/DSP_default_parameters.xml`. Longer
+/// delays are refused. See `docs/ref-address-tables.md`.
 #[derive(Debug, Clone, Copy)]
 pub struct DelayRange {
     /// Minimum delay in milliseconds (always 0 for shipped families).
@@ -227,11 +240,6 @@ impl DelayRange {
         }
         value_ms.clamp(self.min_ms, self.max_ms)
     }
-
-    /// Return true if `value_ms` is finite and inside `[min_ms, max_ms]`.
-    pub fn contains(&self, value_ms: f32) -> bool {
-        value_ms.is_finite() && value_ms >= self.min_ms && value_ms <= self.max_ms
-    }
 }
 
 /// Complete DSP address table for a device structure.
@@ -239,40 +247,93 @@ impl DelayRange {
 pub struct DspTable {
     pub inputs: &'static [InputChannel],
     pub outputs: &'static [OutputChannel],
+    /// Input to output. Flex HT, Flex HTx and DDRC-88BM have a second matrix;
+    /// there this is the one of the bass management, as in minidsp-rs. It has
+    /// one row more than there are inputs: the sum of the bass and the LFE
+    /// channel. The inputs' gain and mute are what each adds to that sum.
     pub routing: RoutingMatrix,
+    /// The matrix behind the bass management and Dirac Live, to the outputs.
+    pub output_mixer: Option<RoutingMatrix>,
     pub meters: &'static Meters,
-    pub dirac: Option<DiracBlock>,
-    pub bass_management: Option<&'static BassManagement>,
-    /// Per-family delay range in milliseconds. Used to clamp delay writes.
     pub delay_range: DelayRange,
-    /// Total param-memory budget in 32-bit words, sourced from the
-    /// `<params addr="0" size="N">` element in each family's
-    /// `DSP_default_parameters.xml`. For Dirac-capable families the Dirac
-    /// block starts immediately after this range. Used to bounds-check
-    /// address reads/writes and to size full-config reads against the
-    /// authoritative DSP memory layout rather than relying on the max address
-    /// observed in the PEQ / routing tables. 0 = not populated / unknown.
-    pub param_memory_size: u32,
-    /// Protocol command-set version declared by `<CMD_VERSION>` in the
-    /// official root `info.xml` DSP entry. All seven modern SHARC families
-    /// currently use version 3. Recorded here so a future firmware bump to
-    /// CMD 4 on one family (without the others) would flip a gate instead
-    /// of silently misdecoding responses.
-    pub cmd_version: u8,
-    /// Intermediate DSP id reported while a firmware convert is in progress.
-    /// Pulled from per-family `info.xml` `<DSP_FW_CONVERT intermediateDspId="...">`.
-    /// `Some(n)` means "if a device in this family reports dsp_id = n, it's
-    /// mid-convert to the sibling Dirac/non-Dirac firmware and will re-enumerate
-    /// shortly" — see RE-NOTES §"100 <-> 101" for the exact pairings.
-    pub intermediate_dsp_id: Option<u16>,
+}
+
+impl DspTable {
+    /// Every FIR filter, the inputs' first.
+    pub fn firs(&self) -> impl Iterator<Item = FirFilter> {
+        let inputs = self.inputs.iter().filter_map(|input| input.fir);
+        inputs.chain(self.outputs.iter().filter_map(|output| output.fir))
+    }
+
+    /// Whether `addr` holds a coefficient of a FIR filter.
+    pub fn is_fir_coefficient(&self, addr: u16) -> bool {
+        self.firs().any(|fir| {
+            let offset = addr.checked_sub(fir.data_start);
+            offset.is_some_and(|offset| offset < fir.max_taps)
+        })
+    }
+
+    /// The mute and gain of an input. With bass management they aren't its
+    /// level but what it adds to the bass sum, so there it has none.
+    pub fn input_level(&self, index: usize) -> Option<(u16, u16)> {
+        let input = self.inputs.get(index)?;
+        let level = input.mute.zip(input.gain);
+        level.filter(|_| self.output_mixer.is_none())
+    }
+
+    /// Whether `addr` holds the gain of a channel or a route.
+    pub fn is_gain(&self, addr: u16) -> bool {
+        self.inputs.iter().any(|input| input.gain == Some(addr))
+            || self.outputs.iter().any(|output| output.gain == addr)
+            || self.routes().any(|route| route.gain == Some(addr))
+    }
+
+    pub fn bm_mixer(&self, mixer: BmMixer) -> Option<RoutingMatrix> {
+        let output_mixer = self.output_mixer?;
+        Some(match mixer {
+            BmMixer::Bass => self.routing,
+            BmMixer::Output => output_mixer,
+        })
+    }
+
+    /// Where every biquad starts: PEQ bands and crossover filters.
+    pub fn biquads(&self) -> impl Iterator<Item = u16> {
+        let peq = self.inputs.iter().flat_map(|input| input.peq);
+        let peq = peq.chain(self.outputs.iter().flat_map(|output| output.peq));
+        let groups = self.outputs.iter().flat_map(|output| output.crossover);
+        peq.map(|band| band.addr)
+            .chain(groups.flat_map(|group| group.biquads()))
+    }
+
+    /// The routes of both matrices.
+    pub fn routes(&self) -> impl Iterator<Item = Route> {
+        let matrices = std::iter::once(self.routing).chain(self.output_mixer);
+        matrices.flat_map(|matrix| matrix.routes().map(|(_, _, route)| route))
+    }
+
+    /// Whether `addr` holds a gain, a delay or a float value of a compressor,
+    /// and not a switch.
+    pub fn is_scalar(&self, addr: u16) -> bool {
+        self.is_gain(addr)
+            || self.outputs.iter().any(|output| output.delay == Some(addr))
+            || self.compressor_at(addr).is_some()
+    }
+
+    /// The compressor that has one of its float values at `addr`.
+    pub fn compressor_at(&self, addr: u16) -> Option<Compressor> {
+        self.outputs
+            .iter()
+            .filter_map(|output| output.compressor)
+            .find(|compressor| compressor.values().contains(&addr))
+    }
 }
 
 // ========================================================================
 // DSP 100 — 2x4 HD / Flex (2 in / 4 out, 96kHz, FIR on output)
 // ========================================================================
 
-static DSP100_INPUT_PEQ_0: [PeqBand; 10] = peq_bands_10(8280);
-static DSP100_INPUT_PEQ_1: [PeqBand; 10] = peq_bands_10(8330);
+static DSP100_INPUT_PEQ_0: [PeqBand; 10] = peq_bands(8280);
+static DSP100_INPUT_PEQ_1: [PeqBand; 10] = peq_bands(8330);
 
 static DSP100_INPUT_0: InputChannel = InputChannel {
     mute: Some(0),
@@ -294,10 +355,10 @@ static DSP100_INPUTS: [InputChannel; 2] = [DSP100_INPUT_0, DSP100_INPUT_1];
 
 // DSP 100 is defined in Device Console XML / upstream minidsp-rs with the
 // compact register map below, not the older 4xxx/6xxx/8xxx synthetic table.
-static DSP100_OUT0_PEQ: [PeqBand; 10] = peq_bands_10(8380);
-static DSP100_OUT1_PEQ: [PeqBand; 10] = peq_bands_10(8430);
-static DSP100_OUT2_PEQ: [PeqBand; 10] = peq_bands_10(8480);
-static DSP100_OUT3_PEQ: [PeqBand; 10] = peq_bands_10(8530);
+static DSP100_OUT0_PEQ: [PeqBand; 10] = peq_bands(8380);
+static DSP100_OUT1_PEQ: [PeqBand; 10] = peq_bands(8430);
+static DSP100_OUT2_PEQ: [PeqBand; 10] = peq_bands(8480);
+static DSP100_OUT3_PEQ: [PeqBand; 10] = peq_bands(8530);
 
 static DSP100_OUTPUTS: [OutputChannel; 4] = [
     OutputChannel {
@@ -313,10 +374,7 @@ static DSP100_OUTPUTS: [OutputChannel; 4] = [
             data_start: 85,
             max_taps: 2048,
         }),
-        crossover: Some(Crossover {
-            lpf_addr: 8580,
-            hpf_addr: 8600,
-        }),
+        crossover: &[group(8580), group(8600)],
         compressor: Some(Compressor {
             bypass: 22,
             threshold: 40,
@@ -340,10 +398,7 @@ static DSP100_OUTPUTS: [OutputChannel; 4] = [
             data_start: 2134,
             max_taps: 2048,
         }),
-        crossover: Some(Crossover {
-            lpf_addr: 8620,
-            hpf_addr: 8640,
-        }),
+        crossover: &[group(8620), group(8640)],
         compressor: Some(Compressor {
             bypass: 23,
             threshold: 46,
@@ -367,10 +422,7 @@ static DSP100_OUTPUTS: [OutputChannel; 4] = [
             data_start: 4183,
             max_taps: 2048,
         }),
-        crossover: Some(Crossover {
-            lpf_addr: 8660,
-            hpf_addr: 8680,
-        }),
+        crossover: &[group(8660), group(8680)],
         compressor: Some(Compressor {
             bypass: 24,
             threshold: 52,
@@ -394,10 +446,7 @@ static DSP100_OUTPUTS: [OutputChannel; 4] = [
             data_start: 6232,
             max_taps: 2048,
         }),
-        crossover: Some(Crossover {
-            lpf_addr: 8700,
-            hpf_addr: 8720,
-        }),
+        crossover: &[group(8700), group(8720)],
         compressor: Some(Compressor {
             bypass: 25,
             threshold: 58,
@@ -413,36 +462,40 @@ static DSP100_OUTPUTS: [OutputChannel; 4] = [
 static DSP100_METERS: Meters = Meters {
     input: &[68, 69],
     output: &[74, 75, 76, 77],
-    compressor: &[70, 71, 72, 73],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static DSP_100: DspTable = DspTable {
     inputs: &DSP100_INPUTS,
     outputs: &DSP100_OUTPUTS,
-    routing: RoutingMatrix {
+    routing: RoutingMatrix::Mixer {
         status_base: 6,
         gain_base: 32,
         polarity_base: None,
-        rows: 2,
-        cols: 4,
+        inputs: 2,
+        outputs: 4,
     },
     meters: &DSP100_METERS,
-    dirac: None,
-    bass_management: None,
+    output_mixer: None,
     // 2x4 HD / Flex @ 96 kHz: 0 .. 80 ms step 0.01 (official DSP_default_parameters.xml).
     delay_range: DelayRange {
         min_ms: 0.0,
         max_ms: 80.0,
         step_ms: 0.01,
     },
-    // `<params addr="0" size="34960">` — largest modern family (2x4HD has
-    // FIR output taps at 85/2134/4183/6232 and full PEQ + crossover beyond).
-    param_memory_size: 34960,
-    cmd_version: 3,
-    // 2x4 HD ↔ DDRC-24 conversion path per `100/info.xml` DSP_FW_CONVERT.
-    intermediate_dsp_id: Some(201),
+};
+
+// ========================================================================
+// DSP 99 — 2x4 HD / Flex converted to 48 kHz by Device Console
+// Differs from DSP 100 only in the rate, and so in the longest delay.
+// ========================================================================
+
+pub static DSP_99: DspTable = DspTable {
+    delay_range: DelayRange {
+        min_ms: 0.0,
+        max_ms: 160.0,
+        step_ms: 0.01,
+    },
+    ..DSP_100
 };
 
 // ========================================================================
@@ -450,10 +503,10 @@ pub static DSP_100: DspTable = DspTable {
 // Shares output layout with DSP 100 but different base addresses.
 // ========================================================================
 
-static DSP101_OUT0_PEQ: [PeqBand; 10] = peq_bands_10(46);
-static DSP101_OUT1_PEQ: [PeqBand; 10] = peq_bands_10(150);
-static DSP101_OUT2_PEQ: [PeqBand; 10] = peq_bands_10(254);
-static DSP101_OUT3_PEQ: [PeqBand; 10] = peq_bands_10(358);
+static DSP101_OUT0_PEQ: [PeqBand; 10] = peq_bands(46);
+static DSP101_OUT1_PEQ: [PeqBand; 10] = peq_bands(150);
+static DSP101_OUT2_PEQ: [PeqBand; 10] = peq_bands(254);
+static DSP101_OUT3_PEQ: [PeqBand; 10] = peq_bands(358);
 
 static DSP101_OUTPUTS: [OutputChannel; 4] = [
     OutputChannel {
@@ -463,10 +516,7 @@ static DSP101_OUTPUTS: [OutputChannel; 4] = [
         polarity: Some(45),
         peq: &DSP101_OUT0_PEQ,
         fir: None,
-        crossover: Some(Crossover {
-            lpf_addr: 96,
-            hpf_addr: 116,
-        }),
+        crossover: &[group(96), group(116)],
         compressor: Some(Compressor {
             bypass: 33,
             threshold: 35,
@@ -484,10 +534,7 @@ static DSP101_OUTPUTS: [OutputChannel; 4] = [
         polarity: Some(149),
         peq: &DSP101_OUT1_PEQ,
         fir: None,
-        crossover: Some(Crossover {
-            lpf_addr: 200,
-            hpf_addr: 220,
-        }),
+        crossover: &[group(200), group(220)],
         compressor: Some(Compressor {
             bypass: 137,
             threshold: 139,
@@ -505,10 +552,7 @@ static DSP101_OUTPUTS: [OutputChannel; 4] = [
         polarity: Some(253),
         peq: &DSP101_OUT2_PEQ,
         fir: None,
-        crossover: Some(Crossover {
-            lpf_addr: 304,
-            hpf_addr: 324,
-        }),
+        crossover: &[group(304), group(324)],
         compressor: Some(Compressor {
             bypass: 241,
             threshold: 243,
@@ -526,10 +570,7 @@ static DSP101_OUTPUTS: [OutputChannel; 4] = [
         polarity: Some(357),
         peq: &DSP101_OUT3_PEQ,
         fir: None,
-        crossover: Some(Crossover {
-            lpf_addr: 408,
-            hpf_addr: 428,
-        }),
+        crossover: &[group(408), group(428)],
         compressor: Some(Compressor {
             bypass: 345,
             threshold: 347,
@@ -543,94 +584,61 @@ static DSP101_OUTPUTS: [OutputChannel; 4] = [
 ];
 
 static DSP101_METERS: Meters = Meters {
-    input: &[],
+    input: &[16, 17],
     output: &[28, 29, 30, 31],
-    compressor: &[24, 25, 26, 27],
-    dirac_in: &[4, 5],
-    dirac_out: &[],
 };
 
 pub static DSP_101: DspTable = DspTable {
-    inputs: &[], // No input PEQ on DSP 101
+    inputs: &[ROUTED_INPUT; 2], // No input PEQ on DSP 101
     outputs: &DSP101_OUTPUTS,
-    routing: RoutingMatrix {
+    routing: RoutingMatrix::Mixer {
         status_base: 0,
         gain_base: 8,
         polarity_base: None,
-        rows: 2,
-        cols: 4,
+        inputs: 2,
+        outputs: 4,
     },
     meters: &DSP101_METERS,
-    // Dirac block starts immediately after the main param region. Values
-    // match `protocol/assets/audio_firmware/101/DSP_default_parameters.xml`
-    // `<dirac>`.
-    dirac: Some(DiracBlock {
-        base_addr: 1792,
-        size: 5124,
-        channels: 2,
-        fir_taps: 1088,
-    }),
-    bass_management: None,
+    output_mixer: None,
     // DDRC-24 / Flex DL @ 48 kHz: 0 .. 30 ms step 0.02.
     delay_range: DelayRange {
         min_ms: 0.0,
         max_ms: 30.0,
         step_ms: 0.02,
     },
-    // `<params addr="0" size="1792">`. Dirac block follows at idx 1792.
-    param_memory_size: 1792,
-    cmd_version: 3,
-    // DDRC-24 ↔ 2x4 HD conversion path per `101/info.xml` DSP_FW_CONVERT.
-    intermediate_dsp_id: Some(200),
 };
 
 // ========================================================================
 // DSP 105 — SHD / SHD Studio / SHD Power (2 in / 4 out, 96kHz, Dirac)
-// Same output layout as DSP 101 (same addresses 0-495).
+// Same output layout as DSP 101.
 // ========================================================================
 
 pub static DSP_105: DspTable = DspTable {
-    inputs: &[],              // No input PEQ on SHD (Dirac handles input)
-    outputs: &DSP101_OUTPUTS, // Same output addresses as DSP 101
-    routing: RoutingMatrix {
+    inputs: &[ROUTED_INPUT; 2], // No input PEQ on SHD (Dirac handles input)
+    outputs: &DSP101_OUTPUTS,   // Same output addresses as DSP 101
+    routing: RoutingMatrix::Mixer {
         status_base: 0,
         gain_base: 8,
         polarity_base: None,
-        rows: 2,
-        cols: 4,
+        inputs: 2,
+        outputs: 4,
     },
     meters: &DSP101_METERS,
-    // Dirac block per
-    // `protocol/assets/audio_firmware/105/DSP_default_parameters.xml`.
-    // SHD reuses the 2/4 output layout of DSP 101 but its Dirac block is
-    // larger (more FIR taps for the longer 96 kHz impulse response).
-    dirac: Some(DiracBlock {
-        base_addr: 1792,
-        size: 9476,
-        channels: 2,
-        fir_taps: 2176,
-    }),
-    bass_management: None,
+    output_mixer: None,
     // SHD / SHD Studio / SHD Power @ 96 kHz: 0 .. 30 ms step 0.01.
     delay_range: DelayRange {
         min_ms: 0.0,
         max_ms: 30.0,
         step_ms: 0.01,
     },
-    // `<params addr="0" size="1792">`. Dirac block follows at idx 1792 with a
-    // larger 9476-word footprint than 101's 5124 (SHD convolves 2176 taps).
-    param_memory_size: 1792,
-    cmd_version: 3,
-    // SHD family has no documented convert path in `105/info.xml`.
-    intermediate_dsp_id: None,
 };
 
 // ========================================================================
 // DSP 110 — Flex Eight (2 in / 8 out, 96kHz, FIR on input)
 // ========================================================================
 
-static DSP110_INPUT_PEQ_0: [PeqBand; 10] = peq_bands_10(2120);
-static DSP110_INPUT_PEQ_1: [PeqBand; 10] = peq_bands_10(4224);
+static DSP110_INPUT_PEQ_0: [PeqBand; 10] = peq_bands(2120);
+static DSP110_INPUT_PEQ_1: [PeqBand; 10] = peq_bands(4224);
 
 static DSP110_INPUTS: [InputChannel; 2] = [
     InputChannel {
@@ -671,10 +679,7 @@ macro_rules! dsp110_output {
             polarity: Some($base + 12),
             peq: $peq,
             fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $base + 63,
-                hpf_addr: $base + 83,
-            }),
+            crossover: &[group($base + 63), group($base + 83)],
             compressor: Some(Compressor {
                 bypass: $base + 1,
                 threshold: $base + 3,
@@ -689,14 +694,14 @@ macro_rules! dsp110_output {
 }
 
 static DSP110_OUT_PEQ: [[PeqBand; 10]; 8] = [
-    peq_bands_10(4287),
-    peq_bands_10(4390),
-    peq_bands_10(4493),
-    peq_bands_10(4596),
-    peq_bands_10(4699),
-    peq_bands_10(4802),
-    peq_bands_10(4905),
-    peq_bands_10(5008),
+    peq_bands(4287),
+    peq_bands(4390),
+    peq_bands(4493),
+    peq_bands(4596),
+    peq_bands(4699),
+    peq_bands(4802),
+    peq_bands(4905),
+    peq_bands(5008),
 ];
 
 static DSP110_OUTPUTS: [OutputChannel; 8] = [
@@ -713,36 +718,26 @@ static DSP110_OUTPUTS: [OutputChannel; 8] = [
 static DSP110_METERS: Meters = Meters {
     input: &[48, 49],
     output: &[58, 59, 60, 61, 62, 63, 64, 65],
-    compressor: &[50, 51, 52, 53, 54, 55, 56, 57],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static DSP_110: DspTable = DspTable {
     inputs: &DSP110_INPUTS,
     outputs: &DSP110_OUTPUTS,
-    routing: RoutingMatrix {
+    routing: RoutingMatrix::Mixer {
         status_base: 0,
         gain_base: 16,
         polarity_base: Some(32),
-        rows: 2,
-        cols: 8,
+        inputs: 2,
+        outputs: 8,
     },
     meters: &DSP110_METERS,
-    dirac: None,
-    bass_management: None,
+    output_mixer: None,
     // Flex Eight @ 96 kHz: 0 .. 60 ms step 0.01.
     delay_range: DelayRange {
         min_ms: 0.0,
         max_ms: 60.0,
         step_ms: 0.01,
     },
-    // `<params addr="0" size="20392">`. Large footprint due to input-side FIR
-    // blocks (2 × 2048 taps) plus 8-output PEQ/crossover chains.
-    param_memory_size: 20392,
-    cmd_version: 3,
-    // Flex Eight ↔ Flex Eight DL conversion path per `110/info.xml`.
-    intermediate_dsp_id: Some(211),
 };
 
 // ========================================================================
@@ -759,10 +754,7 @@ macro_rules! dsp111_output {
             polarity: Some($base + 13),
             peq: $peq,
             fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $base + 64,
-                hpf_addr: $base + 84,
-            }),
+            crossover: &[group($base + 64), group($base + 84)],
             compressor: Some(Compressor {
                 bypass: $base + 1,
                 threshold: $base + 3,
@@ -777,14 +769,14 @@ macro_rules! dsp111_output {
 }
 
 static DSP111_OUT_PEQ: [[PeqBand; 10]; 8] = [
-    peq_bands_10(74),
-    peq_bands_10(178),
-    peq_bands_10(282),
-    peq_bands_10(386),
-    peq_bands_10(490),
-    peq_bands_10(594),
-    peq_bands_10(698),
-    peq_bands_10(802),
+    peq_bands(74),
+    peq_bands(178),
+    peq_bands(282),
+    peq_bands(386),
+    peq_bands(490),
+    peq_bands(594),
+    peq_bands(698),
+    peq_bands(802),
 ];
 
 static DSP111_OUTPUTS: [OutputChannel; 8] = [
@@ -799,42 +791,28 @@ static DSP111_OUTPUTS: [OutputChannel; 8] = [
 ];
 
 static DSP111_METERS: Meters = Meters {
-    input: &[],
+    input: &[32, 33],
     output: &[52, 53, 54, 55, 56, 57, 58, 59],
-    compressor: &[44, 45, 46, 47, 48, 49, 50, 51],
-    dirac_in: &[32, 33],
-    dirac_out: &[34, 35],
 };
 
 pub static DSP_111: DspTable = DspTable {
-    inputs: &[], // No input PEQ on DL variant
+    inputs: &[ROUTED_INPUT; 2], // No input PEQ on DL variant
     outputs: &DSP111_OUTPUTS,
-    routing: RoutingMatrix {
+    routing: RoutingMatrix::Mixer {
         status_base: 0,
         gain_base: 16,
         polarity_base: None,
-        rows: 2,
-        cols: 8,
+        inputs: 2,
+        outputs: 8,
     },
     meters: &DSP111_METERS,
-    dirac: Some(DiracBlock {
-        base_addr: 3568,
-        size: 5124,
-        channels: 2,
-        fir_taps: 1088,
-    }),
-    bass_management: None,
+    output_mixer: None,
     // Flex Eight DL @ 48 kHz: 0 .. 30 ms step 0.02.
     delay_range: DelayRange {
         min_ms: 0.0,
         max_ms: 30.0,
         step_ms: 0.02,
     },
-    // `<params addr="0" size="3568">`. Dirac block follows at idx 3568.
-    param_memory_size: 3568,
-    cmd_version: 3,
-    // Flex Eight DL ↔ Flex Eight conversion path per `111/info.xml`.
-    intermediate_dsp_id: Some(210),
 };
 
 // ========================================================================
@@ -843,7 +821,7 @@ pub static DSP_111: DspTable = DspTable {
 
 // Output stride 104, starting at 824
 macro_rules! dsp113_output {
-    ($base:expr, $peq:expr) => {
+    ($base:expr, $peq:expr, $bass:expr) => {
         OutputChannel {
             mute: $base,
             gain: $base + 2,
@@ -851,10 +829,12 @@ macro_rules! dsp113_output {
             polarity: Some($base + 13),
             peq: $peq,
             fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $base + 64,
-                hpf_addr: $base + 84,
-            }),
+            crossover: &[
+                group($base + 64),
+                group($base + 84),
+                group($bass),
+                group($bass + 20),
+            ],
             compressor: Some(Compressor {
                 bypass: $base + 1,
                 threshold: $base + 3,
@@ -869,95 +849,81 @@ macro_rules! dsp113_output {
 }
 
 static DSP113_OUT_PEQ: [[PeqBand; 10]; 8] = [
-    peq_bands_10(838),
-    peq_bands_10(942),
-    peq_bands_10(1046),
-    peq_bands_10(1150),
-    peq_bands_10(1254),
-    peq_bands_10(1358),
-    peq_bands_10(1462),
-    peq_bands_10(1566),
+    peq_bands(838),
+    peq_bands(942),
+    peq_bands(1046),
+    peq_bands(1150),
+    peq_bands(1254),
+    peq_bands(1358),
+    peq_bands(1462),
+    peq_bands(1566),
 ];
 
 static DSP113_OUTPUTS: [OutputChannel; 8] = [
-    dsp113_output!(824, &DSP113_OUT_PEQ[0]),
-    dsp113_output!(928, &DSP113_OUT_PEQ[1]),
-    dsp113_output!(1032, &DSP113_OUT_PEQ[2]),
-    dsp113_output!(1136, &DSP113_OUT_PEQ[3]),
-    dsp113_output!(1240, &DSP113_OUT_PEQ[4]),
-    dsp113_output!(1344, &DSP113_OUT_PEQ[5]),
-    dsp113_output!(1448, &DSP113_OUT_PEQ[6]),
-    dsp113_output!(1552, &DSP113_OUT_PEQ[7]),
+    dsp113_output!(824, &DSP113_OUT_PEQ[0], 272),
+    dsp113_output!(928, &DSP113_OUT_PEQ[1], 312),
+    dsp113_output!(1032, &DSP113_OUT_PEQ[2], 352),
+    dsp113_output!(1136, &DSP113_OUT_PEQ[3], 392),
+    dsp113_output!(1240, &DSP113_OUT_PEQ[4], 432),
+    dsp113_output!(1344, &DSP113_OUT_PEQ[5], 472),
+    dsp113_output!(1448, &DSP113_OUT_PEQ[6], 512),
+    dsp113_output!(1552, &DSP113_OUT_PEQ[7], 552),
 ];
 
-static DSP113_BM_BPF: [(u16, u16); 8] = [
-    (272, 292),
-    (312, 332),
-    (352, 372),
-    (392, 412),
-    (432, 452),
-    (472, 492),
-    (512, 532),
-    (552, 572),
-];
+const DSP113_BASS_MATRIX: RoutingMatrix = RoutingMatrix::Mixer {
+    status_base: 56,
+    gain_base: 128,
+    polarity_base: Some(200),
+    inputs: 9,
+    outputs: 8,
+};
 
-static DSP113_BASS_MGMT: BassManagement = BassManagement {
-    global_lpf_addr: 0,
-    global_hpf_addr: 20,
-    gain_status_base: 40,
-    gain_base: 48,
-    per_channel_bpf: &DSP113_BM_BPF,
-    // 9 × 8 BM matrix mixer with the LFE virtual row at row 9 (0-based 8).
-    // Status idx 56..127 (= 9*8 = 72 cells), gain idx 128..199, polarity
-    // idx 200..271 — verified against
-    // `protocol/assets/audio_firmware/113/DSP_default_parameters.xml`. DSP 115 reuses the
-    // identical layout (verified at lines 809..1024 of 115's defaults).
-    bm_routing: BmMatrixMixer {
-        rows: 9,
-        cols: 8,
-        status_base: 56,
-        gain_base: 128,
-        polarity_base: 200,
-    },
+const DSP113_OUTPUT_MIXER: RoutingMatrix = RoutingMatrix::Mixer {
+    status_base: 592,
+    gain_base: 656,
+    polarity_base: Some(720),
+    inputs: 8,
+    outputs: 8,
 };
 
 static DSP113_METERS: Meters = Meters {
     input: &[784, 785, 786, 787, 788, 789, 790, 791],
     output: &[816, 817, 818, 819, 820, 821, 822, 823],
-    compressor: &[808, 809, 810, 811, 812, 813, 814, 815],
-    dirac_in: &[792, 793, 794, 795, 796, 797, 798, 799],
-    dirac_out: &[800, 801, 802, 803, 804, 805, 806, 807],
 };
 
+const fn dsp113_input(index: u16, peq: &'static [PeqBand]) -> InputChannel {
+    InputChannel {
+        mute: Some(40 + index),
+        gain: Some(48 + index),
+        polarity: None,
+        peq,
+        fir: None,
+    }
+}
+
+static DSP113_INPUTS: [InputChannel; 8] = [
+    dsp113_input(0, &[]),
+    dsp113_input(1, &[]),
+    dsp113_input(2, &[]),
+    dsp113_input(3, &[]),
+    dsp113_input(4, &[]),
+    dsp113_input(5, &[]),
+    dsp113_input(6, &[]),
+    dsp113_input(7, &[]),
+];
+
 pub static DSP_113: DspTable = DspTable {
-    inputs: &[], // No input PEQ on old firmware
+    inputs: &DSP113_INPUTS, // No input PEQ on old firmware
     outputs: &DSP113_OUTPUTS,
-    routing: RoutingMatrix {
-        status_base: 592,
-        gain_base: 656,
-        polarity_base: Some(720),
-        rows: 8,
-        cols: 8,
-    },
+    routing: DSP113_BASS_MATRIX,
+    output_mixer: Some(DSP113_OUTPUT_MIXER),
     meters: &DSP113_METERS,
-    dirac: Some(DiracBlock {
-        base_addr: 6624,
-        size: 3332,
-        channels: 8,
-        fir_taps: 640,
-    }),
-    bass_management: Some(&DSP113_BASS_MGMT),
     // Flex HT / HTx old FW @ 48 kHz: 0 .. 30 ms step 0.02.
     delay_range: DelayRange {
         min_ms: 0.0,
         max_ms: 30.0,
         step_ms: 0.02,
     },
-    // `<params addr="0" size="6624">`. Dirac block follows at idx 6624.
-    param_memory_size: 6624,
-    cmd_version: 3,
-    // HT family has no documented convert path in `113/info.xml`.
-    intermediate_dsp_id: None,
 };
 
 // ========================================================================
@@ -966,100 +932,39 @@ pub static DSP_113: DspTable = DspTable {
 // ========================================================================
 
 static DSP115_INPUT_PEQS: [[PeqBand; 10]; 8] = [
-    peq_bands_10(1656),
-    peq_bands_10(1706),
-    peq_bands_10(1756),
-    peq_bands_10(1806),
-    peq_bands_10(1856),
-    peq_bands_10(1906),
-    peq_bands_10(1956),
-    peq_bands_10(2006),
+    peq_bands(1656),
+    peq_bands(1706),
+    peq_bands(1756),
+    peq_bands(1806),
+    peq_bands(1856),
+    peq_bands(1906),
+    peq_bands(1956),
+    peq_bands(2006),
 ];
 
 static DSP115_INPUTS: [InputChannel; 8] = [
-    InputChannel {
-        mute: None,
-        gain: None,
-        polarity: None,
-        peq: &DSP115_INPUT_PEQS[0],
-        fir: None,
-    },
-    InputChannel {
-        mute: None,
-        gain: None,
-        polarity: None,
-        peq: &DSP115_INPUT_PEQS[1],
-        fir: None,
-    },
-    InputChannel {
-        mute: None,
-        gain: None,
-        polarity: None,
-        peq: &DSP115_INPUT_PEQS[2],
-        fir: None,
-    },
-    InputChannel {
-        mute: None,
-        gain: None,
-        polarity: None,
-        peq: &DSP115_INPUT_PEQS[3],
-        fir: None,
-    },
-    InputChannel {
-        mute: None,
-        gain: None,
-        polarity: None,
-        peq: &DSP115_INPUT_PEQS[4],
-        fir: None,
-    },
-    InputChannel {
-        mute: None,
-        gain: None,
-        polarity: None,
-        peq: &DSP115_INPUT_PEQS[5],
-        fir: None,
-    },
-    InputChannel {
-        mute: None,
-        gain: None,
-        polarity: None,
-        peq: &DSP115_INPUT_PEQS[6],
-        fir: None,
-    },
-    InputChannel {
-        mute: None,
-        gain: None,
-        polarity: None,
-        peq: &DSP115_INPUT_PEQS[7],
-        fir: None,
-    },
+    dsp113_input(0, &DSP115_INPUT_PEQS[0]),
+    dsp113_input(1, &DSP115_INPUT_PEQS[1]),
+    dsp113_input(2, &DSP115_INPUT_PEQS[2]),
+    dsp113_input(3, &DSP115_INPUT_PEQS[3]),
+    dsp113_input(4, &DSP115_INPUT_PEQS[4]),
+    dsp113_input(5, &DSP115_INPUT_PEQS[5]),
+    dsp113_input(6, &DSP115_INPUT_PEQS[6]),
+    dsp113_input(7, &DSP115_INPUT_PEQS[7]),
 ];
 
 pub static DSP_115: DspTable = DspTable {
     inputs: &DSP115_INPUTS,
     outputs: &DSP113_OUTPUTS, // Same output addresses as DSP 113
-    routing: RoutingMatrix {
-        status_base: 592,
-        gain_base: 656,
-        polarity_base: Some(720),
-        rows: 8,
-        cols: 8,
-    },
+    routing: DSP113_BASS_MATRIX,
+    output_mixer: Some(DSP113_OUTPUT_MIXER),
     meters: &DSP113_METERS,
-    dirac: None, // DSP 115 replaced Dirac with input PEQ
-    bass_management: Some(&DSP113_BASS_MGMT),
     // Flex HT / HTx new FW @ 48 kHz: 0 .. 30 ms step 0.02.
     delay_range: DelayRange {
         min_ms: 0.0,
         max_ms: 30.0,
         step_ms: 0.02,
     },
-    // `<params addr="0" size="8224">` — larger than 113 because 115 adds a
-    // standalone input-PEQ block before Dirac. Dirac block follows at 8224.
-    param_memory_size: 8224,
-    cmd_version: 3,
-    // HT family has no documented convert path in `115/info.xml`.
-    intermediate_dsp_id: None,
 };
 
 // ========================================================================
@@ -1067,10 +972,10 @@ pub static DSP_115: DspTable = DspTable {
 // ========================================================================
 
 static LEGACY_MSHARC_IN_PEQ: [[PeqBand; 10]; 4] = [
-    peq_bands_10(16592),
-    peq_bands_10(16642),
-    peq_bands_10(16692),
-    peq_bands_10(16742),
+    peq_bands(16592),
+    peq_bands(16642),
+    peq_bands(16692),
+    peq_bands(16742),
 ];
 
 static LEGACY_MSHARC_INPUTS: [InputChannel; 4] = [
@@ -1105,14 +1010,14 @@ static LEGACY_MSHARC_INPUTS: [InputChannel; 4] = [
 ];
 
 static LEGACY_MSHARC_OUT_PEQ: [[PeqBand; 10]; 8] = [
-    peq_bands_10(16792),
-    peq_bands_10(16842),
-    peq_bands_10(16892),
-    peq_bands_10(16942),
-    peq_bands_10(16992),
-    peq_bands_10(17042),
-    peq_bands_10(17092),
-    peq_bands_10(17142),
+    peq_bands(16792),
+    peq_bands(16842),
+    peq_bands(16892),
+    peq_bands(16942),
+    peq_bands(16992),
+    peq_bands(17042),
+    peq_bands(17092),
+    peq_bands(17142),
 ];
 
 static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
@@ -1120,7 +1025,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 4,
         gain: 72,
         delay: Some(160),
-        polarity: Some(193),
+        polarity: Some(192),
         peq: &LEGACY_MSHARC_OUT_PEQ[0],
         fir: Some(FirFilter {
             index: 0,
@@ -1129,7 +1034,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 201,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: &[group(17192), group(17212)],
         compressor: Some(Compressor {
             bypass: 60,
             threshold: 112,
@@ -1144,7 +1049,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 5,
         gain: 73,
         delay: Some(161),
-        polarity: Some(194),
+        polarity: Some(193),
         peq: &LEGACY_MSHARC_OUT_PEQ[1],
         fir: Some(FirFilter {
             index: 1,
@@ -1153,7 +1058,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 2250,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: &[group(17232), group(17252)],
         compressor: Some(Compressor {
             bypass: 61,
             threshold: 118,
@@ -1168,7 +1073,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 6,
         gain: 74,
         delay: Some(162),
-        polarity: Some(195),
+        polarity: Some(194),
         peq: &LEGACY_MSHARC_OUT_PEQ[2],
         fir: Some(FirFilter {
             index: 2,
@@ -1177,7 +1082,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 4299,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: &[group(17272), group(17292)],
         compressor: Some(Compressor {
             bypass: 62,
             threshold: 124,
@@ -1192,7 +1097,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 7,
         gain: 75,
         delay: Some(163),
-        polarity: Some(196),
+        polarity: Some(195),
         peq: &LEGACY_MSHARC_OUT_PEQ[3],
         fir: Some(FirFilter {
             index: 3,
@@ -1201,7 +1106,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 6348,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: &[group(17312), group(17332)],
         compressor: Some(Compressor {
             bypass: 63,
             threshold: 130,
@@ -1216,7 +1121,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 8,
         gain: 76,
         delay: Some(164),
-        polarity: Some(197),
+        polarity: Some(196),
         peq: &LEGACY_MSHARC_OUT_PEQ[4],
         fir: Some(FirFilter {
             index: 4,
@@ -1225,7 +1130,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 8397,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: &[group(17352), group(17372)],
         compressor: Some(Compressor {
             bypass: 64,
             threshold: 136,
@@ -1240,7 +1145,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 9,
         gain: 77,
         delay: Some(165),
-        polarity: Some(198),
+        polarity: Some(197),
         peq: &LEGACY_MSHARC_OUT_PEQ[5],
         fir: Some(FirFilter {
             index: 5,
@@ -1249,7 +1154,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 10446,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: &[group(17392), group(17412)],
         compressor: Some(Compressor {
             bypass: 65,
             threshold: 142,
@@ -1264,7 +1169,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 10,
         gain: 78,
         delay: Some(166),
-        polarity: Some(199),
+        polarity: Some(198),
         peq: &LEGACY_MSHARC_OUT_PEQ[6],
         fir: Some(FirFilter {
             index: 6,
@@ -1273,7 +1178,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 12495,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: &[group(17432), group(17452)],
         compressor: Some(Compressor {
             bypass: 66,
             threshold: 148,
@@ -1288,7 +1193,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
         mute: 11,
         gain: 79,
         delay: Some(167),
-        polarity: None,
+        polarity: Some(199),
         peq: &LEGACY_MSHARC_OUT_PEQ[7],
         fir: Some(FirFilter {
             index: 7,
@@ -1297,7 +1202,7 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
             data_start: 14544,
             max_taps: 2048,
         }),
-        crossover: None,
+        crossover: &[group(17472), group(17492)],
         compressor: Some(Compressor {
             bypass: 67,
             threshold: 154,
@@ -1311,36 +1216,23 @@ static LEGACY_MSHARC_OUTPUTS: [OutputChannel; 8] = [
 ];
 
 static LEGACY_MSHARC_METERS: Meters = Meters {
-    input: &[],
-    output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
+    input: &[184, 185, 186, 187],
+    output: &[176, 177, 178, 179, 180, 181, 182, 183],
 };
 
 pub static LEGACY_MSHARC_4X8: DspTable = DspTable {
     inputs: &LEGACY_MSHARC_INPUTS,
     outputs: &LEGACY_MSHARC_OUTPUTS,
-    routing: RoutingMatrix {
+    routing: RoutingMatrix::Mixer {
         status_base: 12,
         gain_base: 80,
         polarity_base: None,
-        rows: 4,
-        cols: 8,
+        inputs: 4,
+        outputs: 8,
     },
     meters: &LEGACY_MSHARC_METERS,
-    dirac: None,
-    bass_management: None,
+    output_mixer: None,
     delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
 };
 
 static LEGACY_DDRC88BM_INPUTS: [InputChannel; 8] = [
@@ -1403,18 +1295,23 @@ static LEGACY_DDRC88BM_INPUTS: [InputChannel; 8] = [
 ];
 
 static LEGACY_DDRC88BM_OUT_PEQ: [[PeqBand; 10]; 8] = [
-    peq_bands_10(486),
-    peq_bands_10(590),
-    peq_bands_10(694),
-    peq_bands_10(798),
-    peq_bands_10(902),
-    peq_bands_10(1006),
-    peq_bands_10(1110),
-    peq_bands_10(1214),
+    peq_bands(486),
+    peq_bands(590),
+    peq_bands(694),
+    peq_bands(798),
+    peq_bands(902),
+    peq_bands(1006),
+    peq_bands(1110),
+    peq_bands(1214),
 ];
 
+/// The bass management of the DDRC-88BM has filters of 24 dB per octave.
+const fn bass_group(addr: u16) -> CrossoverGroup {
+    CrossoverGroup { addr, filters: 2 }
+}
+
 macro_rules! legacy_ddrc88bm_output {
-    ($base:expr, $peq:expr, $lpf:expr, $hpf:expr) => {
+    ($base:expr, $peq:expr, $lpf:expr, $hpf:expr, $bass:expr) => {
         OutputChannel {
             mute: $base,
             gain: $base + 2,
@@ -1422,10 +1319,12 @@ macro_rules! legacy_ddrc88bm_output {
             polarity: Some($base + 13),
             peq: $peq,
             fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $lpf,
-                hpf_addr: $hpf,
-            }),
+            crossover: &[
+                group($lpf),
+                group($hpf),
+                bass_group($bass),
+                bass_group($bass + 10),
+            ],
             compressor: Some(Compressor {
                 bypass: $base + 1,
                 threshold: $base + 3,
@@ -1440,88 +1339,51 @@ macro_rules! legacy_ddrc88bm_output {
 }
 
 static LEGACY_DDRC88BM_OUTPUTS: [OutputChannel; 8] = [
-    legacy_ddrc88bm_output!(472, &LEGACY_DDRC88BM_OUT_PEQ[0], 536, 556),
-    legacy_ddrc88bm_output!(576, &LEGACY_DDRC88BM_OUT_PEQ[1], 640, 660),
-    legacy_ddrc88bm_output!(680, &LEGACY_DDRC88BM_OUT_PEQ[2], 744, 764),
-    legacy_ddrc88bm_output!(784, &LEGACY_DDRC88BM_OUT_PEQ[3], 848, 868),
-    legacy_ddrc88bm_output!(888, &LEGACY_DDRC88BM_OUT_PEQ[4], 952, 972),
-    legacy_ddrc88bm_output!(992, &LEGACY_DDRC88BM_OUT_PEQ[5], 1056, 1076),
-    legacy_ddrc88bm_output!(1096, &LEGACY_DDRC88BM_OUT_PEQ[6], 1160, 1180),
-    legacy_ddrc88bm_output!(1200, &LEGACY_DDRC88BM_OUT_PEQ[7], 1264, 1284),
+    legacy_ddrc88bm_output!(472, &LEGACY_DDRC88BM_OUT_PEQ[0], 536, 556, 160),
+    legacy_ddrc88bm_output!(576, &LEGACY_DDRC88BM_OUT_PEQ[1], 640, 660, 180),
+    legacy_ddrc88bm_output!(680, &LEGACY_DDRC88BM_OUT_PEQ[2], 744, 764, 200),
+    legacy_ddrc88bm_output!(784, &LEGACY_DDRC88BM_OUT_PEQ[3], 848, 868, 220),
+    legacy_ddrc88bm_output!(888, &LEGACY_DDRC88BM_OUT_PEQ[4], 952, 972, 240),
+    legacy_ddrc88bm_output!(992, &LEGACY_DDRC88BM_OUT_PEQ[5], 1056, 1076, 260),
+    legacy_ddrc88bm_output!(1096, &LEGACY_DDRC88BM_OUT_PEQ[6], 1160, 1180, 280),
+    legacy_ddrc88bm_output!(1200, &LEGACY_DDRC88BM_OUT_PEQ[7], 1264, 1284, 300),
 ];
-
-static LEGACY_DDRC88BM_BM_BPF: [(u16, u16); 8] = [
-    (160, 170),
-    (180, 190),
-    (200, 210),
-    (220, 230),
-    (240, 250),
-    (260, 270),
-    (280, 290),
-    (300, 310),
-];
-
-static LEGACY_DDRC88BM_BASS_MGMT: BassManagement = BassManagement {
-    global_lpf_addr: 160,
-    global_hpf_addr: 170,
-    gain_status_base: 0,
-    gain_base: 8,
-    per_channel_bpf: &LEGACY_DDRC88BM_BM_BPF,
-    // Legacy DDRC-88BM doesn't expose a published BM_Mixer matrix in the
-    // SigmaDSP `config.xml`; populate with zeros so the field exists but
-    // dimension queries return an empty matrix and clients won't try to
-    // address cells. Future legacy XML reconciliation can fill this in.
-    bm_routing: BmMatrixMixer {
-        rows: 0,
-        cols: 0,
-        status_base: 0,
-        gain_base: 0,
-        polarity_base: 0,
-    },
-};
 
 static LEGACY_DDRC88BM_METERS: Meters = Meters {
     input: &[448, 449, 450, 451, 452, 453, 454, 455],
     output: &[464, 465, 466, 467, 468, 469, 470, 471],
-    compressor: &[456, 457, 458, 459, 460, 461, 462, 463],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_DDRC_88BM: DspTable = DspTable {
     inputs: &LEGACY_DDRC88BM_INPUTS,
     outputs: &LEGACY_DDRC88BM_OUTPUTS,
-    routing: RoutingMatrix {
+    routing: RoutingMatrix::Mixer {
         status_base: 16,
         gain_base: 88,
         polarity_base: None,
-        rows: 8,
-        cols: 8,
+        inputs: 9,
+        outputs: 8,
     },
+    output_mixer: Some(RoutingMatrix::Mixer {
+        status_base: 320,
+        gain_base: 384,
+        polarity_base: None,
+        inputs: 8,
+        outputs: 8,
+    }),
     meters: &LEGACY_DDRC88BM_METERS,
-    dirac: None,
-    bass_management: Some(&LEGACY_DDRC88BM_BASS_MGMT),
     delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
 };
 
 static LEGACY_CDSP_8X12_INPUT_PEQ: [[PeqBand; 10]; 8] = [
-    peq_bands_10(324),
-    peq_bands_10(378),
-    peq_bands_10(432),
-    peq_bands_10(486),
-    peq_bands_10(540),
-    peq_bands_10(594),
-    peq_bands_10(648),
-    peq_bands_10(702),
+    peq_bands(324),
+    peq_bands(378),
+    peq_bands(432),
+    peq_bands(486),
+    peq_bands(540),
+    peq_bands(594),
+    peq_bands(648),
+    peq_bands(702),
 ];
 
 static LEGACY_CDSP_8X12_INPUTS: [InputChannel; 8] = [
@@ -1584,18 +1446,18 @@ static LEGACY_CDSP_8X12_INPUTS: [InputChannel; 8] = [
 ];
 
 static LEGACY_CDSP_8X12_OUT_PEQ: [[PeqBand; 10]; 12] = [
-    peq_bands_10(765),
-    peq_bands_10(868),
-    peq_bands_10(971),
-    peq_bands_10(1074),
-    peq_bands_10(1177),
-    peq_bands_10(1280),
-    peq_bands_10(1383),
-    peq_bands_10(1486),
-    peq_bands_10(1589),
-    peq_bands_10(1692),
-    peq_bands_10(1795),
-    peq_bands_10(1898),
+    peq_bands(765),
+    peq_bands(868),
+    peq_bands(971),
+    peq_bands(1074),
+    peq_bands(1177),
+    peq_bands(1280),
+    peq_bands(1383),
+    peq_bands(1486),
+    peq_bands(1589),
+    peq_bands(1692),
+    peq_bands(1795),
+    peq_bands(1898),
 ];
 
 macro_rules! legacy_cdsp_8x12_output {
@@ -1607,10 +1469,7 @@ macro_rules! legacy_cdsp_8x12_output {
             polarity: Some($base + 12),
             peq: $peq,
             fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $lpf,
-                hpf_addr: $hpf,
-            }),
+            crossover: &[group($lpf), group($hpf)],
             compressor: Some(Compressor {
                 bypass: $base + 1,
                 threshold: $base + 3,
@@ -1642,34 +1501,25 @@ static LEGACY_CDSP_8X12_OUTPUTS: [OutputChannel; 12] = [
 static LEGACY_CDSP_8X12_METERS: Meters = Meters {
     input: &[288, 289, 290, 291, 292, 293, 294, 295],
     output: &[308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319],
-    compressor: &[296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_CDSP_8X12_V2: DspTable = DspTable {
     inputs: &LEGACY_CDSP_8X12_INPUTS,
     outputs: &LEGACY_CDSP_8X12_OUTPUTS,
-    routing: RoutingMatrix {
+    routing: RoutingMatrix::Mixer {
         status_base: 0,
         gain_base: 96,
         polarity_base: Some(192),
-        rows: 8,
-        cols: 12,
+        inputs: 8,
+        outputs: 12,
     },
     meters: &LEGACY_CDSP_8X12_METERS,
-    dirac: None,
-    bass_management: None,
-    delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
+    output_mixer: None,
+    delay_range: DelayRange {
+        min_ms: 0.0,
+        max_ms: 25.0,
+        step_ms: 0.01,
+    },
 };
 
 // ========================================================================
@@ -1677,16 +1527,16 @@ pub static LEGACY_CDSP_8X12_V2: DspTable = DspTable {
 // ========================================================================
 
 static LEGACY_10X10HD_INPUT_PEQ: [[PeqBand; 6]; 10] = [
-    peq_bands_6(81),
-    peq_bands_6(111),
-    peq_bands_6(141),
-    peq_bands_6(171),
-    peq_bands_6(201),
-    peq_bands_6(231),
-    peq_bands_6(261),
-    peq_bands_6(291),
-    peq_bands_6(321),
-    peq_bands_6(351),
+    peq_bands(81),
+    peq_bands(111),
+    peq_bands(141),
+    peq_bands(171),
+    peq_bands(201),
+    peq_bands(231),
+    peq_bands(261),
+    peq_bands(291),
+    peq_bands(321),
+    peq_bands(351),
 ];
 
 static LEGACY_10X10HD_INPUTS: [InputChannel; 10] = [
@@ -1763,88 +1613,79 @@ static LEGACY_10X10HD_INPUTS: [InputChannel; 10] = [
 ];
 
 static LEGACY_10X10HD_OUT_PEQ: [[PeqBand; 6]; 10] = [
-    peq_bands_6(1134),
-    peq_bands_6(894),
-    peq_bands_6(924),
-    peq_bands_6(1164),
-    peq_bands_6(954),
-    peq_bands_6(984),
-    peq_bands_6(1014),
-    peq_bands_6(1044),
-    peq_bands_6(1074),
-    peq_bands_6(1104),
+    peq_bands_10x10hd_output(1134),
+    peq_bands_10x10hd_output(894),
+    peq_bands_10x10hd_output(924),
+    peq_bands_10x10hd_output(1164),
+    peq_bands_10x10hd_output(954),
+    peq_bands_10x10hd_output(984),
+    peq_bands_10x10hd_output(1014),
+    peq_bands_10x10hd_output(1044),
+    peq_bands_10x10hd_output(1074),
+    peq_bands_10x10hd_output(1104),
 ];
 
 macro_rules! legacy_10x10hd_output {
-    ($mute:expr, $gain:expr, $polarity:expr, $peq:expr, $lpf:expr, $hpf:expr) => {
+    ($mute:expr, $gain:expr, $delay:expr, $polarity:expr, $peq:expr, $lpf:expr, $hpf:expr) => {
         OutputChannel {
             mute: $mute,
             gain: $gain,
-            delay: None,
+            delay: Some($delay),
             polarity: Some($polarity),
             peq: $peq,
             fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $lpf,
-                hpf_addr: $hpf,
-            }),
+            crossover: &[group($lpf), group($hpf)],
             compressor: None,
         }
     };
 }
 
 static LEGACY_10X10HD_OUTPUTS: [OutputChannel; 10] = [
-    legacy_10x10hd_output!(1214, 1224, 1204, &LEGACY_10X10HD_OUT_PEQ[0], 494, 514),
-    legacy_10x10hd_output!(1215, 1225, 1212, &LEGACY_10X10HD_OUT_PEQ[1], 534, 554),
-    legacy_10x10hd_output!(1216, 1233, 1213, &LEGACY_10X10HD_OUT_PEQ[2], 574, 594),
-    legacy_10x10hd_output!(1223, 1226, 1211, &LEGACY_10X10HD_OUT_PEQ[3], 614, 634),
-    legacy_10x10hd_output!(1217, 1227, 1210, &LEGACY_10X10HD_OUT_PEQ[4], 654, 674),
-    legacy_10x10hd_output!(1218, 1228, 1209, &LEGACY_10X10HD_OUT_PEQ[5], 694, 714),
-    legacy_10x10hd_output!(1219, 1229, 1208, &LEGACY_10X10HD_OUT_PEQ[6], 734, 754),
-    legacy_10x10hd_output!(1220, 1230, 1207, &LEGACY_10X10HD_OUT_PEQ[7], 774, 794),
-    legacy_10x10hd_output!(1221, 1231, 1206, &LEGACY_10X10HD_OUT_PEQ[8], 814, 834),
-    legacy_10x10hd_output!(1222, 1232, 1205, &LEGACY_10X10HD_OUT_PEQ[9], 854, 874),
+    legacy_10x10hd_output!(1214, 1224, 1194, 1204, &LEGACY_10X10HD_OUT_PEQ[0], 494, 514),
+    legacy_10x10hd_output!(1215, 1225, 1203, 1212, &LEGACY_10X10HD_OUT_PEQ[1], 534, 554),
+    legacy_10x10hd_output!(1216, 1233, 1195, 1213, &LEGACY_10X10HD_OUT_PEQ[2], 574, 594),
+    legacy_10x10hd_output!(1223, 1226, 1196, 1211, &LEGACY_10X10HD_OUT_PEQ[3], 614, 634),
+    legacy_10x10hd_output!(1217, 1227, 1197, 1210, &LEGACY_10X10HD_OUT_PEQ[4], 654, 674),
+    legacy_10x10hd_output!(1218, 1228, 1198, 1209, &LEGACY_10X10HD_OUT_PEQ[5], 694, 714),
+    legacy_10x10hd_output!(1219, 1229, 1199, 1208, &LEGACY_10X10HD_OUT_PEQ[6], 734, 754),
+    legacy_10x10hd_output!(1220, 1230, 1200, 1207, &LEGACY_10X10HD_OUT_PEQ[7], 774, 794),
+    legacy_10x10hd_output!(1221, 1231, 1201, 1206, &LEGACY_10X10HD_OUT_PEQ[8], 814, 834),
+    legacy_10x10hd_output!(1222, 1232, 1202, 1205, &LEGACY_10X10HD_OUT_PEQ[9], 854, 874),
+];
+
+static LEGACY_10X10HD_ROUTES: [&[u16]; 10] = [
+    &[465, 399, 422, 439, 444, 434, 433, 421, 387, 410],
+    &[412, 419, 426, 392, 404, 471, 388, 420, 443, 451],
+    &[467, 394, 436, 456, 440, 393, 390, 435, 405, 450],
+    &[477, 391, 483, 468, 424, 445, 402, 411, 407, 425],
+    &[429, 455, 395, 474, 437, 397, 430, 389, 428, 469],
+    &[448, 401, 432, 423, 415, 400, 431, 384, 427, 396],
+    &[482, 459, 416, 408, 413, 462, 442, 457, 473, 463],
+    &[470, 454, 414, 452, 403, 472, 475, 386, 398, 481],
+    &[406, 417, 446, 461, 460, 458, 441, 418, 409, 385],
+    &[438, 464, 449, 453, 480, 466, 476, 447, 478, 479],
 ];
 
 static LEGACY_10X10HD_METERS: Meters = Meters {
     input: &[],
     output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_10X10HD: DspTable = DspTable {
     inputs: &LEGACY_10X10HD_INPUTS,
     outputs: &LEGACY_10X10HD_OUTPUTS,
-    routing: RoutingMatrix {
-        status_base: 0,
-        gain_base: 0,
-        polarity_base: None,
-        rows: 0,
-        cols: 0,
-    },
+    routing: RoutingMatrix::Switches(&LEGACY_10X10HD_ROUTES),
     meters: &LEGACY_10X10HD_METERS,
-    dirac: None,
-    bass_management: None,
-    delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
+    output_mixer: None,
+    delay_range: DelayRange {
+        min_ms: 0.0,
+        max_ms: 8.0,
+        step_ms: 0.02,
+    },
 };
 
-static LEGACY_4X10HD_INPUT_PEQ: [[PeqBand; 5]; 4] = [
-    peq_bands_5(134),
-    peq_bands_5(109),
-    peq_bands_5(59),
-    peq_bands_5(84),
-];
+static LEGACY_4X10HD_INPUT_PEQ: [[PeqBand; 5]; 4] =
+    [peq_bands(134), peq_bands(109), peq_bands(59), peq_bands(84)];
 
 static LEGACY_4X10HD_INPUTS: [InputChannel; 4] = [
     InputChannel {
@@ -1877,84 +1718,25 @@ static LEGACY_4X10HD_INPUTS: [InputChannel; 4] = [
     },
 ];
 
-static LEGACY_4X10HD_OUT_PEQ: [[PeqBand; 5]; 10] = [
-    peq_bands_5(809),
-    peq_bands_5(609),
-    peq_bands_5(634),
-    peq_bands_5(834),
-    peq_bands_5(659),
-    peq_bands_5(684),
-    peq_bands_5(709),
-    peq_bands_5(734),
-    peq_bands_5(759),
-    peq_bands_5(784),
-];
-
-macro_rules! legacy_4x10hd_output {
-    ($mute:expr, $gain:expr, $polarity:expr, $peq:expr, $lpf:expr, $hpf:expr) => {
-        OutputChannel {
-            mute: $mute,
-            gain: $gain,
-            delay: None,
-            polarity: Some($polarity),
-            peq: $peq,
-            fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $lpf,
-                hpf_addr: $hpf,
-            }),
-            compressor: None,
-        }
-    };
-}
-
-static LEGACY_4X10HD_OUTPUTS: [OutputChannel; 10] = [
-    legacy_4x10hd_output!(879, 896, 869, &LEGACY_4X10HD_OUT_PEQ[0], 569, 589),
-    legacy_4x10hd_output!(880, 895, 877, &LEGACY_4X10HD_OUT_PEQ[1], 529, 549),
-    legacy_4x10hd_output!(881, 894, 878, &LEGACY_4X10HD_OUT_PEQ[2], 209, 229),
-    legacy_4x10hd_output!(888, 889, 876, &LEGACY_4X10HD_OUT_PEQ[3], 489, 509),
-    legacy_4x10hd_output!(882, 890, 875, &LEGACY_4X10HD_OUT_PEQ[4], 249, 269),
-    legacy_4x10hd_output!(883, 891, 874, &LEGACY_4X10HD_OUT_PEQ[5], 289, 309),
-    legacy_4x10hd_output!(884, 892, 873, &LEGACY_4X10HD_OUT_PEQ[6], 329, 349),
-    legacy_4x10hd_output!(885, 893, 872, &LEGACY_4X10HD_OUT_PEQ[7], 369, 389),
-    legacy_4x10hd_output!(870, 886, 867, &LEGACY_4X10HD_OUT_PEQ[8], 409, 429),
-    legacy_4x10hd_output!(871, 887, 868, &LEGACY_4X10HD_OUT_PEQ[9], 449, 469),
-];
-
 static LEGACY_4X10HD_METERS: Meters = Meters {
     input: &[],
     output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_4X10HD: DspTable = DspTable {
     inputs: &LEGACY_4X10HD_INPUTS,
-    outputs: &LEGACY_4X10HD_OUTPUTS,
-    routing: RoutingMatrix {
-        status_base: 0,
-        gain_base: 0,
-        polarity_base: None,
-        rows: 0,
-        cols: 0,
-    },
+    outputs: &LEGACY_NANODIGI_OUTPUTS,
+    routing: RoutingMatrix::Switches(&LEGACY_NANODIGI_ROUTES),
     meters: &LEGACY_4X10HD_METERS,
-    dirac: None,
-    bass_management: None,
-    delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
+    output_mixer: None,
+    delay_range: DelayRange {
+        min_ms: 0.0,
+        max_ms: 9.0,
+        step_ms: 0.01,
+    },
 };
 
-static LEGACY_M2X4_INPUT_PEQ: [[PeqBand; 6]; 2] = [peq_bands_6(12), peq_bands_6(42)];
+static LEGACY_M2X4_INPUT_PEQ: [[PeqBand; 6]; 2] = [peq_bands(12), peq_bands(42)];
 
 static LEGACY_M2X4_INPUTS: [InputChannel; 2] = [
     InputChannel {
@@ -1974,10 +1756,10 @@ static LEGACY_M2X4_INPUTS: [InputChannel; 2] = [
 ];
 
 static LEGACY_M2X4_OUT_PEQ: [[PeqBand; 6]; 4] = [
-    peq_bands_6(322),
-    peq_bands_6(232),
-    peq_bands_6(292),
-    peq_bands_6(262),
+    peq_bands(322),
+    peq_bands(232),
+    peq_bands(292),
+    peq_bands(262),
 ];
 
 macro_rules! legacy_m2x4_output {
@@ -1989,10 +1771,7 @@ macro_rules! legacy_m2x4_output {
             polarity: Some($polarity),
             peq: $peq,
             fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $lpf,
-                hpf_addr: $hpf,
-            }),
+            crossover: &[group($lpf), group($hpf)],
             compressor: None,
         }
     };
@@ -2008,42 +1787,19 @@ static LEGACY_M2X4_OUTPUTS: [OutputChannel; 4] = [
 static LEGACY_M2X4_METERS: Meters = Meters {
     input: &[],
     output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_M2X4: DspTable = DspTable {
     inputs: &LEGACY_M2X4_INPUTS,
     outputs: &LEGACY_M2X4_OUTPUTS,
-    routing: RoutingMatrix {
-        status_base: 0,
-        gain_base: 0,
-        polarity_base: None,
-        rows: 0,
-        cols: 0,
-    },
+    routing: RoutingMatrix::Switches(&[]),
     meters: &LEGACY_M2X4_METERS,
-    dirac: None,
-    bass_management: None,
+    output_mixer: None,
     delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
 };
 
-static LEGACY_NANODIGI_INPUT_PEQ: [[PeqBand; 5]; 4] = [
-    peq_bands_5(134),
-    peq_bands_5(109),
-    peq_bands_5(59),
-    peq_bands_5(84),
-];
+static LEGACY_NANODIGI_INPUT_PEQ: [[PeqBand; 5]; 4] =
+    [peq_bands(134), peq_bands(109), peq_bands(59), peq_bands(84)];
 
 static LEGACY_NANODIGI_INPUTS: [InputChannel; 4] = [
     InputChannel {
@@ -2077,16 +1833,16 @@ static LEGACY_NANODIGI_INPUTS: [InputChannel; 4] = [
 ];
 
 static LEGACY_NANODIGI_OUT_PEQ: [[PeqBand; 5]; 10] = [
-    peq_bands_5(809),
-    peq_bands_5(609),
-    peq_bands_5(634),
-    peq_bands_5(834),
-    peq_bands_5(659),
-    peq_bands_5(684),
-    peq_bands_5(709),
-    peq_bands_5(734),
-    peq_bands_5(759),
-    peq_bands_5(784),
+    peq_bands(809),
+    peq_bands(609),
+    peq_bands(634),
+    peq_bands(834),
+    peq_bands(659),
+    peq_bands(684),
+    peq_bands(709),
+    peq_bands(734),
+    peq_bands(759),
+    peq_bands(784),
 ];
 
 macro_rules! legacy_nanodigi_output {
@@ -2098,10 +1854,7 @@ macro_rules! legacy_nanodigi_output {
             polarity: Some($polarity),
             peq: $peq,
             fir: None,
-            crossover: Some(Crossover {
-                lpf_addr: $lpf,
-                hpf_addr: $hpf,
-            }),
+            crossover: &[group($lpf), group($hpf)],
             compressor: None,
         }
     };
@@ -2184,89 +1937,61 @@ static LEGACY_NANODIGI_OUTPUTS: [OutputChannel; 10] = [
     legacy_nanodigi_output!(871, 887, None, 868, &LEGACY_NANODIGI_OUT_PEQ[9], 449, 469),
 ];
 
+static LEGACY_NANODIGI_ROUTES: [&[u16]; 10] = [
+    &[159, 160, 161, 162],
+    &[163, 164, 165, 166],
+    &[167, 168, 169, 170],
+    &[171, 172, 173, 174],
+    &[175, 176, 177, 178],
+    &[179, 180, 181, 182],
+    &[183, 184, 185, 186],
+    &[187, 188, 189, 190],
+    &[191, 192, 193, 194],
+    &[195, 196, 197, 198],
+];
+
 static LEGACY_NANODIGI_METERS: Meters = Meters {
     input: &[],
     output: &[],
-    compressor: &[],
-    dirac_in: &[],
-    dirac_out: &[],
 };
 
 pub static LEGACY_NANODIGI_2X8: DspTable = DspTable {
     inputs: &LEGACY_NANODIGI_INPUTS,
     outputs: &LEGACY_NANODIGI_OUTPUTS,
-    routing: RoutingMatrix {
-        status_base: 0,
-        gain_base: 0,
-        polarity_base: None,
-        rows: 0,
-        cols: 0,
-    },
+    routing: RoutingMatrix::Switches(&LEGACY_NANODIGI_ROUTES),
     meters: &LEGACY_NANODIGI_METERS,
-    dirac: None,
-    bass_management: None,
-    delay_range: DelayRange::fallback(),
-    // Legacy SigmaDSP families don't come from the modern Device Console XML
-    // corpus; we don't have an authoritative param_memory_size for them yet.
-    // 0 means "unknown — do not use for bounds checking".
-    param_memory_size: 0,
-    // Legacy families predate the modern `<CMD_VERSION>` tagging in
-    // Official app `info.xml` metadata. 0 = unknown.
-    cmd_version: 0,
-    // No documented firmware convert paths for legacy families.
-    intermediate_dsp_id: None,
+    output_mixer: None,
+    delay_range: DelayRange {
+        min_ms: 0.0,
+        max_ms: 9.0,
+        step_ms: 0.02,
+    },
 };
 
 // ========================================================================
-// Helper: generate 10 PEQ bands with stride 5
+// PEQ bands
 // ========================================================================
 
-const fn peq_bands_10(base: u16) -> [PeqBand; 10] {
-    [
-        PeqBand::new(base),
-        PeqBand::new(base + 5),
-        PeqBand::new(base + 10),
-        PeqBand::new(base + 15),
-        PeqBand::new(base + 20),
-        PeqBand::new(base + 25),
-        PeqBand::new(base + 30),
-        PeqBand::new(base + 35),
-        PeqBand::new(base + 40),
-        PeqBand::new(base + 45),
-    ]
+/// The PEQ bands that start at `first`, numbered as in minidsp-rs. It counts
+/// from the end, so its band 0 is the one Device Console shows last.
+const fn peq_bands<const N: usize>(first: u16) -> [PeqBand; N] {
+    let mut bands = [PeqBand::new(first); N];
+    let mut index = 0;
+    while index < N {
+        bands[N - 1 - index] = PeqBand::new(first + 5 * index as u16);
+        index += 1;
+    }
+    bands
 }
 
-const fn peq_bands_6(base: u16) -> [PeqBand; 6] {
-    [
-        PeqBand::new(base),
-        PeqBand::new(base + 5),
-        PeqBand::new(base + 10),
-        PeqBand::new(base + 15),
-        PeqBand::new(base + 20),
-        PeqBand::new(base + 25),
-    ]
-}
+/// The frequency Device Console shows for each of ten bands after a reset.
+pub const DEFAULT_PEQ_FREQS_HZ: [u32; 10] = [10240, 5120, 2560, 1280, 640, 320, 160, 80, 40, 20];
 
-const fn peq_bands_5(base: u16) -> [PeqBand; 5] {
-    [
-        PeqBand::new(base),
-        PeqBand::new(base + 5),
-        PeqBand::new(base + 10),
-        PeqBand::new(base + 15),
-        PeqBand::new(base + 20),
-    ]
-}
-
-/// Default PEQ band frequencies in Hz used by the official app for a fresh
-/// 10-band PEQ chain. Doubling schedule from 20 Hz. A client reset-to-defaults
-/// should seed every band at these frequencies with Q=0.7, boost=0, type=PK,
-/// matching what `protocol/assets/audio_firmware/{family}/DSP_default_parameters.xml`
-/// encodes in every `<filter name="PEQ_*_*">` default block.
-pub const DEFAULT_PEQ_FREQS_HZ: [u32; 10] = [20, 40, 80, 160, 320, 640, 1280, 2560, 5120, 10240];
-
-/// Official ten-band frequency labels used after a PEQ reset.
-pub fn default_peq_frequencies() -> &'static [u32; 10] {
-    &DEFAULT_PEQ_FREQS_HZ
+/// minidsp-rs leaves out the sixth band of a 10x10 HD's outputs.
+const fn peq_bands_10x10hd_output(first: u16) -> [PeqBand; 6] {
+    let [fifth, fourth, third, second, first_band] = peq_bands(first);
+    let sixth = PeqBand::new(first + 25);
+    [fifth, fourth, third, second, first_band, sixth]
 }
 
 #[cfg(test)]
@@ -2291,28 +2016,15 @@ mod tests {
     }
 
     #[test]
-    fn delay_range_contains_is_strict() {
-        let range = DelayRange {
-            min_ms: 0.0,
-            max_ms: 30.0,
-            step_ms: 0.02,
-        };
-        assert!(range.contains(0.0));
-        assert!(range.contains(15.0));
-        assert!(range.contains(30.0));
-        assert!(!range.contains(-0.1));
-        assert!(!range.contains(30.01));
-        assert!(!range.contains(f32::NAN));
-        assert!(!range.contains(f32::INFINITY));
-    }
-
-    #[test]
     fn modern_families_match_xml_derived_delay_ranges() {
         // DSP100 2x4 HD / Flex @ 96 kHz: 0..80 ms step 0.01 per
         // protocol/assets/audio_firmware/100/DSP_default_parameters.xml
         // `<range>` attrs.
         assert_eq!(DSP_100.delay_range.max_ms, 80.0);
         assert_eq!(DSP_100.delay_range.step_ms, 0.01);
+        // DSP99, the same devices @ 48 kHz: 0..160 ms step 0.01.
+        assert_eq!(DSP_99.delay_range.max_ms, 160.0);
+        assert_eq!(DSP_99.delay_range.step_ms, 0.01);
         // DSP101 DDRC-24 / Flex DL @ 48 kHz: 0..30 ms step 0.02.
         assert_eq!(DSP_101.delay_range.max_ms, 30.0);
         assert_eq!(DSP_101.delay_range.step_ms, 0.02);
@@ -2333,195 +2045,9 @@ mod tests {
 
         // All modern families have a zero minimum.
         for table in [
-            &DSP_100, &DSP_101, &DSP_105, &DSP_110, &DSP_111, &DSP_113, &DSP_115,
+            &DSP_99, &DSP_100, &DSP_101, &DSP_105, &DSP_110, &DSP_111, &DSP_113, &DSP_115,
         ] {
             assert_eq!(table.delay_range.min_ms, 0.0);
-        }
-    }
-
-    #[test]
-    fn modern_families_have_xml_derived_param_memory_size() {
-        // `<params addr="0" size="N">` from each family's default params XML.
-        assert_eq!(DSP_100.param_memory_size, 34960);
-        assert_eq!(DSP_101.param_memory_size, 1792);
-        assert_eq!(DSP_105.param_memory_size, 1792);
-        assert_eq!(DSP_110.param_memory_size, 20392);
-        assert_eq!(DSP_111.param_memory_size, 3568);
-        assert_eq!(DSP_113.param_memory_size, 6624);
-        assert_eq!(DSP_115.param_memory_size, 8224);
-
-        // For families whose Rust table carries a `DiracBlock`, the block
-        // must start immediately at `param_memory_size` — the XML always
-        // encodes it as `<dirac addr="{param_size}">`. DSP_115 intentionally
-        // sets `dirac: None` (runtime Dirac licensing can't be inferred from
-        // XML for the new HT firmware, see RE-NOTES §"Important 115 Caution")
-        // so it's excluded. If we ever repopulate DiracBlock from a fresher
-        // corpus, this test catches address drift.
-        for table in [&DSP_101, &DSP_105, &DSP_111, &DSP_113] {
-            let dirac = table
-                .dirac
-                .expect("Dirac-capable family must carry a DiracBlock");
-            assert_eq!(
-                u32::from(dirac.base_addr),
-                table.param_memory_size,
-                "Dirac block should start at params end for family"
-            );
-        }
-    }
-
-    #[test]
-    fn modern_families_declare_cmd_version_3() {
-        for table in [
-            &DSP_100, &DSP_101, &DSP_105, &DSP_110, &DSP_111, &DSP_113, &DSP_115,
-        ] {
-            assert_eq!(
-                table.cmd_version, 3,
-                "all modern SHARC families should be CMD_VERSION 3"
-            );
-        }
-    }
-
-    #[test]
-    fn convert_path_families_carry_intermediate_dsp_id() {
-        // 2x4 HD <-> DDRC-24 path.
-        assert_eq!(DSP_100.intermediate_dsp_id, Some(201));
-        assert_eq!(DSP_101.intermediate_dsp_id, Some(200));
-        // Flex Eight <-> Flex Eight DL path.
-        assert_eq!(DSP_110.intermediate_dsp_id, Some(211));
-        assert_eq!(DSP_111.intermediate_dsp_id, Some(210));
-        // SHD / HT families have no published convert path.
-        assert_eq!(DSP_105.intermediate_dsp_id, None);
-        assert_eq!(DSP_113.intermediate_dsp_id, None);
-        assert_eq!(DSP_115.intermediate_dsp_id, None);
-    }
-
-    #[test]
-    fn default_peq_freqs_schedule_doubles_from_20hz() {
-        assert_eq!(DEFAULT_PEQ_FREQS_HZ.len(), 10);
-        assert_eq!(DEFAULT_PEQ_FREQS_HZ[0], 20);
-        assert_eq!(DEFAULT_PEQ_FREQS_HZ[9], 10240);
-        // Every band is 2x the previous.
-        for window in DEFAULT_PEQ_FREQS_HZ.windows(2) {
-            assert_eq!(window[1], window[0] * 2);
-        }
-    }
-
-    #[test]
-    fn ht_bm_routing_matches_xml_addresses() {
-        // Verified against `protocol/assets/audio_firmware/113/` and `115/`
-        // `DSP_default_parameters.xml`. Both share the identical
-        // BM_Mixer layout (113 lines 159..271, 115 lines 809..1024).
-        let bm = DSP_113
-            .bass_management
-            .expect("DSP 113 has bass management")
-            .bm_routing;
-        assert_eq!(bm.rows, 9, "9 rows including LFE virtual row");
-        assert_eq!(bm.cols, 8, "8 output columns");
-        assert_eq!(bm.cell_count(), 72);
-
-        // Row 0 (XML: BM_Mixer_1_*) status starts at idx 56.
-        assert_eq!(bm.status_addr(0, 0), Some(56));
-        assert_eq!(bm.status_addr(0, 7), Some(63));
-        // Row 8 (XML: BM_Mixer_9_*, the LFE row) status starts at idx 120.
-        assert_eq!(bm.status_addr(8, 0), Some(120));
-        assert_eq!(bm.status_addr(8, 7), Some(127));
-
-        // Gain region starts immediately after status — idx 128.
-        assert_eq!(bm.gain_addr(0, 0), Some(128));
-        assert_eq!(bm.gain_addr(8, 7), Some(199));
-
-        // Polarity region starts after gain — idx 200.
-        assert_eq!(bm.polarity_addr(0, 0), Some(200));
-        assert_eq!(bm.polarity_addr(8, 7), Some(271));
-
-        // Out-of-range queries return None instead of computing junk addrs.
-        assert_eq!(bm.status_addr(9, 0), None);
-        assert_eq!(bm.status_addr(0, 8), None);
-        assert_eq!(bm.gain_addr(15, 0), None);
-
-        // The LFE virtual row is the last one.
-        assert!(bm.is_lfe_row(8));
-        assert!(!bm.is_lfe_row(0));
-        assert!(!bm.is_lfe_row(7));
-
-        // 115 must use the same matrix layout as 113 (verified empirically;
-        // assert here so a future address-table edit catches the divergence).
-        let bm115 = DSP_115
-            .bass_management
-            .expect("DSP 115 has bass management")
-            .bm_routing;
-        assert_eq!(bm115.rows, bm.rows);
-        assert_eq!(bm115.cols, bm.cols);
-        assert_eq!(bm115.status_base, bm.status_base);
-        assert_eq!(bm115.gain_base, bm.gain_base);
-        assert_eq!(bm115.polarity_base, bm.polarity_base);
-    }
-
-    #[test]
-    fn bm_matrix_addresses_are_contiguous_and_lfe_row_marked() {
-        let bm = DSP_113
-            .bass_management
-            .expect("DSP 113 has bass management")
-            .bm_routing;
-        // 9 × 8 layout including the LFE virtual row at index 8.
-        assert_eq!(bm.rows, 9);
-        assert_eq!(bm.cols, 8);
-        assert_eq!(bm.cell_count(), 72);
-        assert!(bm.is_lfe_row(8));
-        assert!(!bm.is_lfe_row(0));
-        // First cell of each region matches the documented base addresses
-        // (status @ 56, gain @ 128, polarity @ 200).
-        assert_eq!(bm.status_addr(0, 0), Some(56));
-        assert_eq!(bm.gain_addr(0, 0), Some(128));
-        assert_eq!(bm.polarity_addr(0, 0), Some(200));
-        // Last LFE cell sits at the end of each region.
-        assert_eq!(bm.status_addr(8, 7), Some(56 + 71));
-        assert_eq!(bm.gain_addr(8, 7), Some(128 + 71));
-        assert_eq!(bm.polarity_addr(8, 7), Some(200 + 71));
-        // Out-of-range row / col returns None.
-        assert_eq!(bm.status_addr(9, 0), None);
-        assert_eq!(bm.gain_addr(0, 8), None);
-        assert_eq!(bm.polarity_addr(9, 8), None);
-    }
-
-    #[test]
-    fn only_ht_families_expose_bass_management() {
-        // HT firmware variants are the only modern families that populate
-        // the bass-management block. Everything else returns None.
-        assert!(DSP_113.bass_management.is_some());
-        assert!(DSP_115.bass_management.is_some());
-        for (name, table) in [
-            ("DSP_100", &DSP_100),
-            ("DSP_101", &DSP_101),
-            ("DSP_105", &DSP_105),
-            ("DSP_110", &DSP_110),
-            ("DSP_111", &DSP_111),
-        ] {
-            assert!(
-                table.bass_management.is_none(),
-                "{name} should not expose bass management"
-            );
-        }
-    }
-
-    #[test]
-    fn legacy_families_use_conservative_fallback_range() {
-        // Legacy SigmaDSP-derived tables don't have XML-derived ranges; they
-        // fall back to the tight 0..30 ms step 0.02 envelope which is the
-        // tightest modern family profile.
-        let fb = DelayRange::fallback();
-        for table in [
-            &LEGACY_MSHARC_4X8,
-            &LEGACY_DDRC_88BM,
-            &LEGACY_CDSP_8X12_V2,
-            &LEGACY_10X10HD,
-            &LEGACY_4X10HD,
-            &LEGACY_M2X4,
-            &LEGACY_NANODIGI_2X8,
-        ] {
-            assert_eq!(table.delay_range.min_ms, fb.min_ms);
-            assert_eq!(table.delay_range.max_ms, fb.max_ms);
-            assert_eq!(table.delay_range.step_ms, fb.step_ms);
         }
     }
 }

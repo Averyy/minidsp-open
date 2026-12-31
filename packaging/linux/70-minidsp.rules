@@ -1,0 +1,4 @@
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2752", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="2752", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="04d8", ATTRS{idProduct}=="003f", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="04d8", ATTR{idProduct}=="003f", TAG+="uaccess"

@@ -3,52 +3,71 @@
 //! Wraps the USB HID bus and protocol crate into a device-level API.
 //! All methods are blocking and thread-safe (via Arc<UsbHidBus>).
 
+use crate::known_presets::{self, KnownPreset};
+use crate::operation::{Operation, OperationLock};
+use crate::restores::{self, Restore};
 use crate::usb_hid::{UsbHidBus, UsbHidError};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use log::{debug, info, warn};
-use minidsp_protocol::commands::{self, HardwareId, Response};
-use minidsp_protocol::default_preset::{default_preset_image_for_dsp, DefaultPresetImage};
+use minidsp_protocol::biquad;
+use minidsp_protocol::commands::{self, HardwareId, PresetChange, Response};
+use minidsp_protocol::device::dsp::{BmMixer, FirFilter, Route, RoutingMatrix};
 use minidsp_protocol::device::probe;
 use minidsp_protocol::device::DeviceProfile;
 use minidsp_protocol::dialect::{Dialect, ValueFormat};
 use minidsp_protocol::eeprom;
+use minidsp_protocol::harmful;
+use minidsp_protocol::programs::BridgeProgram;
+use minidsp_protocol::reading::{self, Answers, Kind, Memory, Reading, Setting};
 use minidsp_protocol::shadow::{
-    build_peq_shadow, coefficient_span_contains, parse_raw_bypass_filter,
-    parse_raw_linked_selector_write, parse_raw_selector_write, parse_raw_write_biquad,
-    sanitize_shadow_preferred_scalar, PeqShadow,
+    build_peq_shadow, raw_changes, restore_saved, PeqShadow, RawChange,
+};
+use minidsp_protocol::snapshot::{
+    default_presets, is_reset_token, CachedPeqShadow, PresetShadowState,
 };
 use minidsp_protocol::source::Source;
 use minidsp_protocol::status::*;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::Mutex;
+use minidsp_protocol::whole_presets::STANDS_STILL;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CachedPeqShadow {
-    pub(crate) coeffs: [f32; 5],
-    pub(crate) bypass: bool,
+mod reset;
+mod stored;
+
+pub(crate) use reset::unfinished;
+
+#[derive(Debug, Clone)]
+struct SavedPeqState {
+    preset: u8,
+    bands: Vec<(u16, bool)>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PresetShadowState {
-    pub(crate) peq: HashMap<u16, CachedPeqShadow>,
-    pub(crate) selector: HashMap<u16, u16>,
-    pub(crate) scalar: HashMap<u16, u32>,
-    #[serde(default, skip_serializing, skip_deserializing)]
-    pub(crate) fir_blocks: HashMap<u16, Vec<f32>>,
+static MEASUREMENTS: Mutex<BTreeMap<u32, SavedPeqState>> = Mutex::new(BTreeMap::new());
+
+/// Units whose stored measurement was read since the start. After that,
+/// `MEASUREMENTS` is newer than the stored copy.
+static MEASUREMENTS_LOADED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+static SAVING_PRESETS: Mutex<()> = Mutex::new(());
+
+pub(crate) fn wait_for_running_saves() {
+    drop(lock(&SAVING_PRESETS));
+    restores::wait_for_running_save();
 }
 
-/// Snapshot of all PEQ bands captured when entering measurement mode.
-///
-/// The entries are `(addr, coefficients, bypass)` tuples for every PEQ band
-/// on inputs and outputs — the same shape as the desktop daemon's
-/// `minidsp::client::SavedPeqState` so ezBEQ / Home Assistant clients get
-/// identical JSON from either target. See
-/// `minidsp/src/client.rs::SavedPeqState` for the upstream definition.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct SavedPeqState {
-    pub bands: Vec<(u16, [f32; 5], bool)>,
+#[derive(Default)]
+struct PresetRecords {
+    renewed: HashSet<u8>,
+    /// Presets that were stored as incomplete, usually because a write got lost
+    /// with the last connection.
+    in_doubt: HashSet<u8>,
+    /// Presets that have changed since they were stored on the board. On a MiniDSP
+    /// whose presets can be read: since that was done.
+    unsaved: BTreeSet<u8>,
+    save_at: Option<Instant>,
 }
 
 /// Device state — holds the USB bus, device profile, and identification info.
@@ -61,7 +80,8 @@ pub struct DeviceState {
     hw_id: HardwareId,
     dsp_version: u8,
     serial: u32,
-    operation_lock: Mutex<()>,
+    operation_lock: OperationLock,
+    nvs: OnceLock<EspDefaultNvsPartition>,
     peq_shadow: Mutex<HashMap<u16, PeqShadow>>,
     // Seeded/NVS identities carry no evidence of a successful per-field write.
     known_peq_coeff: Mutex<HashSet<u16>>,
@@ -71,248 +91,91 @@ pub struct DeviceState {
     known_scalar: Mutex<HashSet<u16>>,
     known_selector: Mutex<HashSet<u16>>,
     fir_shadow: Mutex<HashMap<u16, Vec<f32>>>,
+    /// The saved values of settings that were only changed for now.
+    temporary: Mutex<HashMap<u16, Option<u32>>>,
+    preset_switch: Mutex<()>,
+    status_order: Mutex<()>,
+    status_read_at: Mutex<Instant>,
+    last_status: Mutex<Option<eeprom::MasterStatusRaw>>,
+    raw_command_at: Mutex<Instant>,
+    seen_preset_reloads: AtomicU32,
+    status_reloads: AtomicU32,
+    records: Mutex<PresetRecords>,
     preset_shadows: Mutex<HashMap<u8, PresetShadowState>>,
+    stored_presets: Mutex<stored::StoredPresets>,
     active_preset: Mutex<Option<u8>>,
+    /// Until then the MiniDSP may play on what it had loaded before.
+    loading_until: Mutex<Option<Instant>>,
     trusted_snapshot_presets: Mutex<HashSet<u8>>,
-    invalidated_snapshot_presets: Mutex<HashSet<u8>>,
-    /// Measurement-mode snapshot — `Some` while PEQ bypass is in effect,
-    /// `None` once the client has explicitly restored state.
-    saved_peq: Mutex<Option<SavedPeqState>>,
+    unanswered_parameter: AtomicBool,
 }
 
 /// Timeout for slow commands that write to flash (preset copy, set_config).
 const SLOW_COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
-/// FIR load end can legitimately take longer than normal flash-style commands.
-const FIR_LOAD_END_TIMEOUT: Duration = Duration::from_secs(60);
-const GAIN_VERIFY_TOLERANCE_DB: f32 = 0.2;
-const FLASH_BLOCK_PRESET_VALUES: u8 = 0x01;
-const FLASH_BLOCK_PRESET_BYPASS: u8 = 0x02;
-const RECOVERY_MODIFICATION_TOKEN: [u8; 4] = [0xFE, 0xEF, 0x8F, 0xCF];
+const SAVE_DELAY: Duration = Duration::from_secs(2);
+const SAVE_RETRY_DELAY: Duration = Duration::from_secs(60);
+const MASTER_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+const PARAMETER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const RAW_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const SILENT_METER_DB: f32 = -140.0;
+const IDLE_STATUS_INTERVAL: Duration = Duration::from_secs(1);
+const RAW_COMMAND_QUIET: Duration = Duration::from_secs(2);
+const IDENTITY_ATTEMPTS: u32 = 5;
+const IDENTITY_RETRY_DELAY: Duration = Duration::from_millis(200);
 
-fn raw_bridge_timeout_for_payload(payload: &[u8]) -> Duration {
-    match payload.first().copied() {
-        Some(
-            commands::CMD_COPY_PRESET
-            | commands::CMD_RESET
-            | commands::CMD_ENTER_BOOTLOADER
-            | commands::CMD_WRITE_FLASH_BLOCK
-            | commands::CMD_FINISH_FLASH_BLOCK,
-        ) => SLOW_COMMAND_TIMEOUT,
-        _ => Duration::from_secs(5),
+/// The MiniDSP sometimes answers a read with an error for a moment.
+fn read_patiently<T>(mut read: impl FnMut() -> Result<T, UsbHidError>) -> Result<T, UsbHidError> {
+    const RETRIES: usize = 5;
+    const RETRY_DELAY: Duration = Duration::from_millis(100);
+    for _ in 0..RETRIES {
+        match read() {
+            Err(UsbHidError::Protocol(_)) => std::thread::sleep(RETRY_DELAY),
+            done => return done,
+        }
     }
+    read()
 }
 
-fn build_preset_values_block(params: &[u8]) -> Vec<u8> {
-    let total_len = params.len() + 7;
-    let size = (total_len as u32).to_be_bytes();
-    let mut block = vec![
-        (size[1] & 0xF0) | 0x04,
-        size[2],
-        size[3],
-        0x13,
-        0x0F,
-        0x00,
-        0x00,
-    ];
-    block.extend_from_slice(params);
-    block
+fn read_identity<T>(
+    bus: &UsbHidBus,
+    request: &[u8],
+    timeout: Duration,
+    epoch: u32,
+    what: &str,
+    parse: impl Fn(Response) -> Option<T>,
+) -> Result<T, UsbHidError> {
+    for attempt in 0..IDENTITY_ATTEMPTS {
+        if attempt > 0 {
+            crate::auth::responsive_sleep(IDENTITY_RETRY_DELAY);
+        }
+        let resp = bus.command_with_timeout_at_epoch(request, timeout, epoch)?;
+        let parsed = commands::parse_response_for_request(request, &resp, &Dialect::NEW);
+        if let Some(value) = parse(parsed) {
+            return Ok(value);
+        }
+        debug!("{what}: unusable reply {resp:02x?}");
+    }
+    warn!("USB: the device did not report its {what}; not attaching to it");
+    Err(UsbHidError::Protocol(format!(
+        "the device did not report its {what}"
+    )))
 }
 
-fn build_preset_bypass_block(bypass: &[u8]) -> Vec<u8> {
-    let total_len = bypass.len() + 3;
-    let size = (total_len as u32).to_be_bytes();
-    let mut block = vec![0x05, size[2], size[3]];
-    block.extend_from_slice(bypass);
-    block
+fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn default_bypass_map(image: &DefaultPresetImage) -> HashMap<u16, bool> {
-    let mut map = HashMap::new();
-    for chunk in image.bypass.chunks_exact(3) {
-        map.insert(
-            u16::from_be_bytes([chunk[1], chunk[2]]),
-            chunk[0] & 0x80 != 0,
-        );
-    }
-    map
+fn accept(refusal: Option<&str>) -> Result<(), UsbHidError> {
+    refusal.map_or(Ok(()), |reason| Err(UsbHidError::Protocol(reason.into())))
 }
 
-fn default_param_word(image: &DefaultPresetImage, addr: u16) -> Option<u32> {
-    let offset = addr as usize * 4;
-    let bytes: [u8; 4] = image.params.get(offset..offset + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn default_param_coeffs(image: &DefaultPresetImage, addr: u16) -> Option<[f32; 5]> {
-    let mut coeffs = [0.0; 5];
-    for (idx, coeff) in coeffs.iter_mut().enumerate() {
-        *coeff = f32::from_bits(default_param_word(image, addr + idx as u16)?);
+pub(crate) fn require_finite(values: &[f32], what: &str) -> Result<(), UsbHidError> {
+    match values.iter().find(|value| !value.is_finite()) {
+        None => Ok(()),
+        Some(value) => Err(UsbHidError::Protocol(format!(
+            "{what} must be a finite number, not {value}"
+        ))),
     }
-    Some(coeffs)
-}
-
-pub(crate) fn default_preset_shadow(
-    profile: &DeviceProfile,
-    image: &DefaultPresetImage,
-) -> PresetShadowState {
-    let mut snapshot = PresetShadowState::default();
-    let bypass = default_bypass_map(image);
-    let Some(table) = profile.dsp_table else {
-        return snapshot;
-    };
-
-    for input in table.inputs {
-        if let Some(mute) = input.mute {
-            if let Some(value) = default_param_word(image, mute) {
-                snapshot.selector.insert(mute, value as u16);
-            }
-        }
-        if let Some(gain) = input.gain {
-            if let Some(value) = default_param_word(image, gain) {
-                snapshot.scalar.insert(gain, value);
-            }
-        }
-        if let Some(polarity) = input.polarity {
-            if let Some(value) = default_param_word(image, polarity) {
-                snapshot.selector.insert(polarity, value as u16);
-            }
-        }
-        for band in input.peq {
-            if let Some(coeffs) = default_param_coeffs(image, band.addr) {
-                snapshot.peq.insert(
-                    band.addr,
-                    CachedPeqShadow {
-                        coeffs,
-                        bypass: bypass.get(&band.addr).copied().unwrap_or(false),
-                    },
-                );
-            }
-        }
-        if let Some(fir) = input.fir {
-            if let Some(value) = default_param_word(image, fir.taps_count) {
-                snapshot.selector.insert(fir.taps_count, value as u16);
-            }
-        }
-    }
-
-    for output in table.outputs {
-        if let Some(value) = default_param_word(image, output.mute) {
-            snapshot.selector.insert(output.mute, value as u16);
-        }
-        if let Some(value) = default_param_word(image, output.gain) {
-            snapshot.scalar.insert(output.gain, value);
-        }
-        if let Some(delay) = output.delay {
-            if let Some(value) = default_param_word(image, delay) {
-                snapshot.scalar.insert(delay, value);
-            }
-        }
-        if let Some(polarity) = output.polarity {
-            if let Some(value) = default_param_word(image, polarity) {
-                snapshot.selector.insert(polarity, value as u16);
-            }
-        }
-        for band in output.peq {
-            if let Some(coeffs) = default_param_coeffs(image, band.addr) {
-                snapshot.peq.insert(
-                    band.addr,
-                    CachedPeqShadow {
-                        coeffs,
-                        bypass: bypass.get(&band.addr).copied().unwrap_or(false),
-                    },
-                );
-            }
-        }
-        if let Some(fir) = output.fir {
-            if let Some(value) = default_param_word(image, fir.bypass) {
-                snapshot.selector.insert(fir.bypass, value as u16);
-            }
-            if let Some(value) = default_param_word(image, fir.taps_count) {
-                snapshot.selector.insert(fir.taps_count, value as u16);
-            }
-            if let Some(block) = default_fir_block(image, &snapshot, fir) {
-                snapshot
-                    .fir_blocks
-                    .insert(block.data_start, block.coefficients);
-            }
-        }
-        if let Some(crossover) = output.crossover {
-            for base in [crossover.lpf_addr, crossover.hpf_addr] {
-                for idx in 0..4u16 {
-                    let addr = base + idx * 5;
-                    if let Some(coeffs) = default_param_coeffs(image, addr) {
-                        snapshot.peq.insert(
-                            addr,
-                            CachedPeqShadow {
-                                coeffs,
-                                bypass: bypass.get(&addr).copied().unwrap_or(false),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        if let Some(comp) = output.compressor {
-            if let Some(value) = default_param_word(image, comp.bypass) {
-                snapshot.selector.insert(comp.bypass, value as u16);
-            }
-            for addr in [
-                comp.threshold,
-                comp.gain,
-                comp.ratio,
-                comp.knee,
-                comp.attack,
-                comp.release,
-            ] {
-                if let Some(value) = default_param_word(image, addr) {
-                    snapshot.scalar.insert(addr, value);
-                }
-            }
-        }
-    }
-
-    let routing_span = table.routing.rows as u16 * table.routing.cols as u16;
-    for offset in 0..routing_span {
-        let status_addr = table.routing.status_base + offset;
-        if let Some(value) = default_param_word(image, status_addr) {
-            snapshot.selector.insert(status_addr, value as u16);
-        }
-        let gain_addr = table.routing.gain_base + offset;
-        if let Some(value) = default_param_word(image, gain_addr) {
-            snapshot.scalar.insert(gain_addr, value);
-        }
-        if let Some(polarity_base) = table.routing.polarity_base {
-            let polarity_addr = polarity_base + offset;
-            if let Some(value) = default_param_word(image, polarity_addr) {
-                snapshot.selector.insert(polarity_addr, value as u16);
-            }
-        }
-    }
-
-    snapshot
-}
-
-fn default_fir_block(
-    image: &DefaultPresetImage,
-    shadow: &PresetShadowState,
-    fir: minidsp_protocol::device::dsp::FirFilter,
-) -> Option<crate::snapshot::SnapshotFirBlock> {
-    let taps = shadow.selector.get(&fir.taps_count).copied().unwrap_or(0) as usize;
-    if taps == 0 {
-        return None;
-    }
-
-    let mut coefficients = Vec::with_capacity(taps);
-    for offset in 0..taps {
-        coefficients.push(f32::from_bits(default_param_word(
-            image,
-            fir.data_start + offset as u16,
-        )?));
-    }
-    Some(crate::snapshot::SnapshotFirBlock {
-        data_start: fir.data_start,
-        coefficients,
-    })
 }
 
 fn random_token_bytes() -> Result<[u8; 4], UsbHidError> {
@@ -329,23 +192,21 @@ fn random_token_bytes() -> Result<[u8; 4], UsbHidError> {
 }
 
 impl DeviceState {
-    const BM_NUM_CHANNELS: u8 = 8;
-
     pub(crate) fn assert_connection_current(&self) -> Result<(), UsbHidError> {
         if self.bus.connection_epoch() != self.connection_epoch || !self.bus.is_connected() {
-            self.invalidate_config_readback_knowledge();
-            self.invalidate_snapshot_trust(None);
             return Err(UsbHidError::Disconnected);
         }
         Ok(())
     }
 
+    /// Differs for each time a MiniDSP was connected.
+    pub(crate) fn connection_epoch(&self) -> u32 {
+        self.connection_epoch
+    }
+
     pub(crate) fn snapshot_token(&self) -> Result<String, UsbHidError> {
         self.assert_connection_current()?;
-        let generation = *self
-            .snapshot_generation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let generation = *lock(&self.snapshot_generation);
         Ok(format!(
             "{}:{:08x}:{generation:016x}",
             self.snapshot_session, self.connection_epoch
@@ -353,10 +214,7 @@ impl DeviceState {
     }
 
     pub(crate) fn invalidate_snapshot_context(&self) {
-        let mut generation = self
-            .snapshot_generation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut generation = lock(&self.snapshot_generation);
         *generation = generation
             .checked_add(1)
             .expect("snapshot generation exhausted");
@@ -378,7 +236,27 @@ impl DeviceState {
     fn command(&self, payload: &[u8]) -> Result<Vec<u8>, UsbHidError> {
         self.assert_connection_current()?;
         let result = self.bus.command_at_epoch(payload, self.connection_epoch);
-        self.assert_connection_current()?;
+        self.finished(payload, result)
+    }
+
+    /// The bus is reset after an unanswered command, which still is a timeout
+    /// and no lost device.
+    fn finished(
+        &self,
+        payload: &[u8],
+        result: Result<Vec<u8>, UsbHidError>,
+    ) -> Result<Vec<u8>, UsbHidError> {
+        self.sync_device_reloads();
+        if !matches!(result, Err(UsbHidError::Timeout)) {
+            self.assert_connection_current()?;
+        }
+        if let Ok(answer @ [commands::RESP_ERROR | commands::RESP_FAILED, ..]) = result.as_deref() {
+            let answer = commands::parse_response_for_request(payload, answer, self.dialect());
+            debug!("{payload:02x?}: {answer}");
+            if commands::says_processor_stopped(payload, &answer) {
+                unfinished().note_doubt();
+            }
+        }
         result
     }
 
@@ -388,19 +266,89 @@ impl DeviceState {
         timeout: Duration,
     ) -> Result<Vec<u8>, UsbHidError> {
         self.assert_connection_current()?;
-        let result =
-            self.bus
-                .command_with_timeout_at_epoch(payload, timeout, self.connection_epoch);
-        self.assert_connection_current()?;
-        result
+        let epoch = self.connection_epoch;
+        let result = (self.bus).command_with_timeout_at_epoch(payload, timeout, epoch);
+        self.finished(payload, result)
     }
 
-    fn expect_write_ok_with_timeout(
+    fn command_keeping_session(
+        &self,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, UsbHidError> {
+        self.assert_connection_current()?;
+        let epoch = self.connection_epoch;
+        let result = (self.bus).command_keeping_session_at_epoch(payload, timeout, epoch);
+        self.finished(payload, result)
+    }
+
+    fn sync_device_reloads(&self) {
+        let reloads = self.bus.preset_reloads();
+        if self.seen_preset_reloads.swap(reloads, Ordering::SeqCst) != reloads {
+            self.invalidate_snapshot_context();
+            self.forget_temporary();
+            self.invalidate_config_readback_knowledge();
+        }
+    }
+
+    pub(crate) fn hold_preset(&self) -> MutexGuard<'_, ()> {
+        lock(&self.preset_switch)
+    }
+
+    /// Record a scalar or switch the device acknowledged. One that isn't
+    /// `saved` only counts until the device loads its preset again.
+    fn note_word(&self, addr: u16, raw: u32, saved: bool) {
+        let previous = if self.is_scalar(addr) {
+            lock(&self.known_scalar).insert(addr);
+            lock(&self.scalar_shadow).insert(addr, raw)
+        } else {
+            lock(&self.known_selector).insert(addr);
+            let previous = lock(&self.selector_shadow).insert(addr, raw as u16);
+            previous.map(u32::from)
+        };
+        let mut temporary = lock(&self.temporary);
+        if saved {
+            temporary.remove(&addr);
+        } else {
+            temporary.entry(addr).or_insert(previous);
+        }
+    }
+
+    fn note_coefficients(&self, addr: u16, coeffs: [f32; 5]) {
+        if let Some(filter) = lock(&self.peq_shadow).get_mut(&addr) {
+            filter.coeffs = coeffs;
+            lock(&self.known_peq_coeff).insert(addr);
+        }
+    }
+
+    fn note_filter_bypass(&self, addr: u16, bypass: bool) {
+        if let Some(filter) = lock(&self.peq_shadow).get_mut(&addr) {
+            filter.bypass = bypass;
+            lock(&self.known_peq_bypass).insert(addr);
+        }
+    }
+
+    /// A reload, restart or preset switch brings the saved values back.
+    fn forget_temporary(&self) {
+        let temporary = std::mem::take(&mut *lock(&self.temporary));
+        restore_saved(
+            &temporary,
+            self.profile.dsp_table,
+            &mut lock(&self.scalar_shadow),
+            &mut lock(&self.selector_shadow),
+        );
+        for known in [&self.known_scalar, &self.known_selector] {
+            lock(known).retain(|addr| !temporary.contains_key(addr));
+        }
+    }
+
+    pub(crate) fn expect_write_ok_with_timeout(
         &self,
         payload: &[u8],
         timeout: Duration,
         context: &str,
     ) -> Result<(), UsbHidError> {
+        self.prepare_preset_change(payload, None)?;
         let field_write = self.invalidate_before_state_transition(payload);
         let result = self
             .command_with_timeout(payload, timeout)
@@ -408,7 +356,8 @@ impl DeviceState {
         self.after_write_attempt(field_write, result)
     }
 
-    fn expect_write_ok(&self, payload: &[u8], context: &str) -> Result<(), UsbHidError> {
+    pub(crate) fn expect_write_ok(&self, payload: &[u8], context: &str) -> Result<(), UsbHidError> {
+        self.prepare_preset_change(payload, None)?;
         let field_write = self.invalidate_before_state_transition(payload);
         let result = self
             .command(payload)
@@ -417,14 +366,16 @@ impl DeviceState {
     }
 
     fn expect_ack(&self, payload: &[u8], resp: &[u8], context: &str) -> Result<(), UsbHidError> {
+        self.check_ack(payload, resp, context)?;
+        self.adopt_written_tokens(payload);
+        unfinished().note_taken(payload);
+        Ok(())
+    }
+
+    fn check_ack(&self, payload: &[u8], resp: &[u8], context: &str) -> Result<(), UsbHidError> {
         match commands::parse_response_for_request(payload, resp, self.dialect()) {
             Response::Ack | Response::PresetComplete | Response::ResetComplete => Ok(()),
-            Response::Error(data) => Err(UsbHidError::Protocol(format!(
-                "{context}: device error {data:02x?}"
-            ))),
-            other => Err(UsbHidError::Protocol(format!(
-                "{context}: unexpected response {other:?}"
-            ))),
+            other => Err(UsbHidError::Protocol(format!("{context}: {other}"))),
         }
     }
 
@@ -441,68 +392,199 @@ impl DeviceState {
         result
     }
 
-    fn revoke_active_snapshot_trust(&self) {
-        self.invalidate_snapshot_trust(
-            *self.active_preset.lock().unwrap_or_else(|e| e.into_inner()),
-        );
-    }
-
-    fn expect_write_ok_slow(&self, payload: &[u8], context: &str) -> Result<(), UsbHidError> {
-        self.expect_write_ok_with_timeout(payload, SLOW_COMMAND_TIMEOUT, context)
-    }
-
-    fn send_reboot_command(&self, payload: &[u8], context: &str) -> Result<(), UsbHidError> {
-        const SEND_TIMEOUT: Duration = Duration::from_secs(2);
-
-        self.invalidate_before_state_transition(payload);
-        match self.command_with_timeout(payload, SEND_TIMEOUT) {
-            Ok(resp) => {
-                match commands::parse_response_for_request(payload, &resp, self.dialect()) {
-                    Response::Ack | Response::ResetComplete => Ok(()),
-                    Response::Error(data) => Err(UsbHidError::Protocol(format!(
-                        "{context}: device error {data:02x?}"
-                    ))),
-                    other => Err(UsbHidError::Protocol(format!(
-                        "{context}: unexpected response {other:?}"
-                    ))),
-                }
-            }
-            Err(UsbHidError::Timeout)
-            | Err(UsbHidError::Disconnected)
-            | Err(UsbHidError::Transfer(_)) => {
-                debug!(
-                    "{context}: device dropped transport during reboot, waiting for physical USB disconnect"
-                );
-                Ok(())
-            }
-            Err(err) => Err(err),
+    /// A request that lost its connection has written everything again. That
+    /// settles the write that was in doubt, so presets known before are known
+    /// again, unless something happened to them on this connection.
+    pub(crate) fn settle_lost_write(&self, known_before: &HashSet<u8>) {
+        let in_doubt = std::mem::take(&mut self.records().in_doubt);
+        for &slot in in_doubt.intersection(known_before) {
+            self.mark_snapshot_trusted(slot);
+            self.note_unsaved(slot);
         }
     }
 
-    pub fn probe_with_timeout(bus: Arc<UsbHidBus>, timeout: Duration) -> Result<Self, UsbHidError> {
+    pub(crate) fn trusted_presets(&self) -> HashSet<u8> {
+        lock(&self.trusted_snapshot_presets).clone()
+    }
+
+    fn revoke_active_snapshot_trust(&self) {
+        self.invalidate_snapshot_trust(*lock(&self.active_preset));
+    }
+
+    fn records(&self) -> MutexGuard<'_, PresetRecords> {
+        lock(&self.records)
+    }
+
+    fn note_unsaved(&self, slot: u8) {
+        let mut records = self.records();
+        records.unsaved.insert(slot);
+        records.save_at = Some(Instant::now() + SAVE_DELAY);
+    }
+
+    /// For before the MiniDSP gets `payload`, from a `program` on a bridge or from
+    /// this board itself. The tokens of a copy are the business of `begin_copy` and
+    /// `end_copy`, and those of a preset that is written as a whole the business of
+    /// `begin_block_for` and `note_taken`.
+    fn prepare_preset_change(
+        &self,
+        payload: &[u8],
+        program: Option<&mut BridgeProgram>,
+    ) -> Result<(), UsbHidError> {
+        if commands::touches_tokens(payload) {
+            self.records().renewed.clear();
+        }
+        let program_id = program.as_ref().map(|program| program.id());
+        let keeps_tokens = program.is_some_and(|program| program.keeps_tokens(payload));
+        let Some(change) = commands::preset_change(payload, self.dialect()) else {
+            if payload.first() == Some(&commands::CMD_WRITE_DSP) {
+                self.refuse_while_stopped()?;
+            }
+            return Ok(());
+        };
+        let renews = self.profile.has_tokens() && !keeps_tokens;
+        let active = match self.last_known_preset() {
+            Some(preset)
+                if self.status_reloads.load(Ordering::SeqCst) == self.bus.preset_reloads() =>
+            {
+                preset
+            }
+            _ => self.get_master_status()?.preset,
+        };
+        if renews {
+            self.read_unknown_tokens();
+        }
+        let is_writing = program_id.is_some_and(|id| unfinished().is_writing(id, active));
+        if change == PresetChange::Values && !is_writing {
+            self.refuse_unless_whole(active)?;
+        }
+        let renews = renews && matches!(change, PresetChange::Values | PresetChange::All);
+        for slot in (0..self.profile.presets).filter(|&slot| change.affects(slot, active)) {
+            self.note_unsaved(slot);
+            if renews && self.needs_new_token(slot, change) {
+                self.write_new_token(slot)?;
+            }
+            if change != PresetChange::Values {
+                self.forget_preset(slot);
+            }
+            if matches!(change, PresetChange::Active | PresetChange::Copies) {
+                self.note_replaced(slot, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// A device that shows its presets is asked and not remembered.
+    fn needs_new_token(&self, slot: u8, change: PresetChange) -> bool {
+        if self.records().renewed.contains(&slot) {
+            return false;
+        }
+        let is_remembered = !self.has_read_stored_presets() && self.is_trusted(slot);
+        change != PresetChange::Values || is_remembered || self.was_reset(slot)
+    }
+
+    /// A device that refuses new tokens can still be changed.
+    pub(crate) fn write_new_token(&self, slot: u8) -> Result<(), UsbHidError> {
+        if !self.profile.has_tokens() {
+            return Ok(());
+        }
+        match self.write_tokens_from(slot, &[random_token_bytes()?]) {
+            Err(UsbHidError::Protocol(err)) => {
+                warn!("preset {slot} keeps its old modification token: {err}");
+                self.invalidate_snapshot_trust(Some(slot));
+            }
+            written => written?,
+        }
+        self.records().renewed.insert(slot);
+        Ok(())
+    }
+
+    /// Write the tokens of presets that follow one another.
+    fn write_tokens_from(&self, first: u8, tokens: &[[u8; 4]]) -> Result<(), UsbHidError> {
+        let (hi, lo) = eeprom::token_addr_for_slot(first);
+        let request = commands::write_flash(hi, lo, &tokens.concat());
+        unfinished().note_sent(None, &request, true, Instant::now());
+        let response = self.command(&request)?;
+        self.expect_ack(&request, &response, "write modification token")
+    }
+
+    /// A token can say that a preset holds the defaults.
+    fn adopt_written_tokens(&self, payload: &[u8]) {
+        let tokens = commands::written_tokens(payload).into_iter().collect();
+        for (slot, contents) in default_presets(&self.profile, &tokens) {
+            if !self.is_trusted(slot) {
+                self.store_preset_shadow_snapshot(slot, contents);
+                self.mark_snapshot_trusted(slot);
+            }
+        }
+    }
+
+    fn forget_preset(&self, slot: u8) {
+        self.invalidate_snapshot_trust(Some(slot));
+        lock(&self.preset_shadows).remove(&slot);
+        if self.last_known_preset() == Some(slot) {
+            self.apply_active_shadow_snapshot(None);
+        }
+    }
+
+    /// The MiniDSP has copied its first preset to all others.
+    fn note_preset_copy(&self) {
+        const COPIED: u8 = commands::COPIED_PRESET;
+        self.end_measurement_if(|preset| preset != COPIED);
+        let contents = self.preset_contents(COPIED);
+        let trusted = self.is_trusted(COPIED);
+        for slot in COPIED + 1..self.profile.presets {
+            self.note_replaced(slot, Some(COPIED));
+            let Some(contents) = &contents else {
+                self.forget_preset(slot);
+                continue;
+            };
+            self.store_preset_shadow_snapshot(slot, contents.clone());
+            if trusted {
+                self.mark_snapshot_trusted(slot);
+            }
+        }
+    }
+
+    fn send_reboot_command(&self, payload: &[u8], context: &str) -> Result<(), UsbHidError> {
+        const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let has_new_firmware = unfinished().is_updating(Instant::now());
+        let timeout = commands::longest_answer(payload).filter(|_| has_new_firmware);
+        self.invalidate_before_state_transition(payload);
+        self.bus.expect_device_start();
+        match self.command_with_timeout(payload, timeout.unwrap_or(SEND_TIMEOUT)) {
+            Ok(resp) => self.expect_ack(payload, &resp, context)?,
+            Err(UsbHidError::Disconnected | UsbHidError::Transfer(_)) => {
+                debug!(
+                    "{context}: device dropped transport during reboot, waiting for physical USB disconnect"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+        unfinished().note_restarted();
+        Ok(())
+    }
+
+    pub fn probe_with_timeout(
+        bus: Arc<UsbHidBus>,
+        timeout: Duration,
+    ) -> Result<Arc<Self>, UsbHidError> {
         let connection_epoch = bus.connection_epoch();
         // Bind the entire probe to its starting connection, not the last reply.
         // Bare ReadHardwareId is the proven-good probe used by the last known
         // stable ESP32 build. Sending extra probe bytes here can leave the HID
         // endpoint in recovery before we ever identify the device.
-        let resp = bus.command_with_timeout_at_epoch(
+        let hw_id = read_identity(
+            &bus,
             &commands::read_hardware_id(),
             timeout,
             connection_epoch,
+            "hardware ID",
+            |response| match response {
+                Response::HardwareId(id) => Some(id),
+                _ => None,
+            },
         )?;
-        let parsed = commands::parse_response_for_request(
-            &commands::read_hardware_id(),
-            &resp,
-            &Dialect::NEW,
-        );
-        let hw_id = match parsed {
-            Response::HardwareId(id) => id,
-            other => {
-                return Err(UsbHidError::Protocol(format!(
-                    "expected HardwareId, got {other:?}"
-                )))
-            }
-        };
         debug!(
             "hw_id: fw={}.{}, hw={}",
             hw_id.fw_major, hw_id.fw_minor, hw_id.hw_id
@@ -510,40 +592,34 @@ impl DeviceState {
 
         // Read DSP version from EEPROM 0xFFA1
         let (addr_hi, addr_lo) = eeprom::DSP_VERSION_ADDR;
-        let req = commands::read_flash(addr_hi, addr_lo, 1);
-        let resp = bus.command_with_timeout_at_epoch(&req, timeout, connection_epoch)?;
-        debug!(
-            "dsp_version raw resp ({} bytes): {:02x?}",
-            resp.len(),
-            &resp[..resp.len().min(10)]
-        );
-        let parsed = commands::parse_response_for_request(&req, &resp, &Dialect::NEW);
-        let dsp_version = match parsed {
-            Response::FlashData(ref data) => {
-                debug!(
-                    "dsp_version FlashData ({} bytes): {:02x?}",
-                    data.len(),
-                    data
-                );
-                eeprom::parse_dsp_version(data).unwrap_or(0)
-            }
-            ref other => {
-                debug!("dsp_version response: {other:?}");
-                0
-            }
-        };
+        let dsp_version = read_identity(
+            &bus,
+            &commands::read_flash(addr_hi, addr_lo, 1),
+            timeout,
+            connection_epoch,
+            "DSP version",
+            |response| match response {
+                Response::FlashData(data) => eeprom::parse_dsp_version(&data),
+                _ => None,
+            },
+        )?;
         debug!("dsp_version: {dsp_version}");
 
         // Read serial from EEPROM 0xFFFE
         let (addr_hi, addr_lo) = eeprom::SERIAL_ADDR;
-        let req = commands::read_flash(addr_hi, addr_lo, 2);
-        let resp = bus.command_with_timeout_at_epoch(&req, timeout, connection_epoch)?;
-        let parsed = commands::parse_response_for_request(&req, &resp, &Dialect::NEW);
-        let serial = match parsed {
-            Response::FlashData(data) => eeprom::parse_serial(&data).unwrap_or(0),
-            _ => 0,
-        };
+        let serial = read_identity(
+            &bus,
+            &commands::read_flash(addr_hi, addr_lo, 2),
+            timeout,
+            connection_epoch,
+            "serial number",
+            |response| match response {
+                Response::FlashData(data) => eeprom::parse_serial(&data),
+                _ => None,
+            },
+        )?;
         debug!("serial: {serial}");
+        reset::begin_work_on(serial);
 
         // Identify device
         let profile = probe::identify(hw_id.hw_id, dsp_version);
@@ -555,7 +631,9 @@ impl DeviceState {
                 snapshot_session.push_str(&format!("{byte:02x}"));
             }
         }
-        let state = DeviceState {
+        let seen_preset_reloads = AtomicU32::new(bus.preset_reloads());
+        let status_reloads = AtomicU32::new(bus.preset_reloads());
+        let state = Arc::new(DeviceState {
             bus,
             connection_epoch,
             snapshot_session,
@@ -564,7 +642,8 @@ impl DeviceState {
             hw_id,
             dsp_version,
             serial,
-            operation_lock: Mutex::new(()),
+            operation_lock: OperationLock::default(),
+            nvs: OnceLock::new(),
             peq_shadow: Mutex::new(peq_shadow),
             known_peq_coeff: Mutex::new(HashSet::new()),
             known_peq_bypass: Mutex::new(HashSet::new()),
@@ -573,43 +652,96 @@ impl DeviceState {
             known_scalar: Mutex::new(HashSet::new()),
             known_selector: Mutex::new(HashSet::new()),
             fir_shadow: Mutex::new(HashMap::new()),
+            temporary: Mutex::new(HashMap::new()),
+            preset_switch: Mutex::new(()),
+            status_order: Mutex::new(()),
+            status_read_at: Mutex::new(Instant::now()),
+            last_status: Mutex::new(None),
+            raw_command_at: Mutex::new(Instant::now()),
+            seen_preset_reloads,
+            status_reloads,
+            records: Mutex::default(),
             preset_shadows: Mutex::new(HashMap::new()),
+            stored_presets: Mutex::default(),
             active_preset: Mutex::new(None),
+            loading_until: Mutex::new(None),
             trusted_snapshot_presets: Mutex::new(HashSet::new()),
-            invalidated_snapshot_presets: Mutex::new(HashSet::new()),
-            saved_peq: Mutex::new(None),
-        };
+            unanswered_parameter: AtomicBool::new(false),
+        });
 
         // Seed the active preset cache early so preset-scoped shadow state
         // does not get wiped the first time status is polled after boot.
         let _ = state.get_master_status();
 
         state.assert_connection_current()?;
+        state.apply_pending_restore();
         Ok(state)
     }
 
-    pub fn try_begin_operation(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
-        match self.operation_lock.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
+    pub(crate) fn apply_pending_restore(&self) {
+        let Some(pending) = restores::take(self.serial) else {
+            return;
+        };
+        info!("restoring master settings after a reconnect: {pending:?}");
+        let status = match self.get_master_status() {
+            Ok(status) => status,
+            Err(err) => {
+                warn!("cannot restore master settings yet: {err}");
+                restores::on_reattach(self.serial, pending);
+                return;
+            }
+        };
+        let usb = self.profile.sources.index_for_source(Source::Usb);
+        let mut pending = pending.unless_changed_since(&status, usb);
+        if pending.mute.is_some_and(|mute| self.set_mute(mute).is_ok()) {
+            pending.mute = None;
+        }
+        if pending
+            .volume
+            .is_some_and(|volume| self.set_volume_db(volume.previous_db).is_ok())
+        {
+            pending.volume = None;
+        }
+        let too_loud = pending
+            .volume
+            .is_some_and(|volume| volume.previous_db < volume.session_db);
+        if !too_loud
+            && pending
+                .source
+                .is_some_and(|source| self.set_source(source).is_ok())
+        {
+            pending.source = None;
+        }
+        if pending != Restore::default() {
+            warn!("restore after reconnect incomplete: {pending:?}");
+            restores::on_reattach(self.serial, pending);
         }
     }
 
-    pub fn begin_operation_with_wait(
+    pub fn try_begin_operation(&self) -> Option<Operation<'_>> {
+        self.operation_lock.try_begin()
+    }
+
+    pub fn begin_operation_with_wait(&self, limit: Duration) -> Option<Operation<'_>> {
+        self.operation_lock.begin_within(limit)
+    }
+
+    pub fn begin_operation_after_programs(&self, limit: Duration) -> Option<Operation<'_>> {
+        self.operation_lock.begin_after_programs(limit)
+    }
+
+    pub fn begin_operation_for(
         &self,
-        timeout: std::time::Duration,
-    ) -> Option<std::sync::MutexGuard<'_, ()>> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if let Some(guard) = self.try_begin_operation() {
-                return Some(guard);
-            }
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        program: &BridgeProgram,
+        limit: Duration,
+    ) -> Option<Operation<'_>> {
+        self.operation_lock.begin_for(program.id(), limit)
+    }
+
+    /// The connection to `program` has ended.
+    pub fn note_gone(&self, program: &BridgeProgram) {
+        self.operation_lock.note_gone(program.id());
+        unfinished().note_gone(program.id());
     }
 
     // -- Accessors --
@@ -639,10 +771,7 @@ impl DeviceState {
     }
 
     fn capture_active_shadow(&self) -> PresetShadowState {
-        let peq = self
-            .peq_shadow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let peq = lock(&self.peq_shadow)
             .iter()
             .map(|(&addr, entry)| {
                 (
@@ -654,21 +783,15 @@ impl DeviceState {
                 )
             })
             .collect();
-        let selector = self
-            .selector_shadow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let scalar = self
-            .scalar_shadow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let fir_blocks = self
-            .fir_shadow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut selector = lock(&self.selector_shadow).clone();
+        let mut scalar = lock(&self.scalar_shadow).clone();
+        restore_saved(
+            &lock(&self.temporary),
+            self.profile.dsp_table,
+            &mut scalar,
+            &mut selector,
+        );
+        let fir_blocks = lock(&self.fir_shadow).clone();
         PresetShadowState {
             peq,
             selector,
@@ -678,22 +801,10 @@ impl DeviceState {
     }
 
     fn invalidate_config_readback_knowledge(&self) {
-        self.known_scalar
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.known_selector
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.known_peq_coeff
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.known_peq_bypass
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        lock(&self.known_scalar).clear();
+        lock(&self.known_selector).clear();
+        lock(&self.known_peq_coeff).clear();
+        lock(&self.known_peq_bypass).clear();
     }
 
     /// Returns whether `payload` writes a DSP field of the active preset.
@@ -703,84 +814,42 @@ impl DeviceState {
         }
         // A lost ACK cannot prove the prior value survived. Remove only the
         // field being attempted; successful ACK handling below reestablishes it.
-        let mut field_write = false;
-        if let Some((addr, _)) = parse_raw_write_biquad(payload, self.dialect()) {
-            field_write = true;
-            self.known_peq_coeff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-        }
-        if let Some((addr, _)) = parse_raw_bypass_filter(payload) {
-            field_write = true;
-            self.known_peq_bypass
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-        }
-        if let Some((addr, _)) = parse_raw_selector_write(payload, self.dialect())
-            .or_else(|| parse_raw_linked_selector_write(payload, self.dialect()))
-        {
-            field_write = true;
-            self.known_selector
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-        }
-        if self.profile.dialect.value_format == ValueFormat::Float32
-            && payload.first().copied() == Some(commands::CMD_WRITE_DSP)
-            && payload.len() >= 8
-        {
-            field_write = true;
-            let addr = u16::from_be_bytes([payload[2], payload[3]]);
-            // A word-level write invalidates the cached five-word biquad even
-            // when its base address is different from the written address.
-            self.known_peq_coeff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|base| !coefficient_span_contains(*base, addr));
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-            // Any control byte: a RAM-only write (0xA0) is not parsed as a
-            // selector write, but it still changes the selector's value.
-            self.known_selector
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-        }
-        if parse_raw_linked_selector_write(payload, self.dialect()).is_some() {
-            let count = payload[1].saturating_sub(0x80) as usize;
-            for pair in payload.get(4..4 + count * 2).unwrap_or(&[]).chunks_exact(2) {
-                let addr = u16::from_be_bytes([pair[0], pair[1]]);
-                self.known_selector
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&addr);
+        let changes = raw_changes(&self.profile, payload);
+        for change in &changes {
+            match change {
+                RawChange::Filter { addr, .. } | RawChange::Coefficient { addr, .. } => {
+                    lock(&self.known_peq_coeff).remove(addr);
+                }
+                RawChange::FilterBypass { addr, .. } => {
+                    lock(&self.known_peq_bypass).remove(addr);
+                }
+                RawChange::Word { addr, .. } => {
+                    lock(&self.known_scalar).remove(addr);
+                    lock(&self.known_selector).remove(addr);
+                }
+                RawChange::Unknown => {}
             }
         }
-        // Switching, reloading, resetting or rebooting leaves the stored presets
-        // as they were, so their trust stays. A copy replaces a stored preset.
-        if payload.first().copied() == Some(commands::CMD_COPY_PRESET) {
-            self.invalidate_snapshot_trust(None);
-        }
-        if payload
-            .first()
-            .copied()
-            .is_some_and(commands::invalidates_config_readback)
+        // Cleared BEFORE sending: timeout/error can still follow a device-side
+        // transition, including a reload of the currently selected slot.
+        let command = payload.first().copied();
+        let replaces = command.is_some_and(commands::invalidates_config_readback);
+        if replaces && command != Some(commands::CMD_COPY_PRESET)
+            || command == Some(commands::CMD_RELOAD_DSP_PARAM)
         {
-            // Clear BEFORE sending: timeout/error can still follow a device-side
-            // transition, including a reload of the currently selected slot.
+            self.forget_temporary();
+        }
+        if replaces {
             self.invalidate_config_readback_knowledge();
         }
-        field_write
+        !changes.is_empty() || command == Some(commands::CMD_FIR_LOAD_DATA)
     }
 
     fn apply_active_shadow_snapshot(&self, snapshot: Option<PresetShadowState>) {
         self.invalidate_config_readback_knowledge();
+        lock(&self.temporary).clear();
         {
-            let mut peq_shadow = self.peq_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            let mut peq_shadow = lock(&self.peq_shadow);
             *peq_shadow = build_peq_shadow(&self.profile);
             if let Some(snapshot) = &snapshot {
                 for (&addr, entry) in &snapshot.peq {
@@ -795,10 +864,7 @@ impl DeviceState {
             }
         }
         {
-            let mut selector_shadow = self
-                .selector_shadow
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut selector_shadow = lock(&self.selector_shadow);
             selector_shadow.clear();
             if let Some(snapshot) = &snapshot {
                 selector_shadow.extend(
@@ -810,14 +876,14 @@ impl DeviceState {
             }
         }
         {
-            let mut scalar_shadow = self.scalar_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            let mut scalar_shadow = lock(&self.scalar_shadow);
             scalar_shadow.clear();
             if let Some(snapshot) = &snapshot {
                 scalar_shadow.extend(snapshot.scalar.iter().map(|(&addr, &value)| (addr, value)));
             }
         }
         {
-            let mut fir_shadow = self.fir_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            let mut fir_shadow = lock(&self.fir_shadow);
             fir_shadow.clear();
             if let Some(snapshot) = &snapshot {
                 fir_shadow.extend(
@@ -831,222 +897,145 @@ impl DeviceState {
     }
 
     fn update_active_preset(&self, preset: u8) {
-        let previous = {
-            let mut active_preset = self.active_preset.lock().unwrap_or_else(|e| e.into_inner());
-            if *active_preset == Some(preset) {
-                return;
-            }
-            let previous = *active_preset;
-            *active_preset = Some(preset);
-            previous
-        };
-
-        self.invalidate_snapshot_context();
-        if let Some(previous) = previous {
-            let snapshot = self.capture_active_shadow();
-            let mut preset_shadows = self
-                .preset_shadows
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let trusted = self
-                .trusted_snapshot_presets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&previous);
-            let snapshot = if trusted {
-                preset_shadows
-                    .get(&previous)
-                    .cloned()
-                    .map(|existing| merge_trusted_snapshot(existing, snapshot.clone()))
-                    .unwrap_or(snapshot)
-            } else {
-                snapshot
-            };
-            preset_shadows.insert(previous, snapshot);
+        unfinished().note_active(preset);
+        let previous = self.last_known_preset();
+        if previous == Some(preset) {
+            return;
         }
+        if let Some((previous, contents)) =
+            previous.and_then(|slot| Some((slot, self.preset_contents(slot)?)))
+        {
+            lock(&self.preset_shadows).insert(previous, contents);
+        }
+        *lock(&self.active_preset) = Some(preset);
+        if previous.is_some() {
+            *lock(&self.loading_until) = Some(Instant::now() + commands::LONGEST_PRESET_LOAD);
+        }
+        self.invalidate_snapshot_context();
 
-        let snapshot = self
-            .preset_shadows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&preset)
-            .cloned();
+        let snapshot = lock(&self.preset_shadows).get(&preset).cloned();
         self.apply_active_shadow_snapshot(snapshot);
     }
 
     pub(crate) fn store_preset_shadow_snapshot(&self, preset: u8, snapshot: PresetShadowState) {
-        self.preset_shadows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(preset, snapshot.clone());
-        if *self.active_preset.lock().unwrap_or_else(|e| e.into_inner()) == Some(preset) {
+        self.note_unsaved(preset);
+        self.remember_preset(preset, snapshot);
+    }
+
+    fn remember_preset(&self, preset: u8, snapshot: PresetShadowState) {
+        lock(&self.preset_shadows).insert(preset, snapshot.clone());
+        if *lock(&self.active_preset) == Some(preset) {
             self.apply_active_shadow_snapshot(Some(snapshot));
         }
     }
 
     pub(crate) fn invalidate_snapshot_trust(&self, slot: Option<u8>) {
-        let mut trusted = self
-            .trusted_snapshot_presets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut invalidated = self
-            .invalidated_snapshot_presets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for preset in 0..self.profile.presets {
-            if slot.is_none_or(|slot| slot == preset) {
-                trusted.remove(&preset);
-                invalidated.insert(preset);
-            }
+        let affected = |preset: u8| slot.is_none_or(|slot| slot == preset);
+        self.records().in_doubt.retain(|&preset| !affected(preset));
+        let revoked: Vec<u8> = lock(&self.trusted_snapshot_presets)
+            .extract_if(|&preset| affected(preset))
+            .collect();
+        for preset in revoked {
+            self.note_unsaved(preset);
         }
-    }
-
-    /// Drop trust without marking the preset's contents uncertain.
-    pub(crate) fn untrust_snapshot(&self, preset: u8) {
-        self.trusted_snapshot_presets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&preset);
-    }
-
-    pub(crate) fn invalidated_snapshot_slots(&self) -> HashSet<u8> {
-        self.invalidated_snapshot_presets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     pub(crate) fn mark_snapshot_trusted(&self, preset: u8) {
-        self.invalidated_snapshot_presets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&preset);
-        self.trusted_snapshot_presets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(preset);
+        lock(&self.trusted_snapshot_presets).insert(preset);
     }
 
-    pub(crate) fn trusted_snapshot_slots(&self) -> HashSet<u8> {
-        self.trusted_snapshot_presets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    pub(crate) fn is_trusted(&self, preset: u8) -> bool {
+        lock(&self.trusted_snapshot_presets).contains(&preset)
     }
 
-    pub(crate) fn export_shadow_snapshots(&self) -> HashMap<u8, PresetShadowState> {
-        let active_preset = *self.active_preset.lock().unwrap_or_else(|e| e.into_inner());
-        let mut presets = self
-            .preset_shadows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(active_preset) = active_preset {
-            let captured = self.capture_active_shadow();
-            let trusted = self
-                .trusted_snapshot_presets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&active_preset);
-            let snapshot = if trusted {
-                presets
-                    .remove(&active_preset)
-                    .map(|existing| merge_trusted_snapshot(existing, captured.clone()))
-                    .unwrap_or(captured)
-            } else {
-                captured
-            };
-            presets.insert(active_preset, snapshot);
-        }
-        presets
+    /// Whether nothing was changed in the preset since its last reset.
+    pub(crate) fn was_reset(&self, preset: u8) -> bool {
+        let token = unfinished().tokens().get(&preset).copied();
+        self.profile.has_tokens() && token.is_some_and(is_reset_token)
     }
 
-    fn prefers_scalar_shadow_for_addr(&self, addr: u16) -> bool {
-        if !self.profile.has_unreliable_selector_readback {
-            return false;
+    pub(crate) fn preset_contents(&self, preset: u8) -> Option<PresetShadowState> {
+        let stored = lock(&self.preset_shadows).get(&preset).cloned();
+        if self.last_known_preset() != Some(preset) {
+            return stored;
         }
-        let Some(table) = self.profile.dsp_table else {
-            return false;
-        };
-        if table
-            .inputs
-            .iter()
-            .filter_map(|input| input.gain)
-            .any(|gain| gain == addr)
-        {
-            return true;
-        }
+        let captured = self.capture_active_shadow();
+        Some(match stored {
+            Some(stored) if self.is_trusted(preset) => merge_trusted_snapshot(stored, captured),
+            _ => captured,
+        })
+    }
 
-        if table.outputs.iter().any(|output| {
-            output.gain == addr
-                || output.delay == Some(addr)
-                || output.compressor.is_some_and(|comp| {
-                    [
-                        comp.threshold,
-                        comp.gain,
-                        comp.ratio,
-                        comp.knee,
-                        comp.attack,
-                        comp.release,
-                    ]
-                    .contains(&addr)
-                })
-        }) {
-            return true;
-        }
-
-        let routing_span = table.routing.rows as u16 * table.routing.cols as u16;
-        addr >= table.routing.gain_base && addr < table.routing.gain_base + routing_span
+    fn is_scalar(&self, addr: u16) -> bool {
+        let table = self.profile.dsp_table;
+        table.is_some_and(|table| table.is_scalar(addr))
     }
 
     // -- Master status --
 
-    pub fn get_master_status(&self) -> Result<eeprom::MasterStatusRaw, UsbHidError> {
-        const MASTER_STATUS_RETRIES: usize = 6;
-        const MASTER_STATUS_RETRY_DELAY: Duration = Duration::from_millis(100);
-
-        let mut last_err = None;
-        for attempt in 0..MASTER_STATUS_RETRIES {
-            match self.read_master_status_once() {
-                Ok(status) => return Ok(status),
-                Err(UsbHidError::Protocol(err)) => {
-                    last_err = Some(err);
-                    if attempt + 1 < MASTER_STATUS_RETRIES {
-                        std::thread::sleep(MASTER_STATUS_RETRY_DELAY);
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        Err(UsbHidError::Protocol(
-            last_err.unwrap_or_else(|| "master status retry exhausted".into()),
-        ))
+    pub(crate) fn last_status(&self) -> Option<eeprom::MasterStatusRaw> {
+        *lock(&self.last_status)
     }
 
-    fn read_master_status_once(&self) -> Result<eeprom::MasterStatusRaw, UsbHidError> {
+    pub fn get_master_status(&self) -> Result<eeprom::MasterStatusRaw, UsbHidError> {
+        self.read_master_status().inspect_err(|_| {
+            *lock(&self.last_status) = None;
+        })
+    }
+
+    fn read_master_status(&self) -> Result<eeprom::MasterStatusRaw, UsbHidError> {
+        read_patiently(|| self.read_master_status_once(false))
+    }
+
+    fn read_master_status_once(
+        &self,
+        keep_session: bool,
+    ) -> Result<eeprom::MasterStatusRaw, UsbHidError> {
+        let _order = lock(&self.status_order);
+        let reloads = self.bus.preset_reloads();
         let (hi, lo) = eeprom::MASTER_STATUS_ADDR;
         let req = commands::read_flash(hi, lo, 4);
-        let resp = self.command(&req)?;
+        let resp = if keep_session {
+            self.command_keeping_session(&req, MASTER_STATUS_TIMEOUT)?
+        } else {
+            self.command_with_timeout(&req, MASTER_STATUS_TIMEOUT)?
+        };
         match commands::parse_response_for_request(&req, &resp, self.dialect()) {
             Response::FlashData(data) if data.len() >= 4 => {
                 let master = eeprom::MasterStatusRaw::from_bytes(&data)
                     .ok_or_else(|| UsbHidError::Protocol("bad master status".into()))?;
                 self.update_active_preset(master.preset);
+                self.status_reloads.store(reloads, Ordering::SeqCst);
+                *lock(&self.status_read_at) = Instant::now();
+                *lock(&self.last_status) = Some(master);
                 Ok(master)
             }
-            other => Err(UsbHidError::Protocol(format!("master status: {other:?}"))),
+            other => Err(UsbHidError::Protocol(format!("master status: {other}"))),
+        }
+    }
+
+    pub fn poll_active_preset(&self) {
+        let elapsed = |at: &Mutex<Instant>| at.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+        if elapsed(&self.status_read_at) < IDLE_STATUS_INTERVAL
+            || elapsed(&self.raw_command_at) < RAW_COMMAND_QUIET
+            || unfinished().is_updating(Instant::now())
+        {
+            return;
+        }
+        let Some(_operation) = self.try_begin_operation() else {
+            return;
+        };
+        let Ok(_bank) = self.preset_switch.try_lock() else {
+            return;
+        };
+        if let Err(err) = self.read_master_status_once(false) {
+            debug!("idle status read failed: {err}");
         }
     }
 
     pub fn get_status_summary(&self) -> Result<StatusSummary, UsbHidError> {
         let ms = self.get_master_status()?;
-        let source_name = self
-            .profile
-            .sources
-            .source_for_index(ms.source)
-            .map(|s| s.pascal_case().to_string())
-            .unwrap_or_else(|| format!("Source{}", ms.source));
+        let source_name = self.profile.sources.name_for_index(ms.source).to_string();
 
         let dirac = if self.profile.has_dirac {
             self.read_dirac_state().ok()
@@ -1088,22 +1077,147 @@ impl DeviceState {
         })
     }
 
-    pub fn read_device_config(&self) -> Result<DeviceConfig, UsbHidError> {
+    /// Ask the device for `settings` and put its answers together with what is
+    /// remembered, or has just been read `from_device`. Fails with what ended the
+    /// connection, if something did.
+    pub(crate) fn read_settings(
+        &self,
+        settings: Vec<Setting>,
+        from_device: bool,
+    ) -> Result<Reading, UsbHidError> {
+        let has_stopped = self.has_stopped();
+        let mut answers = Answers::default();
+        for (addr, count) in reading::reads(&self.profile, &settings) {
+            let words = if has_stopped {
+                Err(STANDS_STILL.to_string())
+            } else {
+                match self.read_param_words(addr, count) {
+                    Err(error) if self.assert_connection_current().is_err() => return Err(error),
+                    words => words.map_err(|error| error.to_string()),
+                }
+            };
+            answers.add((addr, count), words);
+        }
+        let memory = Memory {
+            from_device,
+            ..self.memory(&settings)
+        };
+        Ok(Reading::new(&self.profile, settings, &answers, &memory))
+    }
+
+    fn memory(&self, settings: &[Setting]) -> Memory {
+        let written = |known: &Mutex<HashSet<u16>>| -> Vec<u16> {
+            let known = lock(known);
+            let addresses = settings.iter().map(|setting| setting.addr);
+            addresses.filter(|addr| known.contains(addr)).collect()
+        };
+        let mut fresh = HashSet::new();
+        fresh.extend(written(&self.known_scalar));
+        fresh.extend(written(&self.known_selector));
+        fresh.extend(written(&self.known_peq_coeff));
+        let fresh_bypasses = written(&self.known_peq_bypass).into_iter().collect();
+        let filters = reading::entries(&lock(&self.peq_shadow), settings);
+        let scalars = reading::entries(&lock(&self.scalar_shadow), settings);
+        let selectors = reading::entries(&lock(&self.selector_shadow), settings);
+        Memory {
+            from_device: false,
+            filters,
+            scalars,
+            selectors,
+            fresh,
+            fresh_bypasses,
+        }
+    }
+
+    /// Until a preset selected with the remote is loaded, the device reports values
+    /// of the previous one.
+    fn wait_until_loaded(&self) {
+        const POLL: Duration = Duration::from_millis(50);
+        while lock(&self.loading_until).is_some_and(|until| Instant::now() < until) {
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// Read settings of the active preset. If the device reports something else
+    /// than is remembered, another program has changed the preset, and what was
+    /// stored about it doesn't count any more.
+    fn read_active(
+        &self,
+        settings: impl Fn(&DeviceProfile) -> Vec<Setting>,
+    ) -> Result<Reading, UsbHidError> {
+        self.wait_until_loaded();
+        let active = self.last_known_preset();
+        let reloads = self.bus.preset_reloads();
+        let is_stored = self.refresh_active_preset()?;
+        let reading = self.read_settings(settings(&self.profile), is_stored)?;
         self.assert_connection_current()?;
-        let table = self
-            .profile
-            .dsp_table
-            .ok_or_else(|| UsbHidError::Protocol("config read unsupported".into()))?;
+        let is_outdated = !is_stored && !reading.outdated.is_empty();
+        let Some(active) = active.filter(|_| is_outdated) else {
+            return Ok(reading);
+        };
+        if self.get_master_status()?.preset == active && self.bus.preset_reloads() == reloads {
+            let paths: Vec<&str> = reading.outdated.iter().map(|(_, path)| &path[..]).collect();
+            warn!(
+                "preset {active} was changed by another program ({}); what was stored about it is not used",
+                paths.join(", ")
+            );
+            self.note_unsaved(active);
+            self.invalidate_snapshot_trust(Some(active));
+            for &(addr, _) in &reading.outdated {
+                self.forget_setting(addr);
+            }
+        }
+        Ok(reading)
+    }
+
+    fn forget_setting(&self, addr: u16) {
+        lock(&self.temporary).remove(&addr);
+        for shadow in [
+            &self.known_scalar,
+            &self.known_selector,
+            &self.known_peq_coeff,
+        ] {
+            lock(shadow).remove(&addr);
+        }
+        lock(&self.scalar_shadow).remove(&addr);
+        lock(&self.selector_shadow).remove(&addr);
+        if let Some(active) = self.last_known_preset() {
+            if let Some(stored) = lock(&self.preset_shadows).get_mut(&active) {
+                stored.scalar.remove(&addr);
+                stored.selector.remove(&addr);
+            }
+        }
+        if let Some(filter) = lock(&self.peq_shadow).get_mut(&addr) {
+            filter.coeffs = biquad::BYPASS;
+        }
+    }
+
+    /// Read the active preset and the master settings.
+    pub fn read_device_config(&self) -> Result<DeviceConfig, UsbHidError> {
+        Ok(self.read_device(reading::config_settings)?.0)
+    }
+
+    /// The device's configuration, and of the active preset `settings` as a
+    /// backup holds them. The report covers all of them.
+    pub(crate) fn read_device(
+        &self,
+        settings: impl Fn(&DeviceProfile) -> Vec<Setting>,
+    ) -> Result<(DeviceConfig, PresetShadowState), UsbHidError> {
+        self.unanswered_parameter.store(false, Ordering::Relaxed);
+        self.assert_connection_current()?;
+        if self.profile.dsp_table.is_none() {
+            return Err(UsbHidError::Protocol("config read unsupported".into()));
+        }
 
         let mut readback = ConfigReadback::default();
         let master_raw = self.get_master_status()?;
+        let preset_reloads = self.bus.preset_reloads();
         let snapshot_token = self.snapshot_token()?;
         let source_name = self
             .profile
             .sources
-            .source_for_index(master_raw.source)
-            .map(|s| s.pascal_case().to_string())
-            .unwrap_or_else(|| format!("Unknown({})", master_raw.source));
+            .name_for_index(master_raw.source)
+            .to_string();
         for field in ["preset", "source", "volume", "mute"] {
             readback.record(
                 format!("master_status.{field}"),
@@ -1112,278 +1226,31 @@ impl DeviceState {
             );
         }
         let dirac = if self.profile.has_dirac {
-            match self.read_flash_data(0xFF, 0xE0, 1) {
-                Ok(data) => {
-                    readback.record(
-                        "master_status.dirac",
-                        if data.is_empty() {
-                            ConfigReadbackSource::Default
-                        } else {
-                            ConfigReadbackSource::Device
-                        },
-                        if data.is_empty() {
-                            Some("empty Dirac state readback".into())
-                        } else {
-                            None
-                        },
-                    );
-                    Some(data.first().copied().unwrap_or(1) == 0)
-                }
+            let (state, source, error) = match self.read_dirac_state() {
+                Ok(state) => (Some(state), ConfigReadbackSource::Device, None),
+                Err(error) if self.assert_connection_current().is_err() => return Err(error),
                 Err(error) => {
-                    readback.record(
-                        "master_status.dirac",
-                        ConfigReadbackSource::Unavailable,
-                        Some(error.to_string()),
-                    );
-                    None
+                    let error = Some(error.to_string());
+                    (None, ConfigReadbackSource::Unavailable, error)
                 }
-            }
+            };
+            readback.record("master_status.dirac", source, error);
+            state
         } else {
             None
         };
 
-        let mut inputs = Vec::new();
-        for (ch_idx, input) in table.inputs.iter().enumerate() {
-            let prefix = format!("inputs.{ch_idx}");
-            let mut peq = Vec::new();
-            for (band_idx, band) in input.peq.iter().enumerate() {
-                let coeffs = self.config_peq_coeff(
-                    &mut readback,
-                    format!("{prefix}.peq.{band_idx}.coeff"),
-                    band.addr,
-                );
-                let bypass = self.config_peq_bypass(
-                    &mut readback,
-                    format!("{prefix}.peq.{band_idx}.bypass"),
-                    band.addr,
-                );
-                if let Ok(coeffs) = coeffs {
-                    peq.push(PeqBandConfig {
-                        index: band_idx as u8,
-                        coeff: BiquadCoeffs::from_array(&coeffs),
-                        bypass,
-                    });
-                }
-            }
-
-            let gain = input.gain.and_then(|addr| {
-                self.config_gain_value(&mut readback, format!("{prefix}.gain"), addr)
-            });
-            let mute = input.mute.and_then(|addr| {
-                self.config_value(
-                    &mut readback,
-                    format!("{prefix}.mute"),
-                    self.config_selector_evidence(addr, false)
-                        .map(|(v, s)| (Some(v), s)),
-                    None,
-                )
-            });
-            let mut routing_entries = Vec::new();
-            let matrix = table.routing;
-            if ch_idx < matrix.rows as usize {
-                for output in 0..matrix.cols {
-                    let flat_idx = ch_idx as u16 * matrix.cols as u16 + output as u16;
-                    let status_addr = matrix.status_base + flat_idx;
-                    let gain_addr = matrix.gain_base + flat_idx;
-                    let route = format!("{prefix}.routing.{output}");
-                    let enabled = self.config_value(
-                        &mut readback,
-                        format!("{route}.enabled"),
-                        self.config_routing_evidence(status_addr),
-                        false,
-                    );
-                    let gain_db = self
-                        .config_gain_value(&mut readback, format!("{route}.gain_db"), gain_addr)
-                        .unwrap_or(0.0);
-                    let polarity_inverted = matrix.polarity_base.and_then(|base| {
-                        self.config_value(
-                            &mut readback,
-                            format!("{route}.polarity_inverted"),
-                            self.read_channel_invert(base + flat_idx)
-                                .map(|v| (Some(v), ConfigReadbackSource::Device)),
-                            None,
-                        )
-                    });
-                    routing_entries.push(RoutingConfig {
-                        output,
-                        enabled,
-                        gain_db,
-                        polarity_inverted,
-                    });
-                }
-            }
-
-            inputs.push(InputChannelConfig {
-                index: ch_idx as u8,
-                peq,
-                gain,
-                mute,
-                routing: routing_entries,
-            });
-        }
-
-        let mut outputs = Vec::new();
-        for (ch_idx, output) in table.outputs.iter().enumerate() {
-            let prefix = format!("outputs.{ch_idx}");
-            let mut peq = Vec::new();
-            for (band_idx, band) in output.peq.iter().enumerate() {
-                let coeffs = self.config_peq_coeff(
-                    &mut readback,
-                    format!("{prefix}.peq.{band_idx}.coeff"),
-                    band.addr,
-                );
-                let bypass = self.config_peq_bypass(
-                    &mut readback,
-                    format!("{prefix}.peq.{band_idx}.bypass"),
-                    band.addr,
-                );
-                if let Ok(coeffs) = coeffs {
-                    peq.push(PeqBandConfig {
-                        index: band_idx as u8,
-                        coeff: BiquadCoeffs::from_array(&coeffs),
-                        bypass,
-                    });
-                }
-            }
-
-            let mut crossover = Vec::new();
-            if let Some(xover) = output.crossover {
-                for (group_idx, base_addr) in [(0u8, xover.lpf_addr), (1u8, xover.hpf_addr)] {
-                    let mut filters = Vec::new();
-                    for band_idx in 0..4u8 {
-                        let addr = base_addr + band_idx as u16 * 5;
-                        if let Ok(coeffs) = self.config_peq_coeff(
-                            &mut readback,
-                            format!("{prefix}.crossover.{group_idx}.filters.{band_idx}.coeff"),
-                            addr,
-                        ) {
-                            filters.push(IndexedBiquadConfig {
-                                index: band_idx,
-                                coeff: BiquadCoeffs::from_array(&coeffs),
-                            });
-                        }
-                    }
-                    crossover.push(CrossoverGroupConfig {
-                        index: group_idx,
-                        filters,
-                        bypass: self.config_peq_bypass(
-                            &mut readback,
-                            format!("{prefix}.crossover.{group_idx}.bypass"),
-                            base_addr,
-                        ),
-                    });
-                }
-            }
-
-            let fir = output.fir.map(|fir| FirConfig {
-                bypass: self.config_value(
-                    &mut readback,
-                    format!("{prefix}.fir.bypass"),
-                    self.config_selector_evidence(fir.bypass, true),
-                    false,
-                ),
-                active_taps: self.config_value(
-                    &mut readback,
-                    format!("{prefix}.fir.active_taps"),
-                    self.read_fir_tap_count(fir.index)
-                        .map(|v| (v, ConfigReadbackSource::Device)),
-                    0,
-                ),
-            });
-
-            let compressor = output.compressor.as_ref().map(|comp| CompressorConfig {
-                bypass: self.config_value(
-                    &mut readback,
-                    format!("{prefix}.compressor.bypass"),
-                    self.config_selector_evidence(comp.bypass, true),
-                    false,
-                ),
-                threshold: self
-                    .config_gain_value(
-                        &mut readback,
-                        format!("{prefix}.compressor.threshold"),
-                        comp.threshold,
-                    )
-                    .unwrap_or(0.0),
-                gain: self
-                    .config_gain_value(
-                        &mut readback,
-                        format!("{prefix}.compressor.gain"),
-                        comp.gain,
-                    )
-                    .unwrap_or(0.0),
-                ratio: self
-                    .config_gain_value(
-                        &mut readback,
-                        format!("{prefix}.compressor.ratio"),
-                        comp.ratio,
-                    )
-                    .unwrap_or(0.0),
-                knee: self
-                    .config_gain_value(
-                        &mut readback,
-                        format!("{prefix}.compressor.knee"),
-                        comp.knee,
-                    )
-                    .unwrap_or(0.0),
-                attack: self
-                    .config_gain_value(
-                        &mut readback,
-                        format!("{prefix}.compressor.attack"),
-                        comp.attack,
-                    )
-                    .unwrap_or(0.0),
-                release: self
-                    .config_gain_value(
-                        &mut readback,
-                        format!("{prefix}.compressor.release"),
-                        comp.release,
-                    )
-                    .unwrap_or(0.0),
-            });
-
-            let delay = if let Some(delay_addr) = output.delay {
-                self.config_value(
-                    &mut readback,
-                    format!("{prefix}.delay"),
-                    self.config_delay_evidence(delay_addr),
-                    0.0,
-                )
-            } else {
-                readback.record(
-                    format!("{prefix}.delay"),
-                    ConfigReadbackSource::Default,
-                    None,
-                );
-                0.0
-            };
-
-            outputs.push(OutputChannelConfig {
-                index: ch_idx as u8,
-                gain: self
-                    .config_gain_value(&mut readback, format!("{prefix}.gain"), output.gain)
-                    .unwrap_or(0.0),
-                mute: self.config_value(
-                    &mut readback,
-                    format!("{prefix}.mute"),
-                    self.config_selector_evidence(output.mute, false),
-                    false,
-                ),
-                delay,
-                peq,
-                crossover,
-                fir,
-                compressor,
-            });
-        }
-
-        self.assert_connection_current()?;
-        if self.snapshot_token()? == snapshot_token {
-            readback.snapshot_token = Some(snapshot_token);
+        let mut reading = self.read_active(settings)?;
+        reading.report_to(&mut readback);
+        let (inputs, outputs) = reading::config_channels(&self.profile, &reading.contents);
+        if self.bus.preset_reloads() != preset_reloads {
+            readback.invalidate("the device reloaded its preset during config readback");
+        } else if self.snapshot_token()? != snapshot_token {
+            readback.invalidate("the active preset changed during config readback");
         } else {
-            readback.invalidate("snapshot context changed during config read");
+            readback.snapshot_token = Some(snapshot_token);
         }
-        Ok(DeviceConfig {
+        let config = DeviceConfig {
             master_status: MasterStatusView {
                 preset: master_raw.preset,
                 source: source_name,
@@ -1394,484 +1261,44 @@ impl DeviceState {
             inputs,
             outputs,
             readback: Some(readback),
-        })
-    }
-
-    fn config_value<T>(
-        &self,
-        report: &mut ConfigReadback,
-        path: String,
-        result: Result<(T, ConfigReadbackSource), UsbHidError>,
-        fallback: T,
-    ) -> T {
-        match result {
-            Ok((value, source)) => {
-                report.record(path, source, None);
-                value
-            }
-            Err(error) => {
-                report.record(path, ConfigReadbackSource::Default, Some(error.to_string()));
-                fallback
-            }
-        }
-    }
-
-    fn config_peq_coeff(
-        &self,
-        report: &mut ConfigReadback,
-        path: String,
-        addr: u16,
-    ) -> Result<[f32; 5], UsbHidError> {
-        let mut error = None;
-        if !self.profile.has_unreliable_selector_readback {
-            match self.read_floats(addr, 5) {
-                Ok(v) if v.len() >= 5 && v[..5] != [0.0; 5] => {
-                    report.record(
-                        path,
-                        ConfigReadbackSource::Device,
-                        if v[..5].iter().all(|v| v.is_finite()) {
-                            None
-                        } else {
-                            Some("nonfinite biquad readback".into())
-                        },
-                    );
-                    return Ok([v[0], v[1], v[2], v[3], v[4]]);
-                }
-                Ok(_) => error = Some("empty, short or all-zero biquad readback".into()),
-                Err(e) => error = Some(e.to_string()),
-            }
-        }
-        let shadow = match self.peq_shadow.lock() {
-            Ok(shadow) => shadow,
-            Err(_) => {
-                report.record(
-                    path,
-                    ConfigReadbackSource::Unavailable,
-                    Some("peq shadow poisoned".into()),
-                );
-                return Err(UsbHidError::Protocol("peq shadow poisoned".into()));
-            }
         };
-        let value = shadow
-            .get(&addr)
-            .map(|s| s.coeffs)
-            .unwrap_or(minidsp_protocol::biquad::BYPASS);
-        let known = self
-            .known_peq_coeff
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&addr);
-        if !value.iter().all(|v| v.is_finite()) {
-            error = Some(match error {
-                Some(previous) => format!("{previous}; nonfinite shadow biquad"),
-                None => "nonfinite shadow biquad".into(),
-            });
-        }
-        report.record(
-            path,
-            if known {
-                ConfigReadbackSource::Shadow
-            } else {
-                ConfigReadbackSource::Default
-            },
-            error,
-        );
-        Ok(value)
+        Ok((config, reading.contents))
     }
 
-    fn config_peq_bypass(&self, report: &mut ConfigReadback, path: String, addr: u16) -> bool {
-        let value = self.read_peq_bypass(addr);
-        let known = value.is_some()
-            && self
-                .known_peq_bypass
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&addr);
-        report.record(
-            path,
-            if known {
-                ConfigReadbackSource::Shadow
-            } else {
-                ConfigReadbackSource::Default
-            },
-            None,
-        );
-        value.unwrap_or(false)
-    }
-
-    fn shadow_source(&self, addr: u16, selector: bool) -> ConfigReadbackSource {
-        let known = if selector {
-            &self.known_selector
-        } else {
-            &self.known_scalar
-        };
-        if known
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&addr)
-        {
-            ConfigReadbackSource::Shadow
-        } else {
-            ConfigReadbackSource::Default
-        }
-    }
-
-    fn config_gain_value(
-        &self,
-        report: &mut ConfigReadback,
-        path: String,
-        addr: u16,
-    ) -> Option<f32> {
-        match self.config_gain_evidence(addr) {
-            Ok((value, source, error)) => {
-                report.record(
-                    path,
-                    source,
-                    if value.is_finite() {
-                        error
-                    } else {
-                        Some("nonfinite gain readback".into())
-                    },
-                );
-                Some(value)
-            }
-            Err(error) => {
-                report.record(path, ConfigReadbackSource::Default, Some(error.to_string()));
-                None
-            }
-        }
-    }
-
-    fn config_gain_evidence(
-        &self,
-        addr: u16,
-    ) -> Result<(f32, ConfigReadbackSource, Option<String>), UsbHidError> {
-        if self.profile.dialect.value_format == ValueFormat::Float32
-            && self.prefers_scalar_shadow_for_addr(addr)
-        {
-            if let Some(raw) = self
-                .scalar_shadow
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&addr)
-                .copied()
-            {
-                return Ok((f32::from_bits(raw), self.shadow_source(addr, false), None));
-            }
-            let raw = self.read_param_word(addr)?;
-            if let Some(value) = sanitize_shadow_preferred_scalar(raw) {
-                return Ok((
-                    value,
-                    ConfigReadbackSource::Default,
-                    Some("placeholder or invalid scalar readback was replaced by zero".into()),
-                ));
-            }
-            return Ok((f32::from_bits(raw), ConfigReadbackSource::Device, None));
-        }
-        self.read_config_gain_db(addr)
-            .map(|v| (v, ConfigReadbackSource::Device, None))
-    }
-
-    fn config_selector_evidence(
-        &self,
-        addr: u16,
-        bypass: bool,
-    ) -> Result<(bool, ConfigReadbackSource), UsbHidError> {
-        if self.profile.dialect.value_format == ValueFormat::FixedPoint {
-            return self
-                .read_config_mute(addr)
-                .map(|v| (v, ConfigReadbackSource::Device));
-        }
-        let raw = self.read_param_word(addr)? as u16;
-        let shadow = self.selector_shadow_value(addr);
-        Ok(config_selector_value(
-            raw,
-            shadow,
-            self.shadow_source(addr, true),
-            self.profile.has_unreliable_selector_readback,
-            bypass,
-        ))
-    }
-
-    fn config_routing_evidence(
-        &self,
-        addr: u16,
-    ) -> Result<(bool, ConfigReadbackSource), UsbHidError> {
+    /// The fixed-point models may not answer parameter reads at all. One that
+    /// goes unanswered must not reset the bus there, and ends the reading of a
+    /// configuration: at 5 s for each value it would take many minutes.
+    fn read_parameters(&self, request: &[u8]) -> Result<Vec<u8>, UsbHidError> {
         if self.profile.dialect.value_format == ValueFormat::Float32 {
-            if let Some(value) = self.selector_shadow_value(addr) {
-                return Ok((value == 2, self.shadow_source(addr, true)));
-            }
+            return self.command(request);
         }
-        self.read_param_word(addr).map(|v| {
-            (
-                v != 0,
-                if v == 1 && self.profile.has_unreliable_selector_readback {
-                    ConfigReadbackSource::Default
-                } else {
-                    ConfigReadbackSource::Device
-                },
-            )
-        })
-    }
-
-    fn config_delay_evidence(&self, addr: u16) -> Result<(f32, ConfigReadbackSource), UsbHidError> {
-        if self.profile.dialect.value_format == ValueFormat::Float32
-            && self.prefers_scalar_shadow_for_addr(addr)
-        {
-            if let Some(raw) = self
-                .scalar_shadow
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&addr)
-                .copied()
-            {
-                return Ok((
-                    std::time::Duration::from_secs_f32(
-                        raw as f32 / self.profile.sample_rate as f32,
-                    )
-                    .as_secs_f32()
-                        * 1000.0,
-                    self.shadow_source(addr, false),
-                ));
-            }
-            let raw = self.read_param_word(addr)?;
-            if raw <= 2 {
-                return Ok((0.0, ConfigReadbackSource::Default));
-            }
-            return Ok((
-                std::time::Duration::from_secs_f32(raw as f32 / self.profile.sample_rate as f32)
-                    .as_secs_f32()
-                    * 1000.0,
-                ConfigReadbackSource::Device,
-            ));
+        if self.unanswered_parameter.load(Ordering::Relaxed) {
+            return Err(UsbHidError::Timeout);
         }
-        self.read_config_delay(addr)
-            .map(|v| (v.as_secs_f32() * 1000.0, ConfigReadbackSource::Device))
+        let answer = self.command_keeping_session(request, PARAMETER_READ_TIMEOUT);
+        if matches!(answer, Err(UsbHidError::Timeout)) {
+            self.unanswered_parameter.store(true, Ordering::Relaxed);
+        }
+        answer
     }
 
     /// Read float values from DSP memory starting at `addr`.
-    fn read_floats(&self, addr: u16, count: u8) -> Result<Vec<f32>, UsbHidError> {
+    pub fn read_floats(&self, addr: u16, count: u8) -> Result<Vec<f32>, UsbHidError> {
         let req = commands::read_floats(addr, count, self.dialect());
-        let resp = self.command(&req)?;
+        let resp = self.read_parameters(&req)?;
         match commands::parse_response_for_request(&req, &resp, self.dialect()) {
             Response::Floats(values) => Ok(values),
-            other => Err(UsbHidError::Protocol(format!("read_floats: {other:?}"))),
+            other => Err(UsbHidError::Protocol(format!("read settings: {other}"))),
         }
     }
 
-    pub fn read_dsp_floats(&self, addr: u16, count: u8) -> Result<Vec<f32>, UsbHidError> {
-        self.read_floats(addr, count)
-    }
-
-    fn read_param_words(&self, addr: u16, count: u8) -> Result<Vec<u32>, UsbHidError> {
+    pub fn read_param_words(&self, addr: u16, count: u8) -> Result<Vec<u32>, UsbHidError> {
         let req = commands::read_floats(addr, count, self.dialect());
-        let resp = self.command(&req)?;
-        commands::parse_param_words_response_for_request(&req, &resp)
-            .ok_or_else(|| UsbHidError::Protocol("typed read_floats parse failed".into()))
-    }
-
-    fn read_param_words_be(&self, addr: u16, count: u8) -> Result<Vec<u32>, UsbHidError> {
-        let req = commands::read_floats(addr, count, self.dialect());
-        let resp = self.command(&req)?;
-        commands::parse_param_words_be_response_for_request(&req, &resp).ok_or_else(|| {
-            UsbHidError::Protocol("big-endian typed read_floats parse failed".into())
+        let resp = self.read_parameters(&req)?;
+        commands::parse_param_words_response_for_request(&req, &resp).ok_or_else(|| {
+            let answer = commands::parse_response_for_request(&req, &resp, self.dialect());
+            UsbHidError::Protocol(format!("read settings: {answer}"))
         })
-    }
-
-    pub fn read_dsp_words(&self, addr: u16, count: u8) -> Result<Vec<u32>, UsbHidError> {
-        self.read_param_words(addr, count)
-    }
-
-    fn read_param_word(&self, addr: u16) -> Result<u32, UsbHidError> {
-        self.read_param_words(addr, 1)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| UsbHidError::Protocol("empty typed param response".into()))
-    }
-
-    fn read_param_scalar_u32(&self, addr: u16) -> Result<u32, UsbHidError> {
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => self.read_param_word(addr),
-            ValueFormat::FixedPoint => self
-                .read_param_words_be(addr, 1)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| UsbHidError::Protocol("empty integer param response".into())),
-        }
-    }
-
-    fn read_peq_coeffs(&self, addr: u16) -> Result<[f32; 5], UsbHidError> {
-        // On devices with unreliable selector readback (DSP100), always prefer
-        // shadow state — live reads can return collapsed/bogus values.
-        if self.profile.has_unreliable_selector_readback {
-            return Ok(self
-                .peq_shadow
-                .lock()
-                .map_err(|_| UsbHidError::Protocol("peq shadow poisoned".into()))?
-                .get(&addr)
-                .map(|s| s.coeffs)
-                .unwrap_or(minidsp_protocol::biquad::BYPASS));
-        }
-
-        let values = self.read_floats(addr, 5).unwrap_or_default();
-        if values.len() >= 5 {
-            let coeffs = [values[0], values[1], values[2], values[3], values[4]];
-            if coeffs != [0.0; 5] {
-                return Ok(coeffs);
-            }
-        }
-        // Fallback to shadow for any device if live read returned all zeros
-        Ok(self
-            .peq_shadow
-            .lock()
-            .map_err(|_| UsbHidError::Protocol("peq shadow poisoned".into()))?
-            .get(&addr)
-            .map(|s| s.coeffs)
-            .unwrap_or(minidsp_protocol::biquad::BYPASS))
-    }
-
-    fn read_peq_bypass(&self, addr: u16) -> Option<bool> {
-        self.peq_shadow.lock().ok()?.get(&addr).map(|s| s.bypass)
-    }
-
-    fn read_config_gain_db(&self, addr: u16) -> Result<f32, UsbHidError> {
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => {
-                if self.prefers_scalar_shadow_for_addr(addr) {
-                    if let Some(raw) = self
-                        .scalar_shadow
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&addr)
-                        .copied()
-                    {
-                        return Ok(f32::from_bits(raw));
-                    }
-                }
-                let raw = self.read_param_word(addr)?;
-                if self.prefers_scalar_shadow_for_addr(addr) {
-                    if let Some(value) = sanitize_shadow_preferred_scalar(raw) {
-                        return Ok(value);
-                    }
-                }
-                Ok(f32::from_bits(raw))
-            }
-            ValueFormat::FixedPoint => {
-                let linear = self
-                    .read_floats(addr, 1)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| UsbHidError::Protocol("empty gain response".into()))?;
-                Ok(20.0 * linear.max(1e-10).log10())
-            }
-        }
-    }
-
-    fn read_config_mute(&self, addr: u16) -> Result<bool, UsbHidError> {
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => Ok(self.read_selector_word(addr)? == 1),
-            ValueFormat::FixedPoint => {
-                let value = self
-                    .read_floats(addr, 1)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| UsbHidError::Protocol("empty mute response".into()))?;
-                Ok(value == 0.0)
-            }
-        }
-    }
-
-    fn read_config_delay(&self, addr: u16) -> Result<std::time::Duration, UsbHidError> {
-        let samples = match self.profile.dialect.value_format {
-            ValueFormat::Float32 => {
-                if self.prefers_scalar_shadow_for_addr(addr) {
-                    if let Some(raw) = self
-                        .scalar_shadow
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&addr)
-                        .copied()
-                    {
-                        raw as f32
-                    } else {
-                        let raw = self.read_param_word(addr)?;
-                        if raw <= 2 {
-                            0.0
-                        } else {
-                            raw as f32
-                        }
-                    }
-                } else {
-                    self.read_param_word(addr)? as f32
-                }
-            }
-            ValueFormat::FixedPoint => self
-                .read_param_words_be(addr, 1)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| UsbHidError::Protocol("empty delay response".into()))?
-                as f32,
-        };
-        Ok(std::time::Duration::from_secs_f32(
-            samples / self.profile.sample_rate as f32,
-        ))
-    }
-
-    fn read_config_invert(&self, addr: u16) -> Result<bool, UsbHidError> {
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => Ok(self.read_param_word(addr)? != 0),
-            ValueFormat::FixedPoint => {
-                let value = self
-                    .read_floats(addr, 1)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| UsbHidError::Protocol("empty invert response".into()))?;
-                Ok(value < 0.0)
-            }
-        }
-    }
-
-    pub fn read_channel_invert(&self, addr: u16) -> Result<bool, UsbHidError> {
-        self.read_config_invert(addr)
-    }
-
-    fn read_selector_word(&self, addr: u16) -> Result<u16, UsbHidError> {
-        let raw = self.read_param_word(addr)? as u16;
-        if raw == 1 {
-            if let Some(&shadow) = self
-                .selector_shadow
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&addr)
-            {
-                if shadow != 1 {
-                    return Ok(shadow);
-                }
-            }
-        }
-        Ok(raw)
-    }
-
-    fn selector_shadow_value(&self, addr: u16) -> Option<u16> {
-        self.selector_shadow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&addr)
-            .copied()
-    }
-
-    pub fn read_fir_tap_count(&self, fir_index: u8) -> Result<u16, UsbHidError> {
-        let req = commands::get_num_fir_taps(fir_index);
-        let resp = self.command(&req)?;
-        match commands::parse_response_for_request(&req, &resp, self.dialect()) {
-            Response::FirLoadInfo { max_coeffs } => Ok(max_coeffs),
-            Response::Error(data) => Err(UsbHidError::Protocol(format!(
-                "get_num_fir_taps({fir_index}): device error {data:02x?}"
-            ))),
-            other => Err(UsbHidError::Protocol(format!(
-                "get_num_fir_taps({fir_index}): unexpected response {other:?}"
-            ))),
-        }
     }
 
     /// Read meter values from an array of DSP addresses and convert to dB.
@@ -1879,6 +1306,9 @@ impl DeviceState {
     fn read_meters(&self, addrs: &[u16]) -> Result<Vec<f32>, UsbHidError> {
         if addrs.is_empty() {
             return Ok(vec![]);
+        }
+        if self.has_stopped() {
+            return Ok(vec![SILENT_METER_DB; addrs.len()]);
         }
 
         let mut all_values = Vec::with_capacity(addrs.len());
@@ -1911,8 +1341,8 @@ impl DeviceState {
         let db_values: Vec<f32> = all_values
             .iter()
             .map(|&v| {
-                if !v.is_finite() || v <= -140.0 || v.abs() < 1e-10 {
-                    -140.0
+                if !v.is_finite() || v <= SILENT_METER_DB || v.abs() < 1e-10 {
+                    SILENT_METER_DB
                 } else {
                     v
                 }
@@ -1949,11 +1379,28 @@ impl DeviceState {
     }
 
     pub fn set_volume_db(&self, db: f32) -> Result<(), UsbHidError> {
-        let value = ((-db) * 2.0).round().clamp(0.0, 255.0) as u8;
+        let value = minidsp_protocol::settings::volume_to_raw(db)
+            .ok_or_else(|| UsbHidError::Protocol(format!("volume must be a number, not {db}")))?;
         self.set_volume(value)
     }
 
+    /// Set the volume only if that makes it quieter.
+    pub fn lower_volume_db(&self, db: f32) -> Result<(), UsbHidError> {
+        let value = minidsp_protocol::settings::volume_to_raw(db)
+            .ok_or_else(|| UsbHidError::Protocol(format!("volume must be a number, not {db}")))?;
+        if self.get_master_status()?.volume >= value {
+            return Ok(());
+        }
+        self.set_volume(value)
+    }
+
+    /// For someone who wants it, so a repair that has muted the device leaves it so.
     pub fn set_mute(&self, muted: bool) -> Result<(), UsbHidError> {
+        unfinished().give_up_own_mute();
+        self.write_mute(muted)
+    }
+
+    fn write_mute(&self, muted: bool) -> Result<(), UsbHidError> {
         self.expect_write_ok(&commands::set_mute(muted), "set mute")
     }
 
@@ -1964,7 +1411,7 @@ impl DeviceState {
             )));
         }
 
-        if let Ok(before) = self.read_master_status_once() {
+        if let Ok(before) = self.read_master_status_once(false) {
             if before.source == source {
                 return Ok(());
             }
@@ -1974,10 +1421,18 @@ impl DeviceState {
     }
 
     pub fn set_preset(&self, preset: u8) -> Result<(), UsbHidError> {
+        self.refuse_to_load(preset)?;
         // Route through the verify path so HTTP + CLI callers share the same
         // dropped-PresetComplete fallback as the TCP bridge. 2x4 HD hardware
         // occasionally skips the completion frame after a preset switch.
-        self.set_config_with_verify(preset, commands::PRESET_CHANGE_NORMAL)
+        let mode = self.profile.preset_change_mode();
+        if mode == commands::PRESET_CHANGE_RELOAD_SAME_SLOT
+            && self.get_master_status()?.preset == preset
+            && unfinished().is_selected_loaded()
+        {
+            return Ok(());
+        }
+        self.set_config_with_verify(preset, mode)
     }
 
     pub fn set_dirac_bypass(&self, bypass: bool) -> Result<(), UsbHidError> {
@@ -2002,280 +1457,135 @@ impl DeviceState {
         self.expect_write_ok(&commands::set_dre(enabled), "set dre")
     }
 
-    pub fn copy_preset(&self) -> Result<(), UsbHidError> {
-        self.expect_write_ok_slow(&commands::copy_preset(true), "copy preset")?;
-        // Mirror Device Console's verifyProgram check: read 0xFFA3 and bail if
-        // the device reports a failed flash persist (status > 0x0D).
-        let status = self.read_verify_program_status()?;
-        if !eeprom::is_verify_program_ok(status) {
-            return Err(UsbHidError::Protocol(format!(
-                "verifyProgram failed after CopyPreset: status=0x{:02X} > 0x{:02X}",
-                status,
-                eeprom::VERIFY_PROGRAM_OK_MAX
-            )));
-        }
-        Ok(())
-    }
-
-    fn default_preset_image(&self) -> Result<&'static DefaultPresetImage, UsbHidError> {
-        default_preset_image_for_dsp(self.dsp_version)
-            .ok_or_else(|| UsbHidError::Protocol("default preset reset not supported".into()))
-    }
-
-    fn write_flash_image_block(
-        &self,
-        block_id: u8,
-        block: &[u8],
-        context: &str,
-    ) -> Result<(), UsbHidError> {
-        for (chunk_idx, chunk) in block.chunks(0x20).enumerate() {
-            self.expect_write_ok_slow(
-                &commands::write_flash_block(block_id, chunk, chunk_idx == 0),
-                context,
-            )?;
-        }
-        self.expect_write_ok_slow(&commands::finish_flash_block(block_id), context)?;
-        Ok(())
-    }
-
-    fn write_preset_defaults_locked(&self) -> Result<(), UsbHidError> {
-        let image = self.default_preset_image()?;
-        self.invalidate_snapshot_trust(
-            *self.active_preset.lock().unwrap_or_else(|e| e.into_inner()),
-        );
-        self.write_flash_image_block(
-            FLASH_BLOCK_PRESET_VALUES,
-            &build_preset_values_block(image.params),
-            "write default preset values",
-        )?;
-        self.write_flash_image_block(
-            FLASH_BLOCK_PRESET_BYPASS,
-            &build_preset_bypass_block(image.bypass),
-            "write default preset bypass",
-        )?;
-        let status = self.read_verify_program_status()?;
-        if !eeprom::is_verify_program_ok(status) {
-            return Err(UsbHidError::Protocol(format!(
-                "verifyProgram failed after default preset write: status=0x{:02X} > 0x{:02X}",
-                status,
-                eeprom::VERIFY_PROGRAM_OK_MAX
-            )));
-        }
-        Ok(())
-    }
-
-    fn save_preset_token_locked(&self, preset: u8, token: [u8; 4]) -> Result<(), UsbHidError> {
-        let (hi, lo) = eeprom::token_addr_for_slot(preset);
-        self.expect_write_ok(
-            &commands::write_flash(hi, lo, &token),
-            "save modification token",
-        )
-    }
-
-    pub fn supports_default_preset_reset(&self) -> bool {
-        self.default_preset_image().is_ok()
-    }
-
-    pub fn reset_active_preset_to_defaults(&self) -> Result<u8, UsbHidError> {
-        let _guard = self
-            .try_begin_operation()
-            .ok_or_else(|| UsbHidError::Protocol("device busy".into()))?;
-        let preset = self.get_master_status()?.preset;
-        self.write_preset_defaults_locked()?;
-        let token = random_token_bytes()?;
-        self.save_preset_token_locked(preset, token)?;
-        self.set_config_with_verify(preset, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)?;
-        let snapshot = default_preset_shadow(self.profile(), self.default_preset_image()?);
-        self.store_preset_shadow_snapshot(preset, snapshot);
-        self.mark_snapshot_trusted(preset);
-        Ok(preset)
-    }
-
-    pub fn reset_preset_to_defaults(&self, preset: u8) -> Result<(), UsbHidError> {
-        let _guard = self
-            .try_begin_operation()
-            .ok_or_else(|| UsbHidError::Protocol("device busy".into()))?;
-        self.set_config_with_verify(preset, commands::PRESET_CHANGE_WITHOUT_RESET)?;
-        self.write_preset_defaults_locked()?;
-        let token = random_token_bytes()?;
-        self.save_preset_token_locked(preset, token)?;
-        self.set_config_with_verify(preset, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)?;
-        let snapshot = default_preset_shadow(self.profile(), self.default_preset_image()?);
-        self.store_preset_shadow_snapshot(preset, snapshot);
-        self.mark_snapshot_trusted(preset);
-        Ok(())
-    }
-
-    pub fn initialize_all_presets_to_defaults(&self, reboot: bool) -> Result<(), UsbHidError> {
-        let _guard = self
-            .try_begin_operation()
-            .ok_or_else(|| UsbHidError::Protocol("device busy".into()))?;
-        self.set_config_with_verify(0, commands::PRESET_CHANGE_WITHOUT_RESET)?;
-        self.write_preset_defaults_locked()?;
-        self.save_preset_token_locked(0, RECOVERY_MODIFICATION_TOKEN)?;
-        self.set_config_with_verify(0, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)?;
-        self.copy_preset()?;
-
-        let mut all_tokens = Vec::with_capacity(self.profile.presets as usize * 4);
-        for _ in 0..self.profile.presets {
-            all_tokens.extend_from_slice(&RECOVERY_MODIFICATION_TOKEN);
-        }
-        self.expect_write_ok(
-            &commands::write_flash(eeprom::TOKENS_ADDR.0, eeprom::TOKENS_ADDR.1, &all_tokens),
-            "write recovery modification tokens",
-        )?;
-
-        let snapshot = default_preset_shadow(self.profile(), self.default_preset_image()?);
-        for preset in 0..self.profile.presets {
-            self.store_preset_shadow_snapshot(preset, snapshot.clone());
-            self.mark_snapshot_trusted(preset);
-        }
-
-        if reboot {
-            self.reboot_device()?;
-        }
-        Ok(())
-    }
-
     pub fn reboot_device(&self) -> Result<(), UsbHidError> {
         self.send_reboot_command(&commands::enter_bootloader(), "enter bootloader reboot")
     }
 
     pub fn supports_bass_management(&self) -> bool {
-        self.profile
-            .dsp_table
-            .and_then(|table| table.bass_management)
-            .is_some()
+        self.bm_matrix(BmMixer::Output).is_ok()
     }
 
-    fn require_bm_table(
+    fn bm_matrix(&self, mixer: BmMixer) -> Result<RoutingMatrix, UsbHidError> {
+        let table = self.profile.dsp_table;
+        table
+            .and_then(|table| table.bm_mixer(mixer))
+            .ok_or_else(|| UsbHidError::Protocol("bass management unsupported".into()))
+    }
+
+    /// The mute and gain addresses of a bass-management channel.
+    fn bm_channel(&self, ch: u8) -> Result<(u16, u16), UsbHidError> {
+        self.bm_matrix(BmMixer::Bass)?;
+        let table = self.profile.dsp_table;
+        let input = table.and_then(|table| table.inputs.get(usize::from(ch)));
+        input
+            .and_then(|input| input.mute.zip(input.gain))
+            .ok_or_else(|| UsbHidError::OutOfRange(format!("bm channel {ch} out of range")))
+    }
+
+    fn read_bm(
         &self,
-    ) -> Result<&'static minidsp_protocol::device::dsp::BassManagement, UsbHidError> {
-        self.profile
-            .dsp_table
-            .and_then(|table| table.bass_management)
-            .ok_or_else(|| UsbHidError::Protocol("device does not support bass management".into()))
+        settings: impl Fn(&DeviceProfile) -> Vec<Setting>,
+    ) -> Result<(PresetShadowState, ConfigReadback), UsbHidError> {
+        let mut reading = self.read_active(settings)?;
+        let mut readback = ConfigReadback::default();
+        reading.report_to(&mut readback);
+        match readback.fields.iter().find_map(|field| field.error.clone()) {
+            Some(error) => Err(UsbHidError::Protocol(error)),
+            None => Ok((reading.contents, readback)),
+        }
     }
 
-    fn check_bm_channel(ch: u8) -> Result<(), UsbHidError> {
-        if ch >= Self::BM_NUM_CHANNELS {
-            return Err(UsbHidError::Protocol(format!(
-                "bm channel {ch} out of range (0..{})",
-                Self::BM_NUM_CHANNELS
-            )));
+    /// Read what one input adds to the bass sum.
+    pub fn read_bm_channel(&self, ch: u8) -> Result<BmChannelConfig, UsbHidError> {
+        self.bm_channel(ch)?;
+        let settings = |profile: &DeviceProfile| reading::bm_channel_settings(profile, ch);
+        let contents = self.read_bm(settings)?.0;
+        reading::bm_channel(&self.profile, &contents, ch)
+            .ok_or_else(|| UsbHidError::Protocol("bass management unsupported".into()))
+    }
+
+    /// Set what one input adds to the bass sum; only the fields `patch` has.
+    pub fn set_bm_channel(&self, ch: u8, patch: BmChannelPatch) -> Result<(), UsbHidError> {
+        let (mute, gain) = self.bm_channel(ch)?;
+        if patch.muted == Some(true) {
+            self.set_channel_mute(mute, true)?;
+        }
+        if let Some(gain_db) = patch.gain_db {
+            self.set_channel_gain(gain, gain_db, true)?;
+        }
+        if patch.muted == Some(false) {
+            self.set_channel_mute(mute, false)?;
         }
         Ok(())
     }
 
-    pub fn read_bm_channel(&self, ch: u8) -> Result<BmChannelConfig, UsbHidError> {
-        let bm = self.require_bm_table()?;
-        Self::check_bm_channel(ch)?;
-        let status_addr = bm.gain_status_base + ch as u16;
-        let gain_addr = bm.gain_base + ch as u16;
-        let muted = self.read_param_word(status_addr)? as u16 == 1;
-        let gain_db = self.read_config_gain_db(gain_addr)?;
-        Ok(BmChannelConfig {
-            index: ch,
-            muted,
-            gain_db,
-        })
-    }
-
-    pub fn set_bm_channel_gain(&self, ch: u8, gain_db: f32) -> Result<(), UsbHidError> {
-        let bm = self.require_bm_table()?;
-        Self::check_bm_channel(ch)?;
-        let addr = bm.gain_base + ch as u16;
-        self.set_channel_gain(addr, gain_db)
-    }
-
-    pub fn set_bm_channel_mute(&self, ch: u8, muted: bool) -> Result<(), UsbHidError> {
-        let bm = self.require_bm_table()?;
-        Self::check_bm_channel(ch)?;
-        let addr = bm.gain_status_base + ch as u16;
-        self.set_channel_mute(addr, muted)
-    }
-
-    pub fn read_bm_mixer_cell(&self, row: u8, col: u8) -> Result<BmMixerCellConfig, UsbHidError> {
-        let bm = self.require_bm_table()?;
-        let mixer = bm.bm_routing;
-        let status_addr = mixer.status_addr(row, col).ok_or_else(|| {
-            UsbHidError::Protocol(format!(
+    fn bm_cell(&self, mixer: BmMixer, row: u8, col: u8) -> Result<Route, UsbHidError> {
+        let matrix = self.bm_matrix(mixer)?;
+        matrix.route(row, col).ok_or_else(|| {
+            UsbHidError::OutOfRange(format!(
                 "bm mixer cell ({row},{col}) out of range ({}x{})",
-                mixer.rows, mixer.cols
+                matrix.inputs(),
+                matrix.outputs()
             ))
-        })?;
-        let gain_addr = mixer.gain_addr(row, col).expect("validated by status_addr");
-        let polarity_addr = mixer
-            .polarity_addr(row, col)
-            .expect("validated by status_addr");
-        Ok(BmMixerCellConfig {
-            row,
-            col,
-            enabled: self.read_param_word(status_addr)? as u16 == 2,
-            gain_db: self.read_config_gain_db(gain_addr)?,
-            polarity_inverted: self.read_param_word(polarity_addr)? as u16 != 0,
         })
     }
 
+    /// Read one cell of a bass-management matrix.
+    pub fn read_bm_mixer_cell(
+        &self,
+        mixer: BmMixer,
+        row: u8,
+        col: u8,
+    ) -> Result<BmMixerCellConfig, UsbHidError> {
+        self.bm_cell(mixer, row, col)?;
+        let settings = |profile: &DeviceProfile| reading::bm_row_settings(profile, mixer, row);
+        let contents = self.read_bm(settings)?.0;
+        let cells = reading::bm_row(&self.profile, &contents, mixer, row);
+        cells
+            .into_iter()
+            .find(|cell| cell.col == col)
+            .ok_or_else(|| UsbHidError::Protocol("bass management unsupported".into()))
+    }
+
+    /// Set one cell of a bass-management matrix; only the fields `patch` has.
     pub fn set_bm_mixer_cell(
         &self,
+        mixer: BmMixer,
         row: u8,
         col: u8,
         patch: BmMixerCellPatch,
     ) -> Result<(), UsbHidError> {
-        let bm = self.require_bm_table()?;
-        let mixer = bm.bm_routing;
-        let status_addr = mixer.status_addr(row, col).ok_or_else(|| {
-            UsbHidError::Protocol(format!(
-                "bm mixer cell ({row},{col}) out of range ({}x{})",
-                mixer.rows, mixer.cols
-            ))
-        })?;
-        let gain_addr = mixer.gain_addr(row, col).expect("validated by status_addr");
-        let polarity_addr = mixer
-            .polarity_addr(row, col)
-            .expect("validated by status_addr");
-        if let Some(gain_db) = patch.gain_db {
-            self.set_channel_gain(gain_addr, gain_db)?;
+        let cell = self.bm_cell(mixer, row, col)?;
+        if patch.polarity_inverted.is_some() && cell.polarity.is_none() {
+            return Err(UsbHidError::Protocol(
+                "polarity of a mixer cell is unsupported on this model".into(),
+            ));
         }
-        if let Some(enabled) = patch.enabled {
-            self.write_dsp_selector_u32(status_addr, if enabled { 2 } else { 1 })?;
+        if patch.enabled == Some(false) {
+            self.set_route_enabled(cell.status, false, true)?;
         }
-        if let Some(polarity_inverted) = patch.polarity_inverted {
-            self.set_invert(polarity_addr, polarity_inverted)?;
+        if let (Some(gain_db), Some(addr)) = (patch.gain_db, cell.gain) {
+            self.set_channel_gain(addr, gain_db, true)?;
+        }
+        if let (Some(inverted), Some(addr)) = (patch.polarity_inverted, cell.polarity) {
+            self.set_invert(addr, inverted)?;
+        }
+        if patch.enabled == Some(true) {
+            self.set_route_enabled(cell.status, true, true)?;
         }
         Ok(())
     }
 
-    pub fn set_bm_channel(&self, ch: u8, patch: BmChannelPatch) -> Result<(), UsbHidError> {
-        if let Some(gain_db) = patch.gain_db {
-            self.set_bm_channel_gain(ch, gain_db)?;
-        }
-        if let Some(muted) = patch.muted {
-            self.set_bm_channel_mute(ch, muted)?;
-        }
-        Ok(())
-    }
-
+    /// Read the whole bass management: the channels and both matrices.
     pub fn read_bass_management_state(&self) -> Result<BmStateConfig, UsbHidError> {
-        let bm = self.require_bm_table()?;
-        let mixer = bm.bm_routing;
-        let mut channels = Vec::with_capacity(Self::BM_NUM_CHANNELS as usize);
-        for ch in 0..Self::BM_NUM_CHANNELS {
-            channels.push(self.read_bm_channel(ch)?);
-        }
-        let mut mixer_cells = Vec::with_capacity(mixer.cell_count() as usize);
-        for row in 0..mixer.rows {
-            for col in 0..mixer.cols {
-                mixer_cells.push(self.read_bm_mixer_cell(row, col)?);
-            }
-        }
-        Ok(BmStateConfig {
-            channels,
-            mixer: mixer_cells,
-            rows: mixer.rows,
-            cols: mixer.cols,
-        })
+        self.bm_matrix(BmMixer::Bass)?;
+        let (contents, readback) = self.read_bm(reading::bass_management_settings)?;
+        reading::bass_management(&self.profile, &contents)
+            .map(|state| BmStateConfig {
+                readback: Some(readback),
+                ..state
+            })
+            .ok_or_else(|| UsbHidError::Protocol("bass management unsupported".into()))
     }
 
     pub fn read_verify_program_status(&self) -> Result<u8, UsbHidError> {
@@ -2284,247 +1594,425 @@ impl DeviceState {
         let resp = self.command_with_timeout(&req, SLOW_COMMAND_TIMEOUT)?;
         match commands::parse_response_for_request(&req, &resp, self.dialect()) {
             Response::FlashData(data) if !data.is_empty() => Ok(data[0]),
-            Response::FlashData(_) => Err(UsbHidError::Protocol(
-                "verify-program read returned empty payload".into(),
-            )),
-            other => Err(UsbHidError::Protocol(format!(
-                "verify-program ReadFlash unexpected response: {other:?}"
-            ))),
+            other => Err(UsbHidError::Protocol(format!("verifyProgram: {other}"))),
         }
     }
 
     // -- DSP writes --
 
-    #[allow(dead_code)]
     pub fn write_biquad(&self, addr: u16, coeffs: &[f32; 5]) -> Result<(), UsbHidError> {
+        accept(biquad::refusal(coeffs))?;
+        let _bank = self.hold_preset();
         debug!("write_biquad start addr=0x{addr:04x}");
         self.expect_write_ok(
             &commands::write_biquad(addr, coeffs, self.dialect()),
             "write biquad",
         )?;
         debug!("write_biquad done addr=0x{addr:04x}");
-        if let Ok(mut shadow) = self.peq_shadow.lock() {
-            let entry = shadow.entry(addr).or_insert(PeqShadow {
-                coeffs: minidsp_protocol::biquad::BYPASS,
-                bypass: false,
-            });
-            entry.coeffs = *coeffs;
-            self.known_peq_coeff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr);
-        }
+        self.note_coefficients(addr, *coeffs);
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn bypass_filter(&self, addr: u16, bypass: bool) -> Result<(), UsbHidError> {
+        self.write_filter_bypass(addr, bypass)?;
+        self.keep_out_of_measurement(addr);
+        Ok(())
+    }
+
+    fn write_filter_bypass(&self, addr: u16, bypass: bool) -> Result<(), UsbHidError> {
+        let _bank = self.hold_preset();
         debug!("bypass_filter start addr=0x{addr:04x} bypass={bypass}");
         self.expect_write_ok(
             &commands::bypass_filter(addr, bypass, self.dialect()),
             "bypass filter",
         )?;
         debug!("bypass_filter done addr=0x{addr:04x} bypass={bypass}");
-        if let Ok(mut shadow) = self.peq_shadow.lock() {
-            let entry = shadow.entry(addr).or_insert(PeqShadow {
-                coeffs: minidsp_protocol::biquad::BYPASS,
-                bypass: false,
-            });
-            entry.bypass = bypass;
-            self.known_peq_bypass
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr);
+        self.note_filter_bypass(addr, bypass);
+        Ok(())
+    }
+
+    /// Switch several filters to bypass or back, on most models at once.
+    pub fn bypass_filters(&self, addrs: &[u16], bypass: bool) -> Result<(), UsbHidError> {
+        let _bank = self.hold_preset();
+        for write in self.profile.bypass_filters(addrs, bypass) {
+            self.expect_write_ok(&write, "bypass filters")?;
+        }
+        for &addr in addrs {
+            self.note_filter_bypass(addr, bypass);
+            self.keep_out_of_measurement(addr);
         }
         Ok(())
     }
 
     // -- Measurement mode --
 
-    /// Snapshot every PEQ band on the device and then bypass all of them so
-    /// a REW sweep sees an unfiltered signal path. The snapshot is stashed
-    /// in `saved_peq` so a later [`restore_measurement_mode`] can roll back.
-    pub fn enter_measurement_mode(&self) -> Result<(), UsbHidError> {
+    /// Bypass every PEQ band, remembering which bands already were bypassed.
+    /// Refused while a measurement is active, and when the current switches
+    /// aren't known: guessing would activate filters the user had switched off.
+    pub fn begin_measurement(&self) -> Result<(), UsbHidError> {
         let table = self
             .profile
             .dsp_table
             .ok_or_else(|| UsbHidError::Protocol("measurement mode unsupported".into()))?;
+        if let Some(saved) = self.saved_measurement() {
+            return Err(UsbHidError::Conflict(format!(
+                "measurement mode is already active on preset {}",
+                saved.preset
+            )));
+        }
+        let preset = self.get_master_status()?.preset;
+        let is_stored = self.refresh_active_preset()?;
 
-        let mut bands: Vec<(u16, [f32; 5], bool)> = Vec::new();
-
-        for input in table.inputs {
-            for band in input.peq {
-                let coeffs = self.read_peq_coeffs(band.addr)?;
-                let bypass = self.read_peq_bypass(band.addr).unwrap_or(false);
-                bands.push((band.addr, coeffs, bypass));
+        let mut bands = Vec::new();
+        {
+            let trusted = is_stored || self.is_trusted(preset);
+            let known = lock(&self.known_peq_bypass).clone();
+            let peq = table
+                .inputs
+                .iter()
+                .flat_map(|input| input.peq)
+                .chain(table.outputs.iter().flat_map(|output| output.peq));
+            for band in peq {
+                let bypass = lock(&self.peq_shadow).get(&band.addr).map(|s| s.bypass);
+                match bypass {
+                    Some(bypass) if trusted || known.contains(&band.addr) => {
+                        bands.push((band.addr, bypass));
+                    }
+                    _ => {
+                        return Err(UsbHidError::Conflict(
+                            "it isn't known which filters of this preset are bypassed; import a snapshot, reset the filters or write them with their bypass state first"
+                                .into(),
+                        ));
+                    }
+                }
             }
         }
-        for output in table.outputs {
-            for band in output.peq {
-                let coeffs = self.read_peq_coeffs(band.addr)?;
-                let bypass = self.read_peq_bypass(band.addr).unwrap_or(false);
-                bands.push((band.addr, coeffs, bypass));
-            }
+
+        lock(&MEASUREMENTS).insert(self.serial, SavedPeqState { preset, bands });
+        if let Err(err) = self.persist_measurement() {
+            self.end_measurement_if(|_| true);
+            return Err(err);
         }
-
-        // Snapshot before mutating so a failure mid-loop still has the state
-        // captured for an eventual restore.
-        *self.saved_peq.lock().unwrap_or_else(|e| e.into_inner()) = Some(SavedPeqState {
-            bands: bands.clone(),
-        });
-
-        for &(addr, _, _) in &bands {
-            self.bypass_filter(addr, true)?;
-        }
-
-        info!(
-            "measurement mode: saved and bypassed {} PEQ bands",
-            bands.len()
-        );
         Ok(())
     }
 
-    /// Restore PEQ state captured by [`enter_measurement_mode`]. Errors if
-    /// no snapshot is currently stored.
-    pub fn restore_measurement_mode(&self) -> Result<(), UsbHidError> {
+    /// The second half of entering measurement mode. It can be repeated.
+    pub fn bypass_measured_filters(&self) -> Result<(), UsbHidError> {
+        let saved = self.measurement_on_active_preset()?;
+        self.in_one_preset(Some(saved.preset), |watch| {
+            saved.bands.iter().try_for_each(|&(addr, _)| {
+                self.write_filter_bypass(addr, true)?;
+                watch.check()
+            })
+        })?;
+        info!("measurement mode: bypassed {} PEQ bands", saved.bands.len());
+        Ok(())
+    }
+
+    fn measurement_on_active_preset(&self) -> Result<SavedPeqState, UsbHidError> {
         let saved = self
-            .saved_peq
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| UsbHidError::Protocol("no saved measurement mode state".into()))?;
-        self.restore_measurement_mode_with(&saved)?;
-        *self.saved_peq.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(())
+            .saved_measurement()
+            .ok_or_else(|| UsbHidError::Conflict("measurement mode is not active".into()))?;
+        let preset = self.get_master_status()?.preset;
+        if preset != saved.preset {
+            return Err(UsbHidError::Conflict(format!(
+                "measurement mode was entered on preset {}, but preset {preset} is active",
+                saved.preset
+            )));
+        }
+        Ok(saved)
     }
 
-    /// Restore PEQ state from an externally-provided snapshot. Uses a safe
-    /// three-phase write ordering that mirrors the desktop daemon's
-    /// `build_measurement_restore_batches`: bypass every affected band
-    /// first (so mid-stream coefficient writes don't cause audible
-    /// discontinuities), then write coefficients, then restore the saved
-    /// per-band bypass bits.
-    pub fn restore_measurement_mode_with(&self, saved: &SavedPeqState) -> Result<(), UsbHidError> {
-        for &(addr, _, _) in &saved.bands {
-            self.bypass_filter(addr, true)?;
-        }
-        for &(addr, coeffs, _) in &saved.bands {
-            self.write_biquad(addr, &coeffs)?;
-        }
-        for &(addr, _, bypass) in &saved.bands {
-            self.bypass_filter(addr, bypass)?;
-        }
-
+    /// Put back the bypass switches saved by `begin_measurement`. They stay
+    /// saved until every write succeeded.
+    pub fn restore_measurement_mode(&self) -> Result<(), UsbHidError> {
+        let saved = self.measurement_on_active_preset()?;
+        self.in_one_preset(Some(saved.preset), |watch| {
+            saved.bands.iter().try_for_each(|&(addr, bypass)| {
+                self.write_filter_bypass(addr, bypass)?;
+                watch.check()
+            })
+        })?;
+        lock(&MEASUREMENTS).remove(&self.serial);
         info!("measurement mode: restored {} PEQ bands", saved.bands.len());
         Ok(())
     }
 
-    /// Read the currently-saved measurement-mode snapshot, if any.
-    #[allow(dead_code)]
-    pub fn saved_measurement_state(&self) -> Option<SavedPeqState> {
-        self.saved_peq
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    fn saved_measurement(&self) -> Option<SavedPeqState> {
+        lock(&MEASUREMENTS).get(&self.serial).cloned()
     }
 
-    /// Overwrite the saved measurement-mode snapshot. `None` clears it.
-    #[allow(dead_code)]
-    pub fn set_saved_measurement_state(&self, state: Option<SavedPeqState>) {
-        *self.saved_peq.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    pub(crate) fn is_measuring(&self) -> bool {
+        self.saved_measurement().is_some()
     }
 
-    // -- PEQ shadow NVS persistence --
-    //
-    // The in-memory `peq_shadow` is re-read from the device on every boot,
-    // which is fine for selector-reliable hardware. On the 2x4 HD / DSP100
-    // class of devices the live readback is unreliable (see
-    // `has_unreliable_selector_readback`), so losing the shadow on reboot
-    // effectively loses the user's last ezBEQ load. Persisting the shadow
-    // to NVS closes that gap without adding any always-on flash wear — we
-    // only write on explicit commit boundaries (full-config POST,
-    // measurement-mode transitions).
-
-    /// Load the PEQ shadow from NVS, merging entries onto whatever
-    /// `build_peq_shadow` seeded. Missing keys or decode failures are
-    /// non-fatal — we just log and keep the in-memory default.
-    pub fn load_peq_shadow_from_nvs(&self, nvs: &EspDefaultNvsPartition) {
-        let ns = match EspNvs::<NvsDefault>::new(nvs.clone(), PEQ_NVS_NAMESPACE, false) {
-            Ok(ns) => ns,
-            Err(e) => {
-                warn!("peq shadow NVS open (ro) failed: {e}");
-                return;
-            }
-        };
-        let key = peq_nvs_key(self.serial);
-        // Size the buffer to the blob: a fixed 8 KiB buffer plus a decoded
-        // copy cost 12 KB of RAM at every reconnect.
-        let len = match ns.blob_len(&key) {
-            Ok(Some(len)) if len <= PEQ_SHADOW_MAX_BYTES => len,
-            Ok(Some(len)) => {
-                warn!("peq shadow NVS blob under key {key} is {len} bytes — ignoring");
-                return;
-            }
-            Ok(None) => {
-                debug!("peq shadow: no NVS blob under {key}");
-                return;
-            }
-            Err(e) => {
-                warn!("peq shadow NVS read failed: {e}");
-                return;
-            }
-        };
-        let mut buf = vec![0u8; len];
-        match ns.get_blob(&key, &mut buf) {
-            Ok(Some(blob)) => {
-                // Unknown addresses are inserted too, so later reads see them.
-                let mut shadow = self.peq_shadow.lock().unwrap_or_else(|e| e.into_inner());
-                match decode_peq_shadow_into(blob, &mut shadow) {
-                    Some(merged) => {
-                        info!("peq shadow: restored {merged} bands from NVS (key {key})")
-                    }
-                    None => {
-                        warn!("peq shadow NVS blob under key {key} failed to decode — ignoring")
-                    }
-                }
-            }
-            Ok(None) => {
-                debug!("peq shadow: no NVS blob under {key}");
-            }
-            Err(e) => {
-                warn!("peq shadow NVS read failed: {e}");
+    /// A switch written on purpose during a measurement keeps its new value
+    /// when the measurement ends.
+    fn keep_out_of_measurement(&self, addr: u16) {
+        let active = *lock(&self.active_preset);
+        let mut measurements = lock(&MEASUREMENTS);
+        if let Some(state) = measurements
+            .get_mut(&self.serial)
+            .filter(|state| active == Some(state.preset))
+        {
+            state.bands.retain(|&(band, _)| band != addr);
+            if state.bands.is_empty() {
+                measurements.remove(&self.serial);
             }
         }
     }
 
-    /// Save the current PEQ shadow to NVS. Intended to be called at commit
-    /// boundaries — on every `/config` POST tail, after measurement-mode
-    /// enter/restore, etc. — not on every individual biquad write.
-    pub fn save_peq_shadow_to_nvs(&self, nvs: &EspDefaultNvsPartition) {
-        let ns = match EspNvs::<NvsDefault>::new(nvs.clone(), PEQ_NVS_NAMESPACE, true) {
-            Ok(ns) => ns,
-            Err(e) => {
-                warn!("peq shadow NVS open (rw) failed: {e}");
-                return;
-            }
+    /// Every filter is bypassed during a measurement. A copy made meanwhile
+    /// would lose which ones the user had switched on.
+    pub(crate) fn refuse_while_measuring(
+        &self,
+        copied: impl Fn(u8) -> bool,
+    ) -> Result<(), UsbHidError> {
+        match self.saved_measurement() {
+            Some(saved) if copied(saved.preset) => Err(UsbHidError::Conflict(format!(
+                "measurement mode is active on preset {}; end it first",
+                saved.preset
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn refuse_copy_of_measurement(&self) -> Result<(), UsbHidError> {
+        self.refuse_while_measuring(|preset| preset == commands::COPIED_PRESET)
+    }
+
+    /// The filters stay bypassed over a restart, so the switches to put back
+    /// must survive it too. Writes only on a change.
+    fn persist_measurement(&self) -> Result<(), UsbHidError> {
+        let Some(nvs) = self.nvs.get() else {
+            return Ok(());
         };
-        let key = peq_nvs_key(self.serial);
-        let shadow = self.peq_shadow.lock().unwrap_or_else(|e| e.into_inner());
-        let blob = encode_peq_shadow(&shadow);
-        drop(shadow);
-        if blob.len() > PEQ_SHADOW_MAX_BYTES {
-            warn!(
-                "peq shadow NVS encode too large ({} > {PEQ_SHADOW_MAX_BYTES}) — skipping persist",
-                blob.len()
-            );
+        let key = measurement_nvs_key(self.serial);
+        EspNvs::<NvsDefault>::new(nvs.clone(), PEQ_NVS_NAMESPACE, true)
+            .and_then(|ns| {
+                let Some(saved) = self.saved_measurement() else {
+                    return ns.remove(&key).map(|_| ());
+                };
+                let blob = encode_measurement(&saved);
+                let mut stored = vec![0u8; ns.blob_len(&key)?.unwrap_or(0)];
+                if ns.get_blob(&key, &mut stored)? == Some(blob.as_slice()) {
+                    return Ok(());
+                }
+                ns.set_blob(&key, &blob)
+            })
+            .map_err(|err| {
+                UsbHidError::Protocol(format!("cannot save the measurement state: {err}"))
+            })
+    }
+
+    pub(crate) fn persist_measurement_or_warn(&self) {
+        if let Err(err) = self.persist_measurement() {
+            warn!("{err}");
+        }
+    }
+
+    fn load_measurement(&self, nvs: &EspDefaultNvsPartition) {
+        if !lock(&MEASUREMENTS_LOADED).insert(self.serial) {
             return;
         }
-        match ns.set_blob(&key, &blob) {
-            Ok(()) => debug!(
-                "peq shadow: persisted {} bytes to NVS key {key}",
-                blob.len()
-            ),
-            Err(e) => warn!("peq shadow NVS write failed: {e}"),
+        let key = measurement_nvs_key(self.serial);
+        let Ok(ns) = EspNvs::<NvsDefault>::new(nvs.clone(), PEQ_NVS_NAMESPACE, false) else {
+            return;
+        };
+        let Ok(Some(len)) = ns.blob_len(&key) else {
+            return;
+        };
+        let mut stored = vec![0u8; len];
+        let blob = ns.get_blob(&key, &mut stored).ok().flatten();
+        let Some(saved) = blob.and_then(decode_measurement) else {
+            warn!("the saved measurement state is unreadable");
+            return;
+        };
+        info!(
+            "measurement mode is still active on preset {}",
+            saved.preset
+        );
+        lock(&MEASUREMENTS).insert(self.serial, saved);
+    }
+
+    /// Returns whether there was one to end.
+    pub(crate) fn end_measurement_if(&self, replaced: impl Fn(u8) -> bool) -> bool {
+        let mut measurements = lock(&MEASUREMENTS);
+        let is_over = measurements
+            .get(&self.serial)
+            .is_some_and(|state| replaced(state.preset));
+        if is_over {
+            measurements.remove(&self.serial);
+        }
+        is_over
+    }
+
+    /// The preset the last status answer or preset change named.
+    pub(crate) fn last_known_preset(&self) -> Option<u8> {
+        *lock(&self.active_preset)
+    }
+
+    /// Changes whenever the MiniDSP reloads a preset by itself.
+    pub(crate) fn preset_reloads(&self) -> u32 {
+        self.bus.preset_reloads()
+    }
+
+    pub fn load_known_presets(&self, nvs: &EspDefaultNvsPartition) {
+        let _ = self.nvs.set(nvs.clone());
+        self.load_measurement(nvs);
+        let tokens = match read_patiently(|| self.read_modification_tokens()) {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                warn!("cannot read the modification tokens: {err}");
+                return;
+            }
+        };
+        let root = crate::storage::full_path("");
+        let root = Path::new(&root);
+        if let Err(err) = self.forget_what_old_versions_changed(nvs, root, &tokens) {
+            warn!("cannot store that the presets are unknown: {err}");
+            return;
+        }
+        if self.reads_stored_presets().unwrap_or(false) {
+            let forgotten = known_presets::forget(root, self.serial, self.profile.presets);
+            if let Err(err) = forgotten {
+                warn!("cannot delete what was stored about the presets: {err}");
+            }
+            return;
+        }
+        let known = known_presets::load(root, &self.profile, self.serial, &tokens);
+        for (slot, preset) in known {
+            info!(
+                "preset {slot}: contents {}",
+                if preset.complete {
+                    "known"
+                } else {
+                    "not known completely"
+                }
+            );
+            self.store_preset_shadow_snapshot(slot, preset.contents);
+            if preset.complete {
+                self.mark_snapshot_trusted(slot);
+            } else {
+                self.records().in_doubt.insert(slot);
+            }
+        }
+        self.records().unsaved.clear();
+    }
+
+    fn forget_what_old_versions_changed(
+        &self,
+        nvs: &EspDefaultNvsPartition,
+        root: &Path,
+        tokens: &HashMap<u8, [u8; 4]>,
+    ) -> std::io::Result<()> {
+        let Ok(copies) = EspNvs::<NvsDefault>::new(nvs.clone(), PEQ_NVS_NAMESPACE, true) else {
+            return Ok(());
+        };
+        let copy = format!("s{:08x}", self.serial);
+        if !matches!(copies.blob_len(&copy), Ok(Some(_))) {
+            return Ok(());
+        }
+        info!("an older version changed filters without a new token: no preset is known");
+        known_presets::mark_unknown(root, self.serial, tokens)?;
+        let _ = copies.remove(&copy);
+        Ok(())
+    }
+
+    /// Store what is known about presets that have changed, or read one of them if
+    /// the MiniDSP shows its presets. Returns whether that brought anything new.
+    pub fn save_changed_presets_when_due(&self) -> bool {
+        let is_due = {
+            let records = self.records();
+            !records.unsaved.is_empty() && records.save_at.is_none_or(|at| Instant::now() >= at)
+        };
+        if !is_due || unfinished().is_updating(Instant::now()) {
+            return false;
+        }
+        let _saving = lock(&SAVING_PRESETS);
+        let Some(operation) = self.try_begin_operation() else {
+            return false;
+        };
+        if self.has_read_stored_presets() {
+            return self.read_changed_preset();
+        }
+        let changed = self.take_changed_presets();
+        drop(operation);
+        self.save_presets(changed, crate::is_playing);
+        true
+    }
+
+    /// Others get the MiniDSP before the next preset is read.
+    fn read_changed_preset(&self) -> bool {
+        self.persist_measurement_or_warn();
+        let Some(preset) = self.records().unsaved.pop_first() else {
+            return false;
+        };
+        if let Err(err) = self.refresh_preset(preset) {
+            warn!("cannot read preset {preset}: {err}");
+            let mut records = self.records();
+            records.unsaved.insert(preset);
+            records.save_at = Some(Instant::now() + SAVE_RETRY_DELAY);
+            return false;
+        }
+        if !self.records().unsaved.is_empty() {
+            crate::wake_main_loop();
+        }
+        true
+    }
+
+    pub fn save_changed_presets(&self) {
+        let _saving = lock(&SAVING_PRESETS);
+        if self.has_read_stored_presets() {
+            self.persist_measurement_or_warn();
+            return;
+        }
+        self.save_presets(self.take_changed_presets(), || false);
+    }
+
+    fn take_changed_presets(&self) -> Vec<(u8, KnownPreset)> {
+        let (slots, tokens, unconfirmed) = {
+            let mut records = self.records();
+            let slots = std::mem::take(&mut records.unsaved);
+            records.renewed.retain(|slot| !slots.contains(slot));
+            let unfinished = unfinished();
+            (slots, unfinished.tokens(), unfinished.unconfirmed())
+        };
+        let reports_changes = self.profile.dialect.value_format == ValueFormat::Float32;
+        slots
+            .into_iter()
+            .filter_map(|slot| {
+                let preset = KnownPreset {
+                    token: *tokens.get(&slot)?,
+                    unconfirmed_token: unconfirmed.get(&slot).copied(),
+                    complete: reports_changes && self.is_trusted(slot),
+                    contents: self.preset_contents(slot).unwrap_or_default(),
+                };
+                Some((slot, preset))
+            })
+            .collect()
+    }
+
+    fn save_presets(&self, changed: Vec<(u8, KnownPreset)>, wait: fn() -> bool) {
+        if changed.is_empty() {
+            return;
+        }
+        self.persist_measurement_or_warn();
+        let root = crate::storage::full_path("");
+        for (slot, preset) in changed {
+            if wait() {
+                self.records().unsaved.insert(slot);
+                continue;
+            }
+            match known_presets::save(Path::new(&root), self.serial, slot, &preset) {
+                Ok(()) => debug!("preset {slot} saved, complete: {}", preset.complete),
+                Err(err) => {
+                    warn!("cannot save what is known about preset {slot}: {err}");
+                    let mut records = self.records();
+                    records.unsaved.insert(slot);
+                    records.save_at = Some(Instant::now() + SAVE_RETRY_DELAY);
+                }
+            }
         }
     }
 
@@ -2538,13 +2026,23 @@ impl DeviceState {
     /// switch. The command send is allowed to time out — we then confirm
     /// the switch actually happened by polling master status.
     pub fn set_config_with_verify(&self, preset: u8, reset_mode: u8) -> Result<(), UsbHidError> {
-        // The 2x4 HD can take several seconds to emit `RESP_PRESET_COMPLETE`.
-        // Timing out too early forces the USB timeout-recovery path on every
-        // normal preset switch, which is both noisy and unstable under stress.
-        const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-        const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+        let active = self.switch_preset(preset, reset_mode)?;
+        if active != preset {
+            return Err(UsbHidError::Protocol(format!(
+                "the device was switched to preset {active} at the same moment"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the active preset after the switch: another one if someone has
+    /// selected it at the same moment.
+    fn switch_preset(&self, preset: u8, reset_mode: u8) -> Result<u8, UsbHidError> {
+        // The 2x4 HD can take several seconds to emit `RESP_PRESET_COMPLETE`,
+        // and about as long to answer the first status read after the ACK.
+        const SEND_TIMEOUT: Duration = Duration::from_secs(12);
+        const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
         const VERIFY_POLL_DELAY: Duration = Duration::from_millis(100);
-        const POST_SET_CONFIG_SETTLE_DELAY: Duration = Duration::from_secs(1);
 
         if preset >= self.profile.presets {
             return Err(UsbHidError::Protocol(format!(
@@ -2554,479 +2052,298 @@ impl DeviceState {
             )));
         }
 
-        // Fast path: already on the requested preset. A same-slot reload still
-        // needs to be sent because the reset flow uses it to activate a
-        // freshly-written preset image.
-        if let Ok(before) = self.read_master_status_once() {
-            if before.preset == preset && reset_mode != commands::PRESET_CHANGE_RELOAD_SAME_SLOT {
-                self.update_active_preset(preset);
-                return Ok(());
-            }
+        let _bank = self.hold_preset();
+        let before = self.read_master_status_once(false).ok();
+        let before = before.map(|status| status.preset);
+        let playing = unfinished().loaded();
+        let is_loaded = unfinished().is_selected_loaded();
+        let loads = reset_mode != commands::PRESET_CHANGE_WITHOUT_RESET;
+        let is_forced = reset_mode == commands::PRESET_CHANGE_RELOAD_SAME_SLOT;
+        if before == Some(preset) && !is_forced && (!loads || is_loaded) {
+            return Ok(preset);
         }
+        let reset_mode = if loads && (is_forced || before == Some(preset)) {
+            self.profile.preset_change_mode()
+        } else {
+            reset_mode
+        };
 
         let payload = commands::set_config(preset, reset_mode);
         self.invalidate_before_state_transition(&payload);
         match self.command_with_timeout(&payload, SEND_TIMEOUT) {
-            Ok(_) => {}
+            Ok(answer) => {
+                let answer =
+                    commands::parse_response_for_request(&payload, &answer, self.dialect());
+                if matches!(answer, Response::Error | Response::Failed(_)) {
+                    return Err(UsbHidError::Protocol(format!("set config: {answer}")));
+                }
+            }
             Err(UsbHidError::Timeout) => {
                 debug!("set_config send timed out — verifying via master status");
             }
             Err(err) => return Err(err),
         }
+        if reset_mode == commands::PRESET_CHANGE_RELOAD_SAME_SLOT {
+            std::thread::sleep(commands::RELOAD_STARTS_WITHIN);
+        }
 
+        let note_active = |active: u8| {
+            unfinished().note_selected(playing, active, loads || active != preset);
+            active
+        };
         let deadline = Instant::now() + VERIFY_TIMEOUT;
         loop {
             std::thread::sleep(VERIFY_POLL_DELAY);
-            if let Ok(status) = self.read_master_status_once() {
-                if status.preset == preset {
-                    self.update_active_preset(preset);
-                    std::thread::sleep(POST_SET_CONFIG_SETTLE_DELAY);
-                    return Ok(());
+            self.assert_connection_current()?;
+            // The last read ends the session if it gets no answer, so callers
+            // see a lost connection and not a refused preset.
+            let last = Instant::now() >= deadline;
+            match self.read_master_status_once(!last) {
+                Ok(status) if status.preset == preset => {
+                    *lock(&self.loading_until) = None;
+                    return Ok(note_active(preset));
                 }
-            }
-            if Instant::now() >= deadline {
-                return Err(UsbHidError::Protocol(format!(
-                    "set_config did not persist (expected preset {preset})"
-                )));
+                Ok(status) if before.is_some_and(|before| before != status.preset) => {
+                    return Ok(note_active(status.preset));
+                }
+                Err(err) if last => return Err(err),
+                _ if last => {
+                    return Err(UsbHidError::Protocol(format!(
+                        "set_config did not persist (expected preset {preset})"
+                    )));
+                }
+                _ => {}
             }
         }
     }
 
-    #[allow(dead_code)]
     pub fn write_dsp(&self, addr: u16, value: f32, save: bool) -> Result<(), UsbHidError> {
+        require_finite(&[value], "DSP parameter")?;
+        accept(harmful::refused_value(&self.profile, addr, value))?;
+        let _bank = self.hold_preset();
         self.expect_write_ok(
             &commands::write_dsp(addr, value, save, self.dialect()),
             "write dsp",
         )?;
         if self.profile.dialect.value_format == ValueFormat::Float32 {
-            self.scalar_shadow
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr, value.to_bits());
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr);
+            self.note_word(addr, value.to_bits(), save);
         }
         Ok(())
     }
 
-    pub fn write_dsp_verified(
-        &self,
-        addr: u16,
-        value: f32,
-        save: bool,
-        context: &str,
-    ) -> Result<(), UsbHidError> {
-        if self.profile.dialect.value_format != ValueFormat::Float32 {
-            return self.write_dsp(addr, value, save);
+    /// Fail if the device reports something else than was just written to
+    /// `addr`; then that setting isn't known any more.
+    fn confirm(&self, kind: Kind, addr: u16, what: &str) -> Result<(), UsbHidError> {
+        let settings = vec![Setting {
+            path: String::new(),
+            addr,
+            kind,
+        }];
+        let mut answers = Answers::default();
+        for (addr, count) in reading::reads(&self.profile, &settings) {
+            answers.add((addr, count), Ok(self.read_param_words(addr, count)?));
         }
-        let before = self.read_param_word(addr)?;
-        let expected = value.to_bits();
-        self.write_dsp(addr, value, save)?;
-        let after = self.read_param_word(addr).inspect_err(|_| {
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-        })?;
-        if after != expected {
-            if self.prefers_scalar_shadow_for_addr(addr) {
-                debug!(
-                    "accepting shadow-backed scalar write at addr {addr} despite non-authoritative live readback (before=0x{before:08X}, expected=0x{expected:08X}, after=0x{after:08X})"
-                );
-                return Ok(());
-            }
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-            return Err(UsbHidError::Protocol(format!(
-                "{context} at addr {addr} did not persist (before=0x{before:08X}, expected=0x{expected:08X}, after=0x{after:08X})"
-            )));
+        let memory = self.memory(&settings);
+        let reading = Reading::new(&self.profile, settings, &answers, &memory);
+        let Some(difference) = reading.differences().pop() else {
+            return Ok(());
+        };
+        self.forget_setting(addr);
+        self.revoke_active_snapshot_trust();
+        Err(UsbHidError::Protocol(format!(
+            "{what} at addr {addr} did not persist{difference}"
+        )))
+    }
+
+    /// Set a float value of a compressor.
+    pub fn set_compressor_value(&self, addr: u16, value: f32) -> Result<(), UsbHidError> {
+        self.write_dsp(addr, value, true)?;
+        if self.profile.dialect.value_format == ValueFormat::FixedPoint {
+            return Ok(());
         }
-        Ok(())
+        let table = self.profile.dsp_table;
+        let compressor = table.and_then(|table| table.compressor_at(addr));
+        let kind = if compressor.is_some_and(|compressor| compressor.threshold == addr) {
+            Kind::Threshold
+        } else {
+            Kind::CompressorValue
+        };
+        self.confirm(kind, addr, "set compressor")
     }
 
-    #[allow(dead_code)]
-    pub fn write_dsp_u32(&self, addr: u16, value: u32, save: bool) -> Result<(), UsbHidError> {
-        self.expect_write_ok(&commands::write_dsp_u32(addr, value, save), "write dsp u32")
-    }
-
-    pub(crate) fn write_dsp_int_verified(
-        &self,
-        addr: u16,
-        value: u16,
-        context: &str,
-    ) -> Result<(), UsbHidError> {
-        self.expect_write_ok(&commands::write_dsp_int(addr, value), context)?;
-        self.selector_shadow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(addr, value);
-        self.known_selector
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(addr);
-        Ok(())
-    }
-
-    #[allow(dead_code)]
     pub fn write_dsp_delay(&self, addr: u16, samples: u32, save: bool) -> Result<(), UsbHidError> {
+        let _bank = self.hold_preset();
         self.expect_write_ok(
             &commands::write_dsp_delay(addr, samples, save, self.dialect()),
             "write dsp delay",
         )?;
         if self.profile.dialect.value_format == ValueFormat::Float32 {
-            self.scalar_shadow
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr, samples.min(u16::MAX as u32));
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr);
+            self.note_word(addr, samples.min(u16::MAX as u32), save);
         }
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn write_dsp_selector_u32(&self, addr: u16, value: u32) -> Result<(), UsbHidError> {
-        self.expect_write_ok(
-            &commands::write_dsp_u32_le_with_ctrl(addr, value, 0x80),
-            "write dsp selector",
-        )?;
-        self.selector_shadow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(addr, value as u16);
-        self.known_selector
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(addr);
-        Ok(())
-    }
-
-    pub fn set_status_bypass(&self, addr: u16, bypass: bool) -> Result<(), UsbHidError> {
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => self.write_dsp_selector_u32(addr, if bypass { 3 } else { 2 }),
-            ValueFormat::FixedPoint => self.write_dsp(addr, if bypass { 1.0 } else { 0.0 }, true),
-        }
-    }
-
-    /// Set channel polarity inversion using dialect-aware encoding.
-    #[allow(dead_code)]
-    pub fn set_invert(&self, addr: u16, inverted: bool) -> Result<(), UsbHidError> {
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => self.write_dsp_u32(addr, if inverted { 1 } else { 0 }, false),
-            ValueFormat::FixedPoint => {
-                let val = minidsp_protocol::dialect::polarity_value(inverted, self.dialect());
-                self.write_dsp(addr, val, true)
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn set_channel_gain(&self, addr: u16, db: f32) -> Result<(), UsbHidError> {
-        let before = self.read_config_gain_db(addr)?;
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => self.write_dsp(addr, db, false),
-            ValueFormat::FixedPoint => self.write_dsp(addr, 10.0f32.powf(db / 20.0), true),
-        }?;
-        let after = self.read_config_gain_db(addr).inspect_err(|_| {
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-        })?;
-        if (after - db).abs() > GAIN_VERIFY_TOLERANCE_DB {
-            if self.prefers_scalar_shadow_for_addr(addr) {
-                debug!(
-                    "accepting shadow-backed gain write at addr {addr} despite non-authoritative live readback (before={before:.6}, expected={db:.6}, after={after:.6})"
-                );
-                return Ok(());
-            }
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-            return Err(UsbHidError::Protocol(format!(
-                "set channel gain at addr {addr} did not persist (before={before:.6}, expected={db:.6}, after={after:.6})"
-            )));
-        }
-        Ok(())
-    }
-
-    pub fn set_channel_gain_persisted(&self, addr: u16, db: f32) -> Result<(), UsbHidError> {
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => self.write_dsp_verified(addr, db, true, "set channel gain"),
-            ValueFormat::FixedPoint => self.set_channel_gain(addr, db),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn set_routing(
+    /// Set a switch of a float32 model.
+    fn write_switch(
         &self,
-        input: u8,
-        output: u8,
-        enabled: bool,
-        gain_db: f32,
-    ) -> Result<(), UsbHidError> {
-        let table = self
-            .profile
-            .dsp_table
-            .ok_or_else(|| UsbHidError::Protocol("routing unsupported".into()))?;
-        let routing = table.routing;
-        if input >= routing.rows || output >= routing.cols {
-            return Err(UsbHidError::Protocol(format!(
-                "routing index ({input}, {output}) out of range (max {}x{})",
-                routing.rows, routing.cols
-            )));
-        }
-
-        let flat_idx = input as u16 * routing.cols as u16 + output as u16;
-        let status_addr = routing.status_base + flat_idx;
-        let gain_addr = routing.gain_base + flat_idx;
-
-        self.set_channel_gain(gain_addr, gain_db)?;
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => {
-                // Mixer status: 2=enabled, 1=disabled (matches minidsp-rs WriteInt).
-                // Uses 0x13 with LE u32 value — audio-verified on 2x4 HD.
-                let val = if enabled { 2u32 } else { 1u32 };
-                self.write_dsp_selector_u32(status_addr, val)
-            }
-            ValueFormat::FixedPoint => {
-                self.write_dsp(status_addr, if enabled { 1.0 } else { 0.0 }, true)
-            }
-        }
-    }
-
-    pub fn set_routing_persisted(
-        &self,
-        input: u8,
-        output: u8,
-        enabled: bool,
-        gain_db: f32,
-    ) -> Result<(), UsbHidError> {
-        let table = self
-            .profile
-            .dsp_table
-            .ok_or_else(|| UsbHidError::Protocol("routing unsupported".into()))?;
-        let routing = table.routing;
-        if input >= routing.rows || output >= routing.cols {
-            return Err(UsbHidError::Protocol(format!(
-                "routing index ({input}, {output}) out of range (max {}x{})",
-                routing.rows, routing.cols
-            )));
-        }
-
-        let flat_idx = input as u16 * routing.cols as u16 + output as u16;
-        let status_addr = routing.status_base + flat_idx;
-        let gain_addr = routing.gain_base + flat_idx;
-
-        self.set_channel_gain_persisted(gain_addr, gain_db)?;
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => {
-                let val = if enabled { 2u32 } else { 1u32 };
-                self.write_dsp_selector_u32(status_addr, val)
-            }
-            ValueFormat::FixedPoint => {
-                self.write_dsp(status_addr, if enabled { 1.0 } else { 0.0 }, true)
-            }
-        }
-    }
-
-    pub fn set_routing_polarity(
-        &self,
-        input: u8,
-        output: u8,
-        inverted: bool,
-    ) -> Result<(), UsbHidError> {
-        let table = self
-            .profile
-            .dsp_table
-            .ok_or_else(|| UsbHidError::Protocol("routing unsupported".into()))?;
-        let routing = table.routing;
-        if input >= routing.rows || output >= routing.cols {
-            return Err(UsbHidError::Protocol(format!(
-                "routing index ({input}, {output}) out of range (max {}x{})",
-                routing.rows, routing.cols
-            )));
-        }
-        let polarity_base = routing
-            .polarity_base
-            .ok_or_else(|| UsbHidError::Protocol("routing polarity unsupported".into()))?;
-        let flat_idx = input as u16 * routing.cols as u16 + output as u16;
-        let polarity_addr = polarity_base + flat_idx;
-        self.set_invert(polarity_addr, inverted)
-    }
-
-    #[allow(dead_code)]
-    pub fn set_channel_mute(&self, addr: u16, muted: bool) -> Result<(), UsbHidError> {
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => {
-                // Mute status: 1=muted, 2=unmuted (matches minidsp-rs WriteInt).
-                let val = if muted { 1u32 } else { 2u32 };
-                self.write_dsp_selector_u32(addr, val)
-            }
-            ValueFormat::FixedPoint => {
-                let val = if muted { 0.0 } else { 1.0 };
-                self.write_dsp(addr, val, true)
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn write_dsp_linked_u32(
-        &self,
+        kind: Kind,
         addr: u16,
-        value: u32,
-        linked_addrs: &[u16],
+        word: u16,
+        save: bool,
+        what: &str,
     ) -> Result<(), UsbHidError> {
-        self.expect_write_ok(
-            &commands::write_dsp_linked_u32(addr, value, linked_addrs),
-            "write dsp linked u32",
+        let _bank = self.hold_preset();
+        let word = u32::from(word);
+        let control = if save { 0x80 } else { 0xA0 };
+        let write = commands::write_dsp_u32_le_with_ctrl(addr, word, control);
+        self.expect_write_ok(&write, what)?;
+        self.note_word(addr, word, save);
+        self.confirm(kind, addr, what)
+    }
+
+    /// Switch a FIR filter or compressor off or on.
+    pub fn set_status_bypass(&self, addr: u16, bypass: bool) -> Result<(), UsbHidError> {
+        if self.profile.dialect.value_format == ValueFormat::FixedPoint {
+            return self.write_dsp(addr, if bypass { 1.0 } else { 0.0 }, true);
+        }
+        let word = if bypass { 3 } else { 2 };
+        self.write_switch(Kind::Bypass, addr, word, true, "set bypass status")
+    }
+
+    /// Set the polarity of a channel or a route.
+    pub fn set_invert(&self, addr: u16, inverted: bool) -> Result<(), UsbHidError> {
+        if self.profile.dialect.value_format == ValueFormat::FixedPoint {
+            let _bank = self.hold_preset();
+            let write = commands::write_polarity(addr, inverted, self.dialect());
+            return self.expect_write_ok(&write, "set invert");
+        }
+        self.write_switch(
+            Kind::Polarity,
+            addr,
+            u16::from(inverted),
+            true,
+            "set invert",
         )
     }
 
-    #[allow(dead_code)]
-    pub fn set_channel_delay_samples(&self, addr: u16, samples: u32) -> Result<(), UsbHidError> {
-        let before = self.read_param_scalar_u32(addr)?;
-        let expected = match self.profile.dialect.value_format {
-            ValueFormat::Float32 => samples.min(u16::MAX as u32),
-            ValueFormat::FixedPoint => samples,
-        };
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => self.write_dsp_delay(addr, samples, false),
-            ValueFormat::FixedPoint => self.write_dsp_delay(addr, samples, true),
-        }?;
-        let after = self.read_param_scalar_u32(addr).inspect_err(|_| {
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-        })?;
-        if after != expected {
-            if self.prefers_scalar_shadow_for_addr(addr) {
-                debug!(
-                    "accepting shadow-backed delay write at addr {addr} despite non-authoritative live readback (before={before}, expected={expected}, after={after})"
-                );
-                return Ok(());
-            }
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&addr);
-            return Err(UsbHidError::Protocol(format!(
-                "set channel delay at addr {addr} did not persist (before={before}, expected={expected}, after={after})"
-            )));
+    /// Set the gain of a channel or a route. Without `save`, a float32 device
+    /// drops it with the next preset change.
+    pub fn set_channel_gain(&self, addr: u16, db: f32, save: bool) -> Result<(), UsbHidError> {
+        require_finite(&[db], "gain")?;
+        if self.profile.dialect.value_format == ValueFormat::FixedPoint {
+            let linear = 10f64.powf(f64::from(db) / 20.0) as f32;
+            return self.write_dsp(addr, linear, true);
         }
-        Ok(())
+        self.write_dsp(addr, db, save)?;
+        self.confirm(Kind::Gain, addr, "set channel gain")
     }
 
-    pub fn set_channel_delay_samples_persisted(
+    fn route(&self, input: u8, output: u8) -> Result<Route, UsbHidError> {
+        let table = self
+            .profile
+            .dsp_table
+            .ok_or_else(|| UsbHidError::Protocol("routing unsupported".into()))?;
+        table.routing.route(input, output).ok_or_else(|| {
+            UsbHidError::OutOfRange(format!(
+                "routing index ({input}, {output}) out of range (max {}x{})",
+                table.routing.inputs(),
+                table.routing.outputs()
+            ))
+        })
+    }
+
+    pub fn set_routing_gain(
+        &self,
+        input: u8,
+        output: u8,
+        gain_db: f32,
+        save: bool,
+    ) -> Result<(), UsbHidError> {
+        let addr = self
+            .route(input, output)?
+            .gain
+            .ok_or_else(|| UsbHidError::Protocol("routes have no gain".into()))?;
+        self.set_channel_gain(addr, gain_db, save)
+    }
+
+    /// Switch one input->output route on or off without touching its gain.
+    pub fn set_routing_enabled(
+        &self,
+        input: u8,
+        output: u8,
+        enabled: bool,
+        save: bool,
+    ) -> Result<(), UsbHidError> {
+        self.set_route_enabled(self.route(input, output)?.status, enabled, save)
+    }
+
+    /// Switch the route at `addr`. Without `save`, a float32 device drops it
+    /// with the next preset change.
+    pub(crate) fn set_route_enabled(
+        &self,
+        addr: u16,
+        enabled: bool,
+        save: bool,
+    ) -> Result<(), UsbHidError> {
+        if self.profile.dialect.value_format == ValueFormat::FixedPoint {
+            return self.write_dsp(addr, if enabled { 1.0 } else { 0.0 }, true);
+        }
+        let word = if enabled { 2 } else { 1 };
+        self.write_switch(Kind::Route, addr, word, save, "set routing status")
+    }
+
+    /// Mute or unmute a channel.
+    pub fn set_channel_mute(&self, addr: u16, muted: bool) -> Result<(), UsbHidError> {
+        if self.profile.dialect.value_format == ValueFormat::FixedPoint {
+            return self.write_dsp(addr, if muted { 0.0 } else { 1.0 }, true);
+        }
+        let word = if muted { 1 } else { 2 };
+        self.write_switch(Kind::Mute, addr, word, true, "set channel mute")
+    }
+
+    /// Set the delay of an output. Without `save`, a float32 device drops it
+    /// with the next preset change.
+    pub fn set_channel_delay_samples(
         &self,
         addr: u16,
         samples: u32,
+        save: bool,
     ) -> Result<(), UsbHidError> {
-        match self.profile.dialect.value_format {
-            ValueFormat::Float32 => {
-                let before = self.read_param_scalar_u32(addr)?;
-                let expected = samples.min(u16::MAX as u32);
-                self.write_dsp_delay(addr, samples, true)?;
-                let after = self.read_param_scalar_u32(addr).inspect_err(|_| {
-                    self.known_scalar
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&addr);
-                })?;
-                if after != expected {
-                    if self.prefers_scalar_shadow_for_addr(addr) {
-                        debug!(
-                            "accepting shadow-backed delay write at addr {addr} despite non-authoritative live readback (before={before}, expected={expected}, after={after})"
-                        );
-                        return Ok(());
-                    }
-                    self.known_scalar
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&addr);
-                    return Err(UsbHidError::Protocol(format!(
-                        "set channel delay at addr {addr} did not persist (before={before}, expected={expected}, after={after})"
-                    )));
-                }
-                Ok(())
-            }
-            ValueFormat::FixedPoint => self.set_channel_delay_samples(addr, samples),
+        if self.profile.dialect.value_format == ValueFormat::FixedPoint {
+            return self.write_dsp_delay(addr, samples, true);
         }
+        self.write_dsp_delay(addr, samples, save)?;
+        self.confirm(Kind::Delay, addr, "set channel delay")
     }
 
-    pub fn load_fir_coefficients(
-        &self,
-        fir: minidsp_protocol::device::dsp::FirFilter,
-        coeffs: &[f32],
-    ) -> Result<(), UsbHidError> {
-        if coeffs.len() > fir.max_taps as usize {
-            return Err(UsbHidError::Protocol(format!(
-                "FIR has {} taps but device maximum is {}",
-                coeffs.len(),
-                fir.max_taps
-            )));
-        }
+    /// The FIR filter at `data_start` holds `coeffs` now.
+    pub(crate) fn note_fir(&self, fir: FirFilter, coeffs: &[f32]) {
+        lock(&self.fir_shadow).insert(fir.data_start, coeffs.to_vec());
+        lock(&self.selector_shadow).insert(fir.taps_count, coeffs.len() as u16);
+        lock(&self.known_selector).insert(fir.taps_count);
+    }
 
-        let master = self.get_master_status()?;
-        self.expect_write_ok(
-            &commands::write_dsp_int(fir.taps_count, coeffs.len() as u16),
-            "set fir tap count",
-        )?;
+    /// Some of the FIR filter may have been replaced, and with it the preset.
+    pub(crate) fn forget_fir(&self, fir: FirFilter, preset: u8) {
+        lock(&self.fir_shadow).remove(&fir.data_start);
+        self.invalidate_snapshot_trust(Some(preset));
+        lock(&self.preset_shadows).remove(&preset);
+    }
 
+    /// What begins a load, for a preset that may be changed.
+    pub(crate) fn fir_load_start(&self, fir: FirFilter) -> Result<Vec<u8>, UsbHidError> {
         let start = commands::fir_load_start(fir.index);
-        let start_resp = self.command(&start)?;
-        let max_coeffs =
-            match commands::parse_response_for_request(&start, &start_resp, self.dialect()) {
-                Response::FirLoadInfo { max_coeffs } => max_coeffs,
-                Response::Error(data) => {
-                    return Err(UsbHidError::Protocol(format!(
-                        "fir load start: device error {data:02x?}"
-                    )));
-                }
-                other => {
-                    return Err(UsbHidError::Protocol(format!(
-                        "fir load start: unexpected response {other:?}"
-                    )));
-                }
-            };
-        if coeffs.len() > max_coeffs as usize {
-            return Err(UsbHidError::Protocol(format!(
-                "FIR has {} taps but device reported runtime maximum {}",
-                coeffs.len(),
-                max_coeffs
-            )));
-        }
+        self.prepare_preset_change(&start, None)?;
+        Ok(start)
+    }
 
-        for chunk in coeffs.chunks(14) {
-            self.expect_write_ok(&commands::fir_load_data(fir.index, chunk), "fir load data")?;
+    /// Begin a load, and learn how many coefficients the FIR filter can hold.
+    pub(crate) fn begin_fir_load(&self, start: &[u8]) -> Result<usize, UsbHidError> {
+        let answer = self.command(start)?;
+        match commands::parse_response_for_request(start, &answer, self.dialect()) {
+            Response::FirLoadInfo { max_coeffs } => Ok(max_coeffs.into()),
+            other => Err(UsbHidError::Protocol(format!("fir load start: {other}"))),
         }
-        self.expect_write_ok_with_timeout(
-            &commands::fir_load_end(),
-            FIR_LOAD_END_TIMEOUT,
-            "fir load end",
-        )?;
-        self.fir_shadow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(fir.data_start, coeffs.to_vec());
-        self.selector_shadow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(fir.taps_count, coeffs.len() as u16);
-        self.known_selector
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(fir.taps_count);
-        self.set_mute(master.is_muted())?;
-        Ok(())
     }
 
     pub fn reset_all_peq_to_defaults(&self) -> Result<usize, UsbHidError> {
@@ -3034,26 +2351,15 @@ impl DeviceState {
             .profile
             .dsp_table
             .ok_or_else(|| UsbHidError::Protocol("config read unsupported".into()))?;
-        let mut touched = 0usize;
-        for input in table.inputs {
-            for band in input.peq {
-                self.write_biquad(band.addr, &minidsp_protocol::biquad::BYPASS)?;
-                self.bypass_filter(band.addr, false)?;
-                touched += 1;
-            }
-        }
-        for output in table.outputs {
-            for band in output.peq {
-                self.write_biquad(band.addr, &minidsp_protocol::biquad::BYPASS)?;
-                self.bypass_filter(band.addr, false)?;
-                touched += 1;
-            }
-        }
-        Ok(touched)
-    }
-
-    pub fn default_peq_frequencies(&self) -> &'static [u32; 10] {
-        minidsp_protocol::device::dsp::default_peq_frequencies()
+        let inputs = table.inputs.iter().flat_map(|input| input.peq);
+        let outputs = table.outputs.iter().flat_map(|output| output.peq);
+        let bands = inputs.chain(outputs).map(|band| band.addr);
+        let bands: Vec<_> = bands.map(|addr| (addr, Some(biquad::BYPASS))).collect();
+        self.in_one_preset(None, |watch| {
+            self.note_replaced(watch.preset, None);
+            watch.replace_filters(&bands)
+        })?;
+        Ok(bands.len())
     }
 
     // -- Flash reads --
@@ -3068,7 +2374,7 @@ impl DeviceState {
         let resp = self.command(&req)?;
         match commands::parse_response_for_request(&req, &resp, self.dialect()) {
             Response::FlashData(data) => Ok(data),
-            other => Err(UsbHidError::Protocol(format!("flash read: {other:?}"))),
+            other => Err(UsbHidError::Protocol(format!("flash read: {other}"))),
         }
     }
 
@@ -3093,23 +2399,29 @@ impl DeviceState {
 
     pub fn read_dirac_state(&self) -> Result<bool, UsbHidError> {
         let data = self.read_flash_data(0xFF, 0xE0, 1)?;
-        Ok(data.first().copied().unwrap_or(1) == 0) // 0 = active, 1 = bypassed
+        match data.first() {
+            Some(bypassed) => Ok(*bypassed == 0),
+            None => Err(UsbHidError::Protocol("empty Dirac state".into())),
+        }
     }
 
     // -- Tokens (EEPROM 0xFFC8) --
 
     pub fn read_tokens(&self) -> Result<Vec<u8>, UsbHidError> {
+        self.records().renewed.clear();
         let (hi, lo) = eeprom::TOKENS_ADDR;
         self.read_flash_data(hi, lo, 16)
     }
 
     pub(crate) fn read_modification_tokens(&self) -> Result<HashMap<u8, [u8; 4]>, UsbHidError> {
         let bytes = self.read_tokens()?;
-        let mut tokens = HashMap::new();
-        for (preset, chunk) in bytes.chunks_exact(4).enumerate() {
-            tokens.insert(preset as u8, [chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        Ok(tokens)
+        let tokens = bytes.chunks_exact(4).enumerate();
+        let mut unfinished = unfinished();
+        unfinished.note_tokens(tokens.map(|(preset, chunk)| {
+            let token = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            (preset as u8, token)
+        }));
+        Ok(unfinished.tokens().into_iter().collect())
     }
 
     pub(crate) fn write_preset_token_exact(
@@ -3124,7 +2436,8 @@ impl DeviceState {
                 self.profile.presets.saturating_sub(1)
             )));
         }
-        self.save_preset_token_locked(preset, token)
+        self.records().renewed.clear();
+        self.write_tokens_from(preset, &[token])
     }
 
     // -- Raw command --
@@ -3132,21 +2445,16 @@ impl DeviceState {
     /// Execute a raw command and mirror successful write side-effects into
     /// the in-memory shadow state so `/config` reflects TCP bridge /
     /// WebSocket activity.
-    pub fn raw_command(&self, payload: &[u8]) -> Result<Vec<u8>, UsbHidError> {
-        if matches!(
-            payload.first().copied(),
-            Some(
-                commands::CMD_WRITE_FLASH
-                    | commands::CMD_WRITE_FLASH_FULL_ADDR
-                    | commands::CMD_WRITE_FLASH_BLOCK
-                    | commands::CMD_FINISH_FLASH_BLOCK
-                    | commands::CMD_ERASE_FLASH
-            )
-        ) && commands::invalidates_snapshot_context(payload)
-        {
-            self.invalidate_snapshot_trust(None);
-            self.invalidate_config_readback_knowledge();
+    pub fn raw_command(
+        &self,
+        program: &mut BridgeProgram,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, UsbHidError> {
+        accept(harmful::refused_command(&self.profile, payload))?;
+        if payload.first() == Some(&commands::CMD_COPY_PRESET) {
+            self.refuse_copy_of_measurement()?;
         }
+        self.refuse_from_bridge(program.id(), payload)?;
         // Only volume commands need a policy lock or a modified payload. The
         // bus rebuilds the HID frame length/checksum from the bounded payload.
         let settings = (payload.first() == Some(&commands::CMD_SET_VOLUME)).then(|| {
@@ -3163,6 +2471,17 @@ impl DeviceState {
             payload
         };
 
+        if !matches!(
+            payload.first().copied(),
+            Some(commands::CMD_READ_FLOATS | commands::CMD_READ_FLASH)
+        ) {
+            *lock(&self.raw_command_at) = Instant::now();
+        }
+        self.note_sent(program.id(), payload);
+        if commands::begins_preset_block(payload) {
+            return self.begin_block_for(program.id(), payload);
+        }
+
         if payload.first().copied() == Some(commands::CMD_SET_CONFIG) && payload.len() >= 2 {
             let preset = payload[1];
             let reset_mode = payload
@@ -3172,8 +2491,10 @@ impl DeviceState {
             self.set_config_with_verify(preset, reset_mode)?;
             return Ok(vec![
                 if reset_mode == commands::PRESET_CHANGE_WITHOUT_RESET {
+                    unfinished().leave_to(program.id(), Instant::now());
                     commands::RESP_OK
                 } else {
+                    self.note_taken(program.id(), payload);
                     commands::RESP_PRESET_COMPLETE
                 },
             ]);
@@ -3184,24 +2505,37 @@ impl DeviceState {
             return Ok(vec![commands::RESP_RESET_COMPLETE]);
         }
 
-        let field_write = self.invalidate_before_state_transition(payload);
-        let mut resp = self.after_write_attempt(
-            field_write,
-            self.command_with_timeout(payload, raw_bridge_timeout_for_payload(payload)),
-        )?;
-        // Trim HID echo garbage: for write commands, real DSP100/2x4 HD hardware
-        // returns an unframed 0x01-prefixed echo of the full 64-byte HID buffer.
-        // decode_hid_response strips the 0x01 prefix but returns all 63 trailing
-        // bytes including garbage. Trim to the original request length so TCP
-        // bridge clients (Device Console, minidsp-rs) only see the echoed command.
-        if let Some(opcode) = payload.first().copied() {
-            if commands::is_write_command(opcode)
-                && resp.first().copied() == payload.first().copied()
-                && resp.len() > payload.len()
-            {
-                resp.truncate(payload.len());
-            }
+        if payload.first().copied() == Some(commands::CMD_RESET) {
+            self.send_reboot_command(payload, "reset")?;
+            return Ok(vec![commands::RESP_RESET_COMPLETE]);
         }
+
+        let _bank = matches!(
+            payload.first().copied(),
+            Some(
+                commands::CMD_WRITE_DSP
+                    | commands::CMD_WRITE_BIQUAD
+                    | commands::CMD_BYPASS_FILTER
+                    | commands::CMD_FIR_LOAD_DATA
+            )
+        )
+        .then(|| self.hold_preset());
+
+        self.prepare_preset_change(payload, Some(program))?;
+        let field_write = self.invalidate_before_state_transition(payload);
+        if payload.first() == Some(&commands::CMD_FIR_LOAD_DATA) {
+            self.revoke_active_snapshot_trust();
+        }
+        let copied = if payload.first() == Some(&commands::CMD_COPY_PRESET) {
+            Some(self.begin_copy(program.id())?)
+        } else {
+            None
+        };
+        let limit = commands::longest_answer(payload).unwrap_or(RAW_COMMAND_TIMEOUT);
+        let answer = self
+            .command_with_timeout(payload, limit)
+            .inspect_err(|_| unfinished().note_lost(payload));
+        let resp = self.after_write_attempt(field_write, answer)?;
         let parsed = commands::parse_response_for_request(payload, &resp, self.dialect());
         if matches!(
             parsed,
@@ -3211,66 +2545,40 @@ impl DeviceState {
         } else if field_write {
             self.revoke_active_snapshot_trust();
         }
+        let is_taken = !matches!(parsed, Response::Error | Response::Failed(_));
+        if let Some(before) = copied {
+            self.end_copy(before, is_taken);
+        }
+        if is_taken {
+            self.note_taken(program.id(), payload);
+        }
         Ok(resp)
     }
 
     /// Parse a raw write payload and update in-memory shadow state for
     /// successful bridge / WebSocket writes.
     fn mirror_raw_to_shadow(&self, payload: &[u8]) {
-        if let Some((addr, coeffs)) = parse_raw_write_biquad(payload, self.dialect()) {
-            if let Ok(mut shadow) = self.peq_shadow.lock() {
-                if let Some(entry) = shadow.get_mut(&addr) {
-                    entry.coeffs = coeffs;
-                    self.known_peq_coeff
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(addr);
+        if payload.first() == Some(&commands::CMD_COPY_PRESET) {
+            self.note_preset_copy();
+            return;
+        }
+        self.adopt_written_tokens(payload);
+        for change in raw_changes(&self.profile, payload) {
+            match change {
+                RawChange::Filter { addr, coeffs } => self.note_coefficients(addr, coeffs),
+                RawChange::FilterBypass { addr, bypass } => {
+                    self.note_filter_bypass(addr, bypass);
+                    self.keep_out_of_measurement(addr);
+                }
+                RawChange::Word { addr, raw, saved } => {
+                    if self.profile.dialect.value_format == ValueFormat::Float32 {
+                        self.note_word(addr, raw, saved);
+                    }
+                }
+                RawChange::Coefficient { .. } | RawChange::Unknown => {
+                    self.revoke_active_snapshot_trust();
                 }
             }
-            return;
-        }
-
-        if let Some((addr, bypass)) = parse_raw_bypass_filter(payload) {
-            if let Ok(mut shadow) = self.peq_shadow.lock() {
-                if let Some(entry) = shadow.get_mut(&addr) {
-                    entry.bypass = bypass;
-                    self.known_peq_bypass
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(addr);
-                }
-            }
-            return;
-        }
-
-        if let Some((addr, value)) = parse_raw_selector_write(payload, self.dialect())
-            .or_else(|| parse_raw_linked_selector_write(payload, self.dialect()))
-        {
-            self.selector_shadow
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr, value);
-            self.known_selector
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr);
-            return;
-        }
-
-        if self.profile.dialect.value_format == ValueFormat::Float32
-            && payload.first().copied() == Some(commands::CMD_WRITE_DSP)
-            && payload.len() >= 8
-        {
-            let addr = u16::from_be_bytes([payload[2], payload[3]]);
-            let raw = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-            self.scalar_shadow
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr, raw);
-            self.known_scalar
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(addr);
         }
     }
 
@@ -3291,10 +2599,7 @@ fn merge_trusted_snapshot(
     captured: PresetShadowState,
 ) -> PresetShadowState {
     for (addr, entry) in captured.peq {
-        if existing.peq.contains_key(&addr)
-            || entry.coeffs != minidsp_protocol::biquad::BYPASS
-            || entry.bypass
-        {
+        if existing.peq.contains_key(&addr) || entry.coeffs != biquad::BYPASS || entry.bypass {
             existing.peq.insert(addr, entry);
         }
     }
@@ -3311,7 +2616,7 @@ fn encode_tcp_bridge_response(request: &[u8], raw_resp: &[u8], dialect: &Dialect
 
 #[cfg(test)]
 mod tcp_bridge_tests {
-    use super::{encode_tcp_bridge_response, raw_bridge_timeout_for_payload, SLOW_COMMAND_TIMEOUT};
+    use super::encode_tcp_bridge_response;
     use minidsp_protocol::commands;
     use minidsp_protocol::dialect::Dialect;
 
@@ -3394,250 +2699,32 @@ mod tcp_bridge_tests {
             vec![1]
         );
     }
-
-    #[test]
-    fn raw_bridge_flash_commands_use_slow_timeout() {
-        assert_eq!(
-            raw_bridge_timeout_for_payload(&commands::write_flash_block(0x01, &[0x04, 0x88], true)),
-            SLOW_COMMAND_TIMEOUT
-        );
-        assert_eq!(
-            raw_bridge_timeout_for_payload(&commands::finish_flash_block(0x02)),
-            SLOW_COMMAND_TIMEOUT
-        );
-        assert_eq!(
-            raw_bridge_timeout_for_payload(&commands::copy_preset(true)),
-            SLOW_COMMAND_TIMEOUT
-        );
-        assert_eq!(
-            raw_bridge_timeout_for_payload(&commands::enter_bootloader()),
-            SLOW_COMMAND_TIMEOUT
-        );
-    }
 }
 
-/// Preserve compatibility selector values while identifying ambiguous/cached evidence.
-fn config_selector_value(
-    raw: u16,
-    shadow: Option<u16>,
-    shadow_source: ConfigReadbackSource,
-    unreliable: bool,
-    bypass: bool,
-) -> (bool, ConfigReadbackSource) {
-    let (value, source) = if raw == 1 && shadow.is_some_and(|v| v != 1) {
-        (shadow.unwrap(), shadow_source)
-    } else if raw == 1 && unreliable {
-        (
-            raw,
-            if shadow == Some(1) {
-                shadow_source
-            } else {
-                ConfigReadbackSource::Default
-            },
-        )
-    } else {
-        (raw, ConfigReadbackSource::Device)
-    };
-    (
-        if bypass {
-            matches!(value, 1 | 3)
-        } else {
-            value == 1
-        },
-        source,
-    )
-}
-
-// -- PEQ shadow NVS encoding helpers --
-
-/// NVS namespace used for PEQ shadow blobs. Max 15 chars.
 const PEQ_NVS_NAMESPACE: &str = "peqshad";
 
-/// Soft cap on the encoded PEQ shadow blob. NVS auto-chunks blobs bigger
-/// than one page (~4000 bytes) so we can comfortably go above the
-/// single-chunk boundary; 8 KiB fits the biggest supported device
-/// (Flex HT with every PEQ band populated = ~160 bands × 23 bytes + 3
-/// header ≈ 3.7 KiB) with healthy headroom. Increase if we add devices
-/// with more bands.
-const PEQ_SHADOW_MAX_BYTES: usize = 8192;
-
-/// Wire format version — future-proofs the blob for field additions.
-const PEQ_SHADOW_FORMAT_V1: u8 = 0x01;
-
-fn peq_nvs_key(serial: u32) -> String {
-    format!("s{serial:08x}")
+fn measurement_nvs_key(serial: u32) -> String {
+    format!("m{serial:08x}")
 }
 
-/// Binary-encode the PEQ shadow for NVS persistence. Layout:
-///
-/// ```text
-/// [0]       : format version (0x01)
-/// [1..3]    : little-endian u16 band count
-/// [3..]     : band count × 23 bytes
-///   [0..2]    : LE u16 address
-///   [2..22]   : 5 × LE f32 biquad coefficients
-///   [22]      : bypass flag (0 = off, 1 = on)
-/// ```
-///
-/// Entries are sorted by address so two back-to-back encodes of the same
-/// logical state produce the same blob — avoids unnecessary NVS writes.
-fn encode_peq_shadow(shadow: &HashMap<u16, PeqShadow>) -> Vec<u8> {
-    let mut sorted: Vec<_> = shadow.iter().collect();
-    sorted.sort_by_key(|(addr, _)| **addr);
-
-    let mut buf = Vec::with_capacity(3 + sorted.len() * 23);
-    buf.push(PEQ_SHADOW_FORMAT_V1);
-    buf.extend_from_slice(&(sorted.len() as u16).to_le_bytes());
-    for (&addr, entry) in sorted {
-        buf.extend_from_slice(&addr.to_le_bytes());
-        for coeff in entry.coeffs {
-            buf.extend_from_slice(&coeff.to_le_bytes());
-        }
-        buf.push(if entry.bypass { 1 } else { 0 });
+/// The preset, then an address and a bypass switch per band.
+fn encode_measurement(saved: &SavedPeqState) -> Vec<u8> {
+    let mut blob = vec![saved.preset];
+    for &(addr, bypass) in &saved.bands {
+        blob.extend(addr.to_le_bytes());
+        blob.push(bypass.into());
     }
-    buf
+    blob
 }
 
-/// Decode a PEQ shadow blob produced by [`encode_peq_shadow`]. Returns
-/// `None` on any structural error — the caller should log and fall back to
-/// the default shadow.
-#[cfg(test)]
-fn decode_peq_shadow(data: &[u8]) -> Option<HashMap<u16, PeqShadow>> {
-    let mut shadow = HashMap::new();
-    decode_peq_shadow_into(data, &mut shadow).map(|_| shadow)
-}
-
-/// Decode a persisted PEQ shadow into `shadow`, returning the band count.
-/// A malformed blob leaves `shadow` untouched.
-fn decode_peq_shadow_into(data: &[u8], shadow: &mut HashMap<u16, PeqShadow>) -> Option<usize> {
-    if data.len() < 3 || data[0] != PEQ_SHADOW_FORMAT_V1 {
+fn decode_measurement(blob: &[u8]) -> Option<SavedPeqState> {
+    let (&preset, bands) = blob.split_first()?;
+    if bands.is_empty() || bands.len() % 3 != 0 {
         return None;
     }
-    let count = u16::from_le_bytes([data[1], data[2]]) as usize;
-    let expected_len = 3 + count * 23;
-    if data.len() < expected_len {
-        return None;
-    }
-
-    let mut offset = 3;
-    for _ in 0..count {
-        let addr = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        offset += 2;
-
-        let mut coeffs = [0.0f32; 5];
-        for coeff in &mut coeffs {
-            let bytes = [
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ];
-            *coeff = f32::from_le_bytes(bytes);
-            offset += 4;
-        }
-
-        let bypass = data[offset] != 0;
-        offset += 1;
-
-        shadow.insert(addr, PeqShadow { coeffs, bypass });
-    }
-    Some(count)
-}
-
-#[cfg(test)]
-mod peq_shadow_tests {
-    #[test]
-    fn config_selector_provenance_preserves_values_without_promoting_defaults() {
-        use minidsp_protocol::status::ConfigReadbackSource::{Default, Device, Shadow};
-        // DSP100's collapsed live selector cannot establish mute or bypass.
-        assert_eq!(
-            super::config_selector_value(1, None, Default, true, false),
-            (true, Default)
-        );
-        assert_eq!(
-            super::config_selector_value(1, Some(2), Default, true, false),
-            (false, Default)
-        );
-        // The same returned value is known only after an acknowledged write.
-        assert_eq!(
-            super::config_selector_value(1, Some(2), Shadow, true, false),
-            (false, Shadow)
-        );
-        assert_eq!(
-            super::config_selector_value(1, Some(3), Shadow, true, true),
-            (true, Shadow)
-        );
-        assert_eq!(
-            super::config_selector_value(2, None, Default, true, true),
-            (false, Device)
-        );
-        assert_eq!(
-            super::config_selector_value(1, None, Default, false, false),
-            (true, Device)
-        );
-    }
-
-    use super::*;
-
-    #[test]
-    fn roundtrip_is_lossless() {
-        let mut original = HashMap::new();
-        original.insert(
-            0x1000,
-            PeqShadow {
-                coeffs: [1.0, 0.5, -0.25, 0.125, -0.0625],
-                bypass: false,
-            },
-        );
-        original.insert(
-            0x1001,
-            PeqShadow {
-                coeffs: [0.0; 5],
-                bypass: true,
-            },
-        );
-
-        let blob = encode_peq_shadow(&original);
-        let decoded = decode_peq_shadow(&blob).expect("decode");
-        assert_eq!(decoded.len(), 2);
-        let entry = decoded[&0x1000];
-        assert_eq!(entry.coeffs, [1.0, 0.5, -0.25, 0.125, -0.0625]);
-        assert!(!entry.bypass);
-        let bypassed = decoded[&0x1001];
-        assert!(bypassed.bypass);
-    }
-
-    #[test]
-    fn decode_rejects_wrong_version() {
-        let blob = vec![0xFF, 0, 0];
-        assert!(decode_peq_shadow(&blob).is_none());
-    }
-
-    #[test]
-    fn decode_rejects_truncated() {
-        let blob = vec![PEQ_SHADOW_FORMAT_V1, 2, 0];
-        assert!(decode_peq_shadow(&blob).is_none());
-    }
-
-    #[test]
-    fn sanitize_shadow_preferred_scalar_clamps_placeholder_and_absurd_values() {
-        assert_eq!(sanitize_shadow_preferred_scalar(0), Some(0.0));
-        assert_eq!(sanitize_shadow_preferred_scalar(2), Some(0.0));
-        assert_eq!(sanitize_shadow_preferred_scalar(0x4A03_9901), Some(0.0));
-        assert_eq!(sanitize_shadow_preferred_scalar(9.5f32.to_bits()), None);
-    }
-
-    #[test]
-    fn parse_raw_selector_write_extracts_selector_value() {
-        let payload = commands::write_dsp_u32_le_with_ctrl(0x1234, 2, 0x80);
-        let parsed = parse_raw_selector_write(&payload, &Dialect::NEW);
-        assert_eq!(parsed, Some((0x1234, 2)));
-    }
-
-    #[test]
-    fn parse_raw_linked_selector_write_extracts_primary_value() {
-        let payload = commands::write_dsp_linked_u32(0x1234, 3, &[0x2000, 0x2001]);
-        let parsed = parse_raw_linked_selector_write(&payload, &Dialect::NEW);
-        assert_eq!(parsed, Some((0x1234, 3)));
-    }
+    let bands = bands
+        .chunks_exact(3)
+        .map(|band| (u16::from_le_bytes([band[0], band[1]]), band[2] != 0))
+        .collect();
+    Some(SavedPeqState { preset, bands })
 }

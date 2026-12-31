@@ -318,6 +318,13 @@
   },
   "desktop_fallback_models": [
     {
+      "dsp_id": 99,
+      "models": [
+        "2x4 HD (48kHz)",
+        "Flex (48kHz)"
+      ]
+    },
+    {
       "dsp_id": 100,
       "models": [
         "2x4 HD",
@@ -366,9 +373,12 @@
       ]
     }
   ],
+  "device_console_version": "1.2.6-beta.5",
   "device_type_assets": {
     "extra_assets": [
-      "MiniDSP-2x4-HD.jpg"
+      "MiniDSP-2x4-HD.jpg",
+      "flex-hpa.png",
+      "tide16-front-panel.svg"
     ],
     "product_assets": [
       {
@@ -435,6 +445,16 @@
         "dsp_version": 115,
         "filename": "product-32-115.png",
         "hw_id": 32
+      },
+      {
+        "dsp_version": 116,
+        "filename": "product-40-116.png",
+        "hw_id": 40
+      },
+      {
+        "dsp_version": 117,
+        "filename": "product-40-117.png",
+        "hw_id": 40
       }
     ]
   },
@@ -458,6 +478,15 @@
     "harmony_normalized_to_padsp": true,
     "notes": "The packaged Dirac helper binary probes `PID 0x0040`, `0x0043`, `0x0046`, `0x0047`, `0x0048`, and `0x004b`, but does not probe `PID 0x0013`. Static disassembly shows `PID 0x0040` falling back to `create_default_dirac_info(1, 2, 1, ...)`, while `PID 0x0043`, `0x0046`, `0x0047`, and `0x0048` all fall back to `create_default_dirac_info(1, 8, 1, ...)`. The dedicated `PID 0x004b` path rewrites the USB product string `Harmony DSP 8x12` to `PADSP-8x12-DL` before runtime model handling continues. The same helper also contains `Failed to get dsp id, assume it is 113` and `dsp id is 115`. That is much stronger official evidence than the top-level XML for the remaining Dirac-family aliases, but it still does not expose an exact `hw_id` mapping."
   },
+  "dirac_dsp_versions": [
+    101,
+    105,
+    111,
+    113,
+    115,
+    116,
+    117
+  ],
   "extra_rust_profiles": [
     {
       "dsp_version": 0,
@@ -485,6 +514,12 @@
     },
     {
       "dsp_version": 0,
+      "hw_id": 4,
+      "name": "miniSHARC 4x8",
+      "tier": "Full"
+    },
+    {
+      "dsp_version": 67,
       "hw_id": 4,
       "name": "miniSHARC 4x8",
       "tier": "Full"
@@ -14554,6 +14589,1205 @@
   "modern_devices": [
     {
       "dsp_defaults": {
+        "dsp_id": 99,
+        "filter_counts": {
+          "BPF": 8,
+          "PEQ": 60
+        },
+        "filters": [
+          {
+            "band": 1,
+            "channel": 1,
+            "idx": 8280,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 1,
+            "idx": 8285,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 1,
+            "idx": 8290,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 1,
+            "idx": 8295,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 1,
+            "idx": 8300,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 1,
+            "idx": 8305,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 1,
+            "idx": 8310,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 1,
+            "idx": 8315,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 1,
+            "idx": 8320,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 1,
+            "idx": 8325,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 2,
+            "idx": 8330,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 2,
+            "idx": 8335,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 2,
+            "idx": 8340,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 2,
+            "idx": 8345,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 2,
+            "idx": 8350,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 2,
+            "idx": 8355,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 2,
+            "idx": 8360,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 2,
+            "idx": 8365,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 2,
+            "idx": 8370,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 2,
+            "idx": 8375,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 3,
+            "idx": 8380,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 3,
+            "idx": 8385,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 3,
+            "idx": 8390,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 3,
+            "idx": 8395,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 3,
+            "idx": 8400,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 3,
+            "idx": 8405,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 3,
+            "idx": 8410,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 3,
+            "idx": 8415,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 3,
+            "idx": 8420,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 3,
+            "idx": 8425,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 4,
+            "idx": 8430,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 4,
+            "idx": 8435,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 4,
+            "idx": 8440,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 4,
+            "idx": 8445,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 4,
+            "idx": 8450,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 4,
+            "idx": 8455,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 4,
+            "idx": 8460,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 4,
+            "idx": 8465,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 4,
+            "idx": 8470,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 4,
+            "idx": 8475,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 5,
+            "idx": 8480,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 5,
+            "idx": 8485,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 5,
+            "idx": 8490,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 5,
+            "idx": 8495,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 5,
+            "idx": 8500,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 5,
+            "idx": 8505,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 5,
+            "idx": 8510,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 5,
+            "idx": 8515,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 5,
+            "idx": 8520,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 5,
+            "idx": 8525,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 6,
+            "idx": 8530,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 6,
+            "idx": 8535,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 6,
+            "idx": 8540,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 6,
+            "idx": 8545,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 6,
+            "idx": 8550,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 6,
+            "idx": 8555,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 6,
+            "idx": 8560,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 6,
+            "idx": 8565,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 6,
+            "idx": 8570,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 6,
+            "idx": 8575,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 3,
+            "idx": 8580,
+            "type": "BPF"
+          },
+          {
+            "band": 5,
+            "channel": 3,
+            "idx": 8600,
+            "type": "BPF"
+          },
+          {
+            "band": 1,
+            "channel": 4,
+            "idx": 8620,
+            "type": "BPF"
+          },
+          {
+            "band": 5,
+            "channel": 4,
+            "idx": 8640,
+            "type": "BPF"
+          },
+          {
+            "band": 1,
+            "channel": 5,
+            "idx": 8660,
+            "type": "BPF"
+          },
+          {
+            "band": 5,
+            "channel": 5,
+            "idx": 8680,
+            "type": "BPF"
+          },
+          {
+            "band": 1,
+            "channel": 6,
+            "idx": 8700,
+            "type": "BPF"
+          },
+          {
+            "band": 5,
+            "channel": 6,
+            "idx": 8720,
+            "type": "BPF"
+          }
+        ],
+        "items": [
+          {
+            "default_hex": "00000002",
+            "idx": 0,
+            "name": "DGain_1_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 1,
+            "name": "DGain_2_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 2,
+            "name": "DGain_3_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 3,
+            "name": "DGain_4_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 4,
+            "name": "DGain_5_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 5,
+            "name": "DGain_6_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 6,
+            "name": "MixerNxMSmoothed1_0_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 7,
+            "name": "MixerNxMSmoothed1_0_1_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 8,
+            "name": "MixerNxMSmoothed1_0_2_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 9,
+            "name": "MixerNxMSmoothed1_0_3_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 10,
+            "name": "MixerNxMSmoothed1_1_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 11,
+            "name": "MixerNxMSmoothed1_1_1_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 12,
+            "name": "MixerNxMSmoothed1_1_2_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 13,
+            "name": "MixerNxMSmoothed1_1_3_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 14,
+            "name": "FIR_3_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 15,
+            "name": "FIR_4_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 16,
+            "name": "FIR_5_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 17,
+            "name": "FIR_6_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 18,
+            "name": "Delay_3_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 19,
+            "name": "Delay_4_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 20,
+            "name": "Delay_5_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 21,
+            "name": "Delay_6_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 22,
+            "name": "COMP_3_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 23,
+            "name": "COMP_4_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 24,
+            "name": "COMP_5_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 25,
+            "name": "COMP_6_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 26,
+            "name": "DGain_1_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 27,
+            "name": "DGain_2_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 28,
+            "name": "DGain_3_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 29,
+            "name": "DGain_4_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 30,
+            "name": "DGain_5_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 31,
+            "name": "DGain_6_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 32,
+            "name": "MixerNxMSmoothed1_0_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 33,
+            "name": "MixerNxMSmoothed1_0_1",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 34,
+            "name": "MixerNxMSmoothed1_0_2",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 35,
+            "name": "MixerNxMSmoothed1_0_3",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 36,
+            "name": "MixerNxMSmoothed1_1_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 37,
+            "name": "MixerNxMSmoothed1_1_1",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 38,
+            "name": "MixerNxMSmoothed1_1_2",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 39,
+            "name": "MixerNxMSmoothed1_1_3",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "C1F00000",
+            "idx": 40,
+            "name": "COMP_3_0_threshold",
+            "range": "compressor/threshold",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 41,
+            "name": "COMP_3_0_gain",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "40800000",
+            "idx": 42,
+            "name": "COMP_3_0_ratio",
+            "range": "compressor/ratio",
+            "rep": "float"
+          },
+          {
+            "default_hex": "41A00000",
+            "idx": 43,
+            "name": "COMP_3_0_knee",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "42200000",
+            "idx": 44,
+            "name": "COMP_3_0_atime",
+            "range": "compressor/atime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "42C80000",
+            "idx": 45,
+            "name": "COMP_3_0_rtime",
+            "range": "compressor/rtime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "C1F00000",
+            "idx": 46,
+            "name": "COMP_4_0_threshold",
+            "range": "compressor/threshold",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 47,
+            "name": "COMP_4_0_gain",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "40800000",
+            "idx": 48,
+            "name": "COMP_4_0_ratio",
+            "range": "compressor/ratio",
+            "rep": "float"
+          },
+          {
+            "default_hex": "41A00000",
+            "idx": 49,
+            "name": "COMP_4_0_knee",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "42200000",
+            "idx": 50,
+            "name": "COMP_4_0_atime",
+            "range": "compressor/atime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "42C80000",
+            "idx": 51,
+            "name": "COMP_4_0_rtime",
+            "range": "compressor/rtime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "C1F00000",
+            "idx": 52,
+            "name": "COMP_5_0_threshold",
+            "range": "compressor/threshold",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 53,
+            "name": "COMP_5_0_gain",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "40800000",
+            "idx": 54,
+            "name": "COMP_5_0_ratio",
+            "range": "compressor/ratio",
+            "rep": "float"
+          },
+          {
+            "default_hex": "41A00000",
+            "idx": 55,
+            "name": "COMP_5_0_knee",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "42200000",
+            "idx": 56,
+            "name": "COMP_5_0_atime",
+            "range": "compressor/atime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "42C80000",
+            "idx": 57,
+            "name": "COMP_5_0_rtime",
+            "range": "compressor/rtime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "C1F00000",
+            "idx": 58,
+            "name": "COMP_6_0_threshold",
+            "range": "compressor/threshold",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 59,
+            "name": "COMP_6_0_gain",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "40800000",
+            "idx": 60,
+            "name": "COMP_6_0_ratio",
+            "range": "compressor/ratio",
+            "rep": "float"
+          },
+          {
+            "default_hex": "41A00000",
+            "idx": 61,
+            "name": "COMP_6_0_knee",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "42200000",
+            "idx": 62,
+            "name": "COMP_6_0_atime",
+            "range": "compressor/atime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "42C80000",
+            "idx": 63,
+            "name": "COMP_6_0_rtime",
+            "range": "compressor/rtime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 64,
+            "name": "Delay_3_0",
+            "range": "delay",
+            "rep": "samplecnt"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 65,
+            "name": "Delay_4_0",
+            "range": "delay",
+            "rep": "samplecnt"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 66,
+            "name": "Delay_5_0",
+            "range": "delay",
+            "rep": "samplecnt"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 67,
+            "name": "Delay_6_0",
+            "range": "delay",
+            "rep": "samplecnt"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 68,
+            "name": "Meter02_C1_1",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 69,
+            "name": "Meter02_C1_2",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 70,
+            "name": "Meter10_C0_3",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 71,
+            "name": "Meter10_C0_4",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 72,
+            "name": "Meter10_C0_5",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 73,
+            "name": "Meter10_C0_6",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 74,
+            "name": "Meter10_C1_3",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 75,
+            "name": "Meter10_C1_4",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 76,
+            "name": "Meter10_C1_5",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 77,
+            "name": "Meter10_C1_6",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 80,
+            "name": "polarity_out_3_0",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 81,
+            "name": "polarity_out_4_0",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 82,
+            "name": "polarity_out_5_0",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 83,
+            "name": "polarity_out_6_0",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000006",
+            "idx": 84,
+            "name": "FIR_3_0_Taps",
+            "range": "fir/chntaps",
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000006",
+            "idx": 2133,
+            "name": "FIR_4_0_Taps",
+            "range": "fir/chntaps",
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000006",
+            "idx": 4182,
+            "name": "FIR_5_0_Taps",
+            "range": "fir/chntaps",
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000006",
+            "idx": 6231,
+            "name": "FIR_6_0_Taps",
+            "range": "fir/chntaps",
+            "rep": "integer"
+          }
+        ],
+        "range_names": [
+          "gain",
+          "delay",
+          "compressor",
+          "fir",
+          "bpf",
+          "peq"
+        ],
+        "rep_counts": {
+          "float": 38,
+          "integer": 44,
+          "samplecnt": 4
+        },
+        "rep_examples": {
+          "float": [
+            {
+              "default_hex": "00000000",
+              "idx": 26,
+              "name": "DGain_1_0",
+              "range": "gain",
+              "rep": "float"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 27,
+              "name": "DGain_2_0",
+              "range": "gain",
+              "rep": "float"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 28,
+              "name": "DGain_3_0",
+              "range": "gain",
+              "rep": "float"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 29,
+              "name": "DGain_4_0",
+              "range": "gain",
+              "rep": "float"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 30,
+              "name": "DGain_5_0",
+              "range": "gain",
+              "rep": "float"
+            }
+          ],
+          "integer": [
+            {
+              "default_hex": "00000002",
+              "idx": 0,
+              "name": "DGain_1_0_status",
+              "range": null,
+              "rep": "integer"
+            },
+            {
+              "default_hex": "00000002",
+              "idx": 1,
+              "name": "DGain_2_0_status",
+              "range": null,
+              "rep": "integer"
+            },
+            {
+              "default_hex": "00000002",
+              "idx": 2,
+              "name": "DGain_3_0_status",
+              "range": null,
+              "rep": "integer"
+            },
+            {
+              "default_hex": "00000002",
+              "idx": 3,
+              "name": "DGain_4_0_status",
+              "range": null,
+              "rep": "integer"
+            },
+            {
+              "default_hex": "00000002",
+              "idx": 4,
+              "name": "DGain_5_0_status",
+              "range": null,
+              "rep": "integer"
+            }
+          ],
+          "samplecnt": [
+            {
+              "default_hex": "00000000",
+              "idx": 64,
+              "name": "Delay_3_0",
+              "range": "delay",
+              "rep": "samplecnt"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 65,
+              "name": "Delay_4_0",
+              "range": "delay",
+              "rep": "samplecnt"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 66,
+              "name": "Delay_5_0",
+              "range": "delay",
+              "rep": "samplecnt"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 67,
+              "name": "Delay_6_0",
+              "range": "delay",
+              "rep": "samplecnt"
+            }
+          ]
+        }
+      },
+      "dsp_info": {
+        "adobe_air_app": "MiniDSP-2x4-HD-48kHz",
+        "cmd_version": "3",
+        "dsp_fw_file": "2x4HD_48k_DSP_FW_v2.0.bin",
+        "dsp_fw_version": "2.0",
+        "dsp_id": 99,
+        "dsp_name": "2x4 HD (48kHz)",
+        "fw_convert": {
+          "final_dsp_id": "101",
+          "intermediate_dsp_id": "201"
+        }
+      },
+      "dsp_version": 99,
+      "hw_id": 10,
+      "hw_info": {
+        "audio_sources": [
+          {
+            "idx": 0,
+            "name": "Analog"
+          },
+          {
+            "idx": 1,
+            "name": "TOSLINK"
+          },
+          {
+            "idx": 2,
+            "name": "USB"
+          }
+        ],
+        "audio_src_has_voloffsets": false,
+        "audio_src_selectable": false,
+        "ctl_type": "XMOS",
+        "dsp_min_versions": {},
+        "dsp_type": "ADI_SHARC_DSP",
+        "has_bluetooth_module": false,
+        "has_display": false,
+        "has_dre_option": false,
+        "hw_id": 10,
+        "hw_name": "2x4 HD",
+        "rew_supported": true,
+        "storage": "SPI_32Mb",
+        "xmos_fw_file": "miniDSP_2x4HD_DDRC24_XMOS_v1.86_up.bin",
+        "xmos_fw_version": "1.86",
+        "xmos_hid_upgrade_version": "1.18",
+        "xmos_min_version": "1.86"
+      },
+      "hw_name": "2x4 HD",
+      "macos_usb_audio_name": "miniDSP 2x4HD",
+      "product_name": "2x4 HD (48kHz)",
+      "rust_profile": {
+        "dsp_version": 99,
+        "hw_id": 10,
+        "name": "2x4HD (48kHz)",
+        "tier": "Full"
+      },
+      "status": "implemented",
+      "windows_usb_audio_name": "miniDSP 2x4n"
+    },
+    {
+      "dsp_defaults": {
         "dsp_id": 100,
         "filter_counts": {
           "BPF": 8,
@@ -15734,10 +16968,10 @@
         "hw_name": "2x4 HD",
         "rew_supported": true,
         "storage": "SPI_32Mb",
-        "xmos_fw_file": "miniDSP_2x4HD_DDRC24_XMOS_v1.85_up.bin",
-        "xmos_fw_version": "1.85",
+        "xmos_fw_file": "miniDSP_2x4HD_DDRC24_XMOS_v1.86_up.bin",
+        "xmos_fw_version": "1.86",
         "xmos_hid_upgrade_version": "1.18",
-        "xmos_min_version": "1.50"
+        "xmos_min_version": "1.86"
       },
       "hw_name": "2x4 HD",
       "macos_usb_audio_name": "miniDSP 2x4HD",
@@ -16826,10 +18060,10 @@
         "hw_name": "2x4 HD",
         "rew_supported": true,
         "storage": "SPI_32Mb",
-        "xmos_fw_file": "miniDSP_2x4HD_DDRC24_XMOS_v1.85_up.bin",
-        "xmos_fw_version": "1.85",
+        "xmos_fw_file": "miniDSP_2x4HD_DDRC24_XMOS_v1.86_up.bin",
+        "xmos_fw_version": "1.86",
         "xmos_hid_upgrade_version": "1.18",
-        "xmos_min_version": "1.50"
+        "xmos_min_version": "1.86"
       },
       "hw_name": "2x4 HD",
       "macos_usb_audio_name": "DDRC-24",
@@ -20168,6 +21402,1223 @@
     },
     {
       "dsp_defaults": {
+        "dsp_id": 99,
+        "filter_counts": {
+          "BPF": 8,
+          "PEQ": 60
+        },
+        "filters": [
+          {
+            "band": 1,
+            "channel": 1,
+            "idx": 8280,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 1,
+            "idx": 8285,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 1,
+            "idx": 8290,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 1,
+            "idx": 8295,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 1,
+            "idx": 8300,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 1,
+            "idx": 8305,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 1,
+            "idx": 8310,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 1,
+            "idx": 8315,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 1,
+            "idx": 8320,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 1,
+            "idx": 8325,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 2,
+            "idx": 8330,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 2,
+            "idx": 8335,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 2,
+            "idx": 8340,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 2,
+            "idx": 8345,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 2,
+            "idx": 8350,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 2,
+            "idx": 8355,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 2,
+            "idx": 8360,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 2,
+            "idx": 8365,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 2,
+            "idx": 8370,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 2,
+            "idx": 8375,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 3,
+            "idx": 8380,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 3,
+            "idx": 8385,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 3,
+            "idx": 8390,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 3,
+            "idx": 8395,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 3,
+            "idx": 8400,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 3,
+            "idx": 8405,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 3,
+            "idx": 8410,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 3,
+            "idx": 8415,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 3,
+            "idx": 8420,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 3,
+            "idx": 8425,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 4,
+            "idx": 8430,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 4,
+            "idx": 8435,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 4,
+            "idx": 8440,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 4,
+            "idx": 8445,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 4,
+            "idx": 8450,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 4,
+            "idx": 8455,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 4,
+            "idx": 8460,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 4,
+            "idx": 8465,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 4,
+            "idx": 8470,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 4,
+            "idx": 8475,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 5,
+            "idx": 8480,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 5,
+            "idx": 8485,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 5,
+            "idx": 8490,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 5,
+            "idx": 8495,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 5,
+            "idx": 8500,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 5,
+            "idx": 8505,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 5,
+            "idx": 8510,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 5,
+            "idx": 8515,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 5,
+            "idx": 8520,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 5,
+            "idx": 8525,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 6,
+            "idx": 8530,
+            "type": "PEQ"
+          },
+          {
+            "band": 2,
+            "channel": 6,
+            "idx": 8535,
+            "type": "PEQ"
+          },
+          {
+            "band": 3,
+            "channel": 6,
+            "idx": 8540,
+            "type": "PEQ"
+          },
+          {
+            "band": 4,
+            "channel": 6,
+            "idx": 8545,
+            "type": "PEQ"
+          },
+          {
+            "band": 5,
+            "channel": 6,
+            "idx": 8550,
+            "type": "PEQ"
+          },
+          {
+            "band": 6,
+            "channel": 6,
+            "idx": 8555,
+            "type": "PEQ"
+          },
+          {
+            "band": 7,
+            "channel": 6,
+            "idx": 8560,
+            "type": "PEQ"
+          },
+          {
+            "band": 8,
+            "channel": 6,
+            "idx": 8565,
+            "type": "PEQ"
+          },
+          {
+            "band": 9,
+            "channel": 6,
+            "idx": 8570,
+            "type": "PEQ"
+          },
+          {
+            "band": 10,
+            "channel": 6,
+            "idx": 8575,
+            "type": "PEQ"
+          },
+          {
+            "band": 1,
+            "channel": 3,
+            "idx": 8580,
+            "type": "BPF"
+          },
+          {
+            "band": 5,
+            "channel": 3,
+            "idx": 8600,
+            "type": "BPF"
+          },
+          {
+            "band": 1,
+            "channel": 4,
+            "idx": 8620,
+            "type": "BPF"
+          },
+          {
+            "band": 5,
+            "channel": 4,
+            "idx": 8640,
+            "type": "BPF"
+          },
+          {
+            "band": 1,
+            "channel": 5,
+            "idx": 8660,
+            "type": "BPF"
+          },
+          {
+            "band": 5,
+            "channel": 5,
+            "idx": 8680,
+            "type": "BPF"
+          },
+          {
+            "band": 1,
+            "channel": 6,
+            "idx": 8700,
+            "type": "BPF"
+          },
+          {
+            "band": 5,
+            "channel": 6,
+            "idx": 8720,
+            "type": "BPF"
+          }
+        ],
+        "items": [
+          {
+            "default_hex": "00000002",
+            "idx": 0,
+            "name": "DGain_1_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 1,
+            "name": "DGain_2_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 2,
+            "name": "DGain_3_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 3,
+            "name": "DGain_4_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 4,
+            "name": "DGain_5_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 5,
+            "name": "DGain_6_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 6,
+            "name": "MixerNxMSmoothed1_0_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 7,
+            "name": "MixerNxMSmoothed1_0_1_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 8,
+            "name": "MixerNxMSmoothed1_0_2_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 9,
+            "name": "MixerNxMSmoothed1_0_3_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 10,
+            "name": "MixerNxMSmoothed1_1_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000002",
+            "idx": 11,
+            "name": "MixerNxMSmoothed1_1_1_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 12,
+            "name": "MixerNxMSmoothed1_1_2_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000001",
+            "idx": 13,
+            "name": "MixerNxMSmoothed1_1_3_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 14,
+            "name": "FIR_3_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 15,
+            "name": "FIR_4_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 16,
+            "name": "FIR_5_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 17,
+            "name": "FIR_6_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 18,
+            "name": "Delay_3_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 19,
+            "name": "Delay_4_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 20,
+            "name": "Delay_5_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 21,
+            "name": "Delay_6_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 22,
+            "name": "COMP_3_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 23,
+            "name": "COMP_4_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 24,
+            "name": "COMP_5_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000003",
+            "idx": 25,
+            "name": "COMP_6_0_status",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 26,
+            "name": "DGain_1_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 27,
+            "name": "DGain_2_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 28,
+            "name": "DGain_3_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 29,
+            "name": "DGain_4_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 30,
+            "name": "DGain_5_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 31,
+            "name": "DGain_6_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 32,
+            "name": "MixerNxMSmoothed1_0_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 33,
+            "name": "MixerNxMSmoothed1_0_1",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 34,
+            "name": "MixerNxMSmoothed1_0_2",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 35,
+            "name": "MixerNxMSmoothed1_0_3",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 36,
+            "name": "MixerNxMSmoothed1_1_0",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 37,
+            "name": "MixerNxMSmoothed1_1_1",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 38,
+            "name": "MixerNxMSmoothed1_1_2",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 39,
+            "name": "MixerNxMSmoothed1_1_3",
+            "range": "gain",
+            "rep": "float"
+          },
+          {
+            "default_hex": "C1F00000",
+            "idx": 40,
+            "name": "COMP_3_0_threshold",
+            "range": "compressor/threshold",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 41,
+            "name": "COMP_3_0_gain",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "40800000",
+            "idx": 42,
+            "name": "COMP_3_0_ratio",
+            "range": "compressor/ratio",
+            "rep": "float"
+          },
+          {
+            "default_hex": "41A00000",
+            "idx": 43,
+            "name": "COMP_3_0_knee",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "42200000",
+            "idx": 44,
+            "name": "COMP_3_0_atime",
+            "range": "compressor/atime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "42C80000",
+            "idx": 45,
+            "name": "COMP_3_0_rtime",
+            "range": "compressor/rtime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "C1F00000",
+            "idx": 46,
+            "name": "COMP_4_0_threshold",
+            "range": "compressor/threshold",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 47,
+            "name": "COMP_4_0_gain",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "40800000",
+            "idx": 48,
+            "name": "COMP_4_0_ratio",
+            "range": "compressor/ratio",
+            "rep": "float"
+          },
+          {
+            "default_hex": "41A00000",
+            "idx": 49,
+            "name": "COMP_4_0_knee",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "42200000",
+            "idx": 50,
+            "name": "COMP_4_0_atime",
+            "range": "compressor/atime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "42C80000",
+            "idx": 51,
+            "name": "COMP_4_0_rtime",
+            "range": "compressor/rtime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "C1F00000",
+            "idx": 52,
+            "name": "COMP_5_0_threshold",
+            "range": "compressor/threshold",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 53,
+            "name": "COMP_5_0_gain",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "40800000",
+            "idx": 54,
+            "name": "COMP_5_0_ratio",
+            "range": "compressor/ratio",
+            "rep": "float"
+          },
+          {
+            "default_hex": "41A00000",
+            "idx": 55,
+            "name": "COMP_5_0_knee",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "42200000",
+            "idx": 56,
+            "name": "COMP_5_0_atime",
+            "range": "compressor/atime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "42C80000",
+            "idx": 57,
+            "name": "COMP_5_0_rtime",
+            "range": "compressor/rtime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "C1F00000",
+            "idx": 58,
+            "name": "COMP_6_0_threshold",
+            "range": "compressor/threshold",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 59,
+            "name": "COMP_6_0_gain",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "40800000",
+            "idx": 60,
+            "name": "COMP_6_0_ratio",
+            "range": "compressor/ratio",
+            "rep": "float"
+          },
+          {
+            "default_hex": "41A00000",
+            "idx": 61,
+            "name": "COMP_6_0_knee",
+            "range": null,
+            "rep": "float"
+          },
+          {
+            "default_hex": "42200000",
+            "idx": 62,
+            "name": "COMP_6_0_atime",
+            "range": "compressor/atime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "42C80000",
+            "idx": 63,
+            "name": "COMP_6_0_rtime",
+            "range": "compressor/rtime",
+            "rep": "float"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 64,
+            "name": "Delay_3_0",
+            "range": "delay",
+            "rep": "samplecnt"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 65,
+            "name": "Delay_4_0",
+            "range": "delay",
+            "rep": "samplecnt"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 66,
+            "name": "Delay_5_0",
+            "range": "delay",
+            "rep": "samplecnt"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 67,
+            "name": "Delay_6_0",
+            "range": "delay",
+            "rep": "samplecnt"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 68,
+            "name": "Meter02_C1_1",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 69,
+            "name": "Meter02_C1_2",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 70,
+            "name": "Meter10_C0_3",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 71,
+            "name": "Meter10_C0_4",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 72,
+            "name": "Meter10_C0_5",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 73,
+            "name": "Meter10_C0_6",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 74,
+            "name": "Meter10_C1_3",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 75,
+            "name": "Meter10_C1_4",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 76,
+            "name": "Meter10_C1_5",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 77,
+            "name": "Meter10_C1_6",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 80,
+            "name": "polarity_out_3_0",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 81,
+            "name": "polarity_out_4_0",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 82,
+            "name": "polarity_out_5_0",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000000",
+            "idx": 83,
+            "name": "polarity_out_6_0",
+            "range": null,
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000006",
+            "idx": 84,
+            "name": "FIR_3_0_Taps",
+            "range": "fir/chntaps",
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000006",
+            "idx": 2133,
+            "name": "FIR_4_0_Taps",
+            "range": "fir/chntaps",
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000006",
+            "idx": 4182,
+            "name": "FIR_5_0_Taps",
+            "range": "fir/chntaps",
+            "rep": "integer"
+          },
+          {
+            "default_hex": "00000006",
+            "idx": 6231,
+            "name": "FIR_6_0_Taps",
+            "range": "fir/chntaps",
+            "rep": "integer"
+          }
+        ],
+        "range_names": [
+          "gain",
+          "delay",
+          "compressor",
+          "fir",
+          "bpf",
+          "peq"
+        ],
+        "rep_counts": {
+          "float": 38,
+          "integer": 44,
+          "samplecnt": 4
+        },
+        "rep_examples": {
+          "float": [
+            {
+              "default_hex": "00000000",
+              "idx": 26,
+              "name": "DGain_1_0",
+              "range": "gain",
+              "rep": "float"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 27,
+              "name": "DGain_2_0",
+              "range": "gain",
+              "rep": "float"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 28,
+              "name": "DGain_3_0",
+              "range": "gain",
+              "rep": "float"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 29,
+              "name": "DGain_4_0",
+              "range": "gain",
+              "rep": "float"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 30,
+              "name": "DGain_5_0",
+              "range": "gain",
+              "rep": "float"
+            }
+          ],
+          "integer": [
+            {
+              "default_hex": "00000002",
+              "idx": 0,
+              "name": "DGain_1_0_status",
+              "range": null,
+              "rep": "integer"
+            },
+            {
+              "default_hex": "00000002",
+              "idx": 1,
+              "name": "DGain_2_0_status",
+              "range": null,
+              "rep": "integer"
+            },
+            {
+              "default_hex": "00000002",
+              "idx": 2,
+              "name": "DGain_3_0_status",
+              "range": null,
+              "rep": "integer"
+            },
+            {
+              "default_hex": "00000002",
+              "idx": 3,
+              "name": "DGain_4_0_status",
+              "range": null,
+              "rep": "integer"
+            },
+            {
+              "default_hex": "00000002",
+              "idx": 4,
+              "name": "DGain_5_0_status",
+              "range": null,
+              "rep": "integer"
+            }
+          ],
+          "samplecnt": [
+            {
+              "default_hex": "00000000",
+              "idx": 64,
+              "name": "Delay_3_0",
+              "range": "delay",
+              "rep": "samplecnt"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 65,
+              "name": "Delay_4_0",
+              "range": "delay",
+              "rep": "samplecnt"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 66,
+              "name": "Delay_5_0",
+              "range": "delay",
+              "rep": "samplecnt"
+            },
+            {
+              "default_hex": "00000000",
+              "idx": 67,
+              "name": "Delay_6_0",
+              "range": "delay",
+              "rep": "samplecnt"
+            }
+          ]
+        }
+      },
+      "dsp_info": {
+        "adobe_air_app": "MiniDSP-2x4-HD-48kHz",
+        "cmd_version": "3",
+        "dsp_fw_file": "2x4HD_48k_DSP_FW_v2.0.bin",
+        "dsp_fw_version": "2.0",
+        "dsp_id": 99,
+        "dsp_name": "2x4 HD (48kHz)",
+        "fw_convert": {
+          "final_dsp_id": "101",
+          "intermediate_dsp_id": "201"
+        }
+      },
+      "dsp_version": 99,
+      "hw_id": 27,
+      "hw_info": {
+        "audio_sources": [
+          {
+            "idx": 0,
+            "name": "Analog"
+          },
+          {
+            "idx": 1,
+            "name": "TOSLINK"
+          },
+          {
+            "idx": 2,
+            "name": "SPDIF"
+          },
+          {
+            "idx": 3,
+            "name": "USB"
+          },
+          {
+            "idx": 4,
+            "name": "Bluetooth"
+          }
+        ],
+        "audio_src_has_voloffsets": true,
+        "audio_src_selectable": true,
+        "brightness_default": "8",
+        "brightness_max": "8",
+        "brightness_min": "1",
+        "ctl_type": "XMOS",
+        "dsp_min_versions": {
+          "99": "2.0",
+          "100": "2.0",
+          "101": "2.0"
+        },
+        "dsp_type": "ADI_SHARC_DSP",
+        "has_bluetooth_module": true,
+        "has_display": true,
+        "has_dre_option": false,
+        "hw_id": 27,
+        "hw_name": "Flex",
+        "idle_secs_default": "30",
+        "idle_secs_max": "120",
+        "idle_secs_min": "3",
+        "rew_supported": true,
+        "storage": "SPI_32Mb",
+        "xmos_fw_file": "miniDSP_Flex_XMOS_v1.93_up.bin",
+        "xmos_fw_version": "1.93",
+        "xmos_hid_upgrade_version": "1.50",
+        "xmos_min_version": "1.93"
+      },
+      "hw_name": "Flex",
+      "macos_usb_audio_name": "miniDSP Flex",
+      "product_name": "Flex (48kHz)",
+      "rust_profile": {
+        "dsp_version": 99,
+        "hw_id": 27,
+        "name": "Flex (48kHz)",
+        "tier": "Full"
+      },
+      "status": "implemented",
+      "windows_usb_audio_name": "miniDSP 2x4n"
+    },
+    {
+      "dsp_defaults": {
         "dsp_id": 100,
         "filter_counts": {
           "BPF": 8,
@@ -21351,6 +23802,7 @@
         "brightness_min": "1",
         "ctl_type": "XMOS",
         "dsp_min_versions": {
+          "99": "2.0",
           "100": "2.0",
           "101": "2.0"
         },
@@ -21365,10 +23817,10 @@
         "idle_secs_min": "3",
         "rew_supported": true,
         "storage": "SPI_32Mb",
-        "xmos_fw_file": "miniDSP_Flex_XMOS_v1.85_up.bin",
-        "xmos_fw_version": "1.85",
+        "xmos_fw_file": "miniDSP_Flex_XMOS_v1.93_up.bin",
+        "xmos_fw_version": "1.93",
         "xmos_hid_upgrade_version": "1.50",
-        "xmos_min_version": "1.76"
+        "xmos_min_version": "1.93"
       },
       "hw_name": "Flex",
       "macos_usb_audio_name": "miniDSP Flex",
@@ -22460,6 +24912,7 @@
         "brightness_min": "1",
         "ctl_type": "XMOS",
         "dsp_min_versions": {
+          "99": "2.0",
           "100": "2.0",
           "101": "2.0"
         },
@@ -22474,10 +24927,10 @@
         "idle_secs_min": "3",
         "rew_supported": true,
         "storage": "SPI_32Mb",
-        "xmos_fw_file": "miniDSP_Flex_XMOS_v1.85_up.bin",
-        "xmos_fw_version": "1.85",
+        "xmos_fw_file": "miniDSP_Flex_XMOS_v1.93_up.bin",
+        "xmos_fw_version": "1.93",
         "xmos_hid_upgrade_version": "1.50",
-        "xmos_min_version": "1.76"
+        "xmos_min_version": "1.93"
       },
       "hw_name": "Flex",
       "macos_usb_audio_name": "miniDSP Flex DL",
@@ -24656,7 +27109,7 @@
         "xmos_fw_file": "miniDSP_Flex8_XMOS_v1.85_up.bin",
         "xmos_fw_version": "1.85",
         "xmos_hid_upgrade_version": "1.50",
-        "xmos_min_version": "1.76"
+        "xmos_min_version": "1.85"
       },
       "hw_name": "Flex Eight",
       "macos_usb_audio_name": "miniDSP Flex 8",
@@ -26644,7 +29097,7 @@
         "xmos_fw_file": "miniDSP_Flex8_XMOS_v1.85_up.bin",
         "xmos_fw_version": "1.85",
         "xmos_hid_upgrade_version": "1.50",
-        "xmos_min_version": "1.76"
+        "xmos_min_version": "1.85"
       },
       "hw_name": "Flex Eight",
       "macos_usb_audio_name": "miniDSP Flex 8 DL",
@@ -31517,8 +33970,8 @@
       "dsp_info": {
         "adobe_air_app": "MiniDSP-Flex-HT",
         "cmd_version": "3",
-        "dsp_fw_file": "../Flex-HT-Shared/DSP_FW_miniDSP-Flex-HT_v1.14.bin",
-        "dsp_fw_version": "1.14",
+        "dsp_fw_file": "../Flex-HT-Shared/DSP_FW_miniDSP-Flex-HT_v2.0.bin",
+        "dsp_fw_version": "2.0",
         "dsp_id": 113,
         "dsp_name": "Flex HT*",
         "fw_convert": null
@@ -31551,8 +34004,8 @@
         "brightness_min": "1",
         "ctl_type": "XMOS",
         "dsp_min_versions": {
-          "113": "1.14",
-          "115": "1.14"
+          "113": "2.0",
+          "115": "2.0"
         },
         "dsp_type": "ADI_SHARC_DSP",
         "has_bluetooth_module": false,
@@ -31565,10 +34018,10 @@
         "idle_secs_min": "3",
         "rew_supported": true,
         "storage": "SPI_32Mb",
-        "xmos_fw_file": "../Flex-HT-Shared/miniDSP_FlexHT_HTx_XMOS_v1.85_up.bin",
-        "xmos_fw_version": "1.85",
+        "xmos_fw_file": "../Flex-HT-Shared/miniDSP_FlexHT_HTx_XMOS_v2.0_up.bin",
+        "xmos_fw_version": "2.0",
         "xmos_hid_upgrade_version": "1.50",
-        "xmos_min_version": "1.77"
+        "xmos_min_version": "2.0"
       },
       "hw_name": "Flex HT",
       "macos_usb_audio_name": null,
@@ -36921,8 +39374,8 @@
       "dsp_info": {
         "adobe_air_app": "MiniDSP-Flex-HT",
         "cmd_version": "3",
-        "dsp_fw_file": "../Flex-HT-Shared/DSP_FW_miniDSP-Flex-HT_v1.14.bin",
-        "dsp_fw_version": "1.14",
+        "dsp_fw_file": "../Flex-HT-Shared/DSP_FW_miniDSP-Flex-HT_v2.0.bin",
+        "dsp_fw_version": "2.0",
         "dsp_id": 115,
         "dsp_name": "Flex HT",
         "fw_convert": null
@@ -36955,8 +39408,8 @@
         "brightness_min": "1",
         "ctl_type": "XMOS",
         "dsp_min_versions": {
-          "113": "1.14",
-          "115": "1.14"
+          "113": "2.0",
+          "115": "2.0"
         },
         "dsp_type": "ADI_SHARC_DSP",
         "has_bluetooth_module": false,
@@ -36969,10 +39422,10 @@
         "idle_secs_min": "3",
         "rew_supported": true,
         "storage": "SPI_32Mb",
-        "xmos_fw_file": "../Flex-HT-Shared/miniDSP_FlexHT_HTx_XMOS_v1.85_up.bin",
-        "xmos_fw_version": "1.85",
+        "xmos_fw_file": "../Flex-HT-Shared/miniDSP_FlexHT_HTx_XMOS_v2.0_up.bin",
+        "xmos_fw_version": "2.0",
         "xmos_hid_upgrade_version": "1.50",
-        "xmos_min_version": "1.77"
+        "xmos_min_version": "2.0"
       },
       "hw_name": "Flex HT",
       "macos_usb_audio_name": "miniDSP Flex HT",
@@ -41845,8 +44298,8 @@
       "dsp_info": {
         "adobe_air_app": "MiniDSP-Flex-HT",
         "cmd_version": "3",
-        "dsp_fw_file": "../Flex-HT-Shared/DSP_FW_miniDSP-Flex-HT_v1.14.bin",
-        "dsp_fw_version": "1.14",
+        "dsp_fw_file": "../Flex-HT-Shared/DSP_FW_miniDSP-Flex-HT_v2.0.bin",
+        "dsp_fw_version": "2.0",
         "dsp_id": 113,
         "dsp_name": "Flex HT*",
         "fw_convert": null
@@ -41883,8 +44336,8 @@
         "brightness_min": "1",
         "ctl_type": "XMOS",
         "dsp_min_versions": {
-          "113": "1.14",
-          "115": "1.14"
+          "113": "2.0",
+          "115": "2.0"
         },
         "dsp_type": "ADI_SHARC_DSP",
         "has_bluetooth_module": false,
@@ -41897,10 +44350,10 @@
         "idle_secs_min": "3",
         "rew_supported": true,
         "storage": "SPI_32Mb",
-        "xmos_fw_file": "../Flex-HT-Shared/miniDSP_FlexHT_HTx_XMOS_v1.85_up.bin",
-        "xmos_fw_version": "1.85",
+        "xmos_fw_file": "../Flex-HT-Shared/miniDSP_FlexHT_HTx_XMOS_v2.0_up.bin",
+        "xmos_fw_version": "2.0",
         "xmos_hid_upgrade_version": "1.50",
-        "xmos_min_version": "1.77"
+        "xmos_min_version": "2.0"
       },
       "hw_name": "Flex HTx",
       "macos_usb_audio_name": null,
@@ -47253,8 +49706,8 @@
       "dsp_info": {
         "adobe_air_app": "MiniDSP-Flex-HT",
         "cmd_version": "3",
-        "dsp_fw_file": "../Flex-HT-Shared/DSP_FW_miniDSP-Flex-HT_v1.14.bin",
-        "dsp_fw_version": "1.14",
+        "dsp_fw_file": "../Flex-HT-Shared/DSP_FW_miniDSP-Flex-HT_v2.0.bin",
+        "dsp_fw_version": "2.0",
         "dsp_id": 115,
         "dsp_name": "Flex HT",
         "fw_convert": null
@@ -47291,8 +49744,8 @@
         "brightness_min": "1",
         "ctl_type": "XMOS",
         "dsp_min_versions": {
-          "113": "1.14",
-          "115": "1.14"
+          "113": "2.0",
+          "115": "2.0"
         },
         "dsp_type": "ADI_SHARC_DSP",
         "has_bluetooth_module": false,
@@ -47305,10 +49758,10 @@
         "idle_secs_min": "3",
         "rew_supported": true,
         "storage": "SPI_32Mb",
-        "xmos_fw_file": "../Flex-HT-Shared/miniDSP_FlexHT_HTx_XMOS_v1.85_up.bin",
-        "xmos_fw_version": "1.85",
+        "xmos_fw_file": "../Flex-HT-Shared/miniDSP_FlexHT_HTx_XMOS_v2.0_up.bin",
+        "xmos_fw_version": "2.0",
         "xmos_hid_upgrade_version": "1.50",
-        "xmos_min_version": "1.77"
+        "xmos_min_version": "2.0"
       },
       "hw_name": "Flex HTx",
       "macos_usb_audio_name": "miniDSP Flex HTx",
@@ -47325,13 +49778,16 @@
   ],
   "package_inventory": {
     "exact_dsp_ids": [
+      99,
       100,
       101,
       105,
       110,
       111,
       113,
-      115
+      115,
+      116,
+      117
     ],
     "exact_hw_ids": [
       10,
@@ -47341,11 +49797,17 @@
       27,
       30,
       31,
-      32
+      32,
+      40
     ]
   },
   "product_path_map": {
     "pairs": [
+      {
+        "dsp_version": 99,
+        "hw_id": 10,
+        "slug": "2x4-hd"
+      },
       {
         "dsp_version": 100,
         "hw_id": 10,
@@ -47370,6 +49832,11 @@
         "dsp_version": 105,
         "hw_id": 21,
         "slug": "shd-power"
+      },
+      {
+        "dsp_version": 99,
+        "hw_id": 27,
+        "slug": "flex"
       },
       {
         "dsp_version": 100,
@@ -47445,6 +49912,12 @@
       "tier": "Full"
     },
     {
+      "dsp_version": 67,
+      "hw_id": 4,
+      "name": "miniSHARC 4x8",
+      "tier": "Full"
+    },
+    {
       "dsp_version": 95,
       "hw_id": 6,
       "name": "DDRC-88BM",
@@ -47461,6 +49934,12 @@
       "hw_id": 8,
       "name": "nanoAVR HDA",
       "tier": "Universal"
+    },
+    {
+      "dsp_version": 99,
+      "hw_id": 10,
+      "name": "2x4HD (48kHz)",
+      "tier": "Full"
     },
     {
       "dsp_version": 100,
@@ -47502,6 +49981,12 @@
       "dsp_version": 105,
       "hw_id": 21,
       "name": "SHD Power",
+      "tier": "Full"
+    },
+    {
+      "dsp_version": 99,
+      "hw_id": 27,
+      "name": "Flex (48kHz)",
       "tier": "Full"
     },
     {
@@ -47557,26 +50042,26 @@
     "android_source_group_count": 11,
     "dc_migration_hardware_id_count": 5,
     "desktop_fallback_catalog_present": true,
-    "desktop_fallback_model_count": 7,
-    "device_type_product_asset_count": 13,
+    "desktop_fallback_model_count": 8,
+    "device_type_product_asset_count": 15,
     "device_type_product_asset_exact_match_count": 13,
     "firmware_upgrade_extra_usb_pid_count": 20,
     "firmware_upgrade_usb_pid_count": 26,
     "legacy_config_count": 7,
     "minidsp_rs_reference_count": 13,
     "minidsp_rs_reference_covered_count": 13,
-    "modern_exact_count": 13,
-    "modern_implemented_count": 13,
+    "modern_exact_count": 15,
+    "modern_implemented_count": 15,
     "modern_missing_count": 0,
-    "package_exact_dsp_count": 7,
-    "package_exact_hw_count": 8,
-    "product_path_pair_count": 13,
-    "product_path_pair_exact_match_count": 13,
-    "rust_profile_count": 23,
-    "usb_product_hint_alias_only_count": 1,
-    "usb_product_hint_count": 12,
-    "usb_product_hint_family_candidate_count": 4,
-    "usb_product_hint_unresolved_exact_count": 6
+    "package_exact_dsp_count": 10,
+    "package_exact_hw_count": 9,
+    "product_path_pair_count": 15,
+    "product_path_pair_exact_match_count": 15,
+    "rust_profile_count": 26,
+    "usb_product_hint_alias_only_count": 2,
+    "usb_product_hint_count": 15,
+    "usb_product_hint_family_candidate_count": 6,
+    "usb_product_hint_unresolved_exact_count": 9
   },
   "usb_product_hints": [
     {
@@ -47659,6 +50144,24 @@
       "vid": "0x2752"
     },
     {
+      "exact_runtime_known": "false",
+      "label": "miniDSP C-DSP 8x12 v3",
+      "pid": "0x004C",
+      "public_product_family": "C-DSP 8x12 v3",
+      "resolution": "the package has structure 116 and a hw_id 40 row for it, but the row is commented out",
+      "status": "family_candidate",
+      "vid": "0x2752"
+    },
+    {
+      "exact_runtime_known": "false",
+      "label": "miniDSP C-DSP 8x12 (DL) v3",
+      "pid": "0x004D",
+      "public_product_family": "C-DSP 8x12 (DL) v3",
+      "resolution": "the package has structure 117 and a hw_id 40 row for it, but the row is commented out",
+      "status": "family_candidate",
+      "vid": "0x2752"
+    },
+    {
       "candidate_runtime_profiles": [
         "C-DSP 8x12 v2"
       ],
@@ -47718,6 +50221,15 @@
       "public_product_family": "Flex HT / Flex HTx family",
       "resolution": "covered by existing Flex HT / Flex HTx runtime profiles after hw_id/dsp_version probing",
       "status": "covered",
+      "vid": "0x2752"
+    },
+    {
+      "exact_runtime_known": "false",
+      "label": "miniDSP Tide 16",
+      "pid": "0x004C",
+      "public_product_family": "Tide16",
+      "resolution": "a Linux-based processor that the app controls over HTTP and WebSocket instead of this protocol",
+      "status": "alias_only",
       "vid": "0x2752"
     }
   ]

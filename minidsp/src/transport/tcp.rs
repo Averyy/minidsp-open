@@ -5,9 +5,15 @@ use minidsp_protocol::packet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Far more than one response frame, which is at most 64 bytes.
+const MAX_BUFFERED: usize = 4096;
 
 /// TCP transport with proper frame reassembly.
 pub struct TcpTransport {
@@ -19,8 +25,9 @@ pub struct TcpTransport {
 impl TcpTransport {
     /// Connect to a remote MiniDSP device via TCP.
     pub async fn connect(addr: &str) -> Result<Self, TransportError> {
-        let stream = TcpStream::connect(addr)
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
+            .map_err(|_| TransportError::Timeout)?
             .map_err(|e| TransportError::Io(e.to_string()))?;
         Ok(Self {
             stream: Arc::new(Mutex::new(stream)),
@@ -28,9 +35,6 @@ impl TcpTransport {
             addr: addr.to_string(),
         })
     }
-
-    // connect_unix removed — use WsTransport::connect_unix instead.
-    // The daemon Unix socket serves HTTP/WS, not raw TCP bridge frames.
 }
 
 fn map_io_error(err: std::io::Error) -> TransportError {
@@ -55,9 +59,10 @@ impl Transport for TcpTransport {
         tracing::trace!("TCP OUT frame: {:02x?}", frame);
         Box::pin(async move {
             let mut stream = stream.lock().await;
-            stream.write_all(&frame).await.map_err(map_io_error)?;
-            stream.flush().await.map_err(map_io_error)?;
-            Ok(())
+            tokio::time::timeout(SEND_TIMEOUT, stream.write_all(&frame))
+                .await
+                .map_err(|_| TransportError::Timeout)?
+                .map_err(map_io_error)
         })
     }
 
@@ -68,8 +73,7 @@ impl Transport for TcpTransport {
         let stream = self.stream.clone();
         let read_buf = self.read_buf.clone();
         Box::pin(async move {
-            let deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
             loop {
                 // Try to decode a server response frame (no checksum)
@@ -81,6 +85,12 @@ impl Transport for TcpTransport {
                         buf.drain(..consumed);
                         return Ok(payload);
                     }
+                    if buf.len() > MAX_BUFFERED {
+                        return Err(TransportError::Io("no frame in the received data".into()));
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(TransportError::Timeout);
                 }
 
                 // Need more data — read with timeout
@@ -99,6 +109,13 @@ impl Transport for TcpTransport {
                     Err(_) => return Err(TransportError::Timeout),
                 }
             }
+        })
+    }
+
+    fn take_pending(&self) -> Pin<Box<dyn Future<Output = Vec<Vec<u8>>> + Send + '_>> {
+        Box::pin(async move {
+            self.read_buf.lock().await.clear();
+            Vec::new()
         })
     }
 

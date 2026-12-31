@@ -1,0 +1,152 @@
+use super::routes::get_ready_device_or_404;
+use crate::http::json::*;
+use crate::http::{ApiError, ApiResult, config};
+use crate::playback;
+use crate::state::DaemonState;
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::response::IntoResponse;
+use minidsp::client::{ClientError, MiniDspClient};
+use minidsp::queue::Priority;
+use minidsp_protocol::config_api::{ConfigOp, plan};
+use minidsp_protocol::playback::{SyncRequest, SyncResponse};
+use minidsp_protocol::settings::Settings;
+use std::sync::Arc;
+
+pub(super) async fn list_devices(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+    let devices = state.devices.read().await;
+    let mut list = Vec::new();
+    let mut ids: Vec<_> = devices.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let Some(client) = devices.get(&id) else {
+            continue;
+        };
+        let info = client.device_info();
+        list.push(DeviceJson {
+            url: info.url,
+            version: VersionJson {
+                hw_id: info.version.hw_id,
+                fw_major: info.version.fw_major,
+                fw_minor: info.version.fw_minor,
+                dsp_version: info.version.dsp_version,
+                serial: info.version.serial,
+            },
+            product_name: info.product_name,
+        });
+    }
+    Json(list)
+}
+
+pub(super) async fn set_device_status(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<usize>,
+    Json(body): Json<MasterStatusPostJson>,
+) -> ApiResult<Json<MasterStatusResponseJson>> {
+    let client = get_ready_device_or_404(&state, id).await?;
+    let body = ConfigWriteJson {
+        master_status: Some(body),
+        ..Default::default()
+    };
+    let steps = plan(&body, client.profile()).map_err(config::refused)?;
+    for step in steps {
+        match config::execute(&state, &client, step.op).await {
+            Ok(()) => {}
+            Err(ClientError::Unsupported) if matches!(step.op, ConfigOp::Dirac(_)) => {}
+            Err(err) => return Err(ApiError::client(err)),
+        }
+    }
+
+    let master = client.get_master_status().await.map_err(ApiError::client)?;
+    Ok(master_response(&client, master).await)
+}
+
+async fn master_response(
+    client: &MiniDspClient,
+    master: minidsp_protocol::eeprom::MasterStatusRaw,
+) -> Json<MasterStatusResponseJson> {
+    let source = client.profile().sources.name_for_index(master.source);
+    Json(MasterStatusResponseJson {
+        preset: Some(master.preset),
+        source: Some(source.to_string()),
+        volume: Some(master.volume_db()),
+        mute: Some(master.is_muted()),
+        dirac: client
+            .dirac_enabled(Priority::Normal)
+            .await
+            .unwrap_or_default(),
+    })
+}
+
+pub(super) async fn sync_clock(Json(body): Json<SyncRequest>) -> impl IntoResponse {
+    Json(SyncResponse {
+        client_time_us: body.client_time_us,
+        server_time_us: playback::server_time_us(),
+    })
+}
+
+pub(super) async fn volume_direction(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, direction)): Path<(usize, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
+    let _master = state.lock_master(&client).await;
+    let master = client.get_master_status().await.map_err(ApiError::failed)?;
+
+    match direction.as_str() {
+        "up" => {
+            let new_vol = Settings::OFF.relative_steps(master.volume, 1);
+            client.set_volume(new_vol).await.map_err(ApiError::failed)?;
+        }
+        "down" => {
+            let new_vol = Settings::OFF.relative_steps(master.volume, -1);
+            client.set_volume(new_vol).await.map_err(ApiError::failed)?;
+        }
+        "toggle_mute" => {
+            client
+                .set_mute(!master.is_muted())
+                .await
+                .map_err(ApiError::failed)?;
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "direction must be up, down or toggle_mute",
+            ));
+        }
+    }
+
+    let updated = client.get_master_status().await.map_err(ApiError::failed)?;
+    Ok(master_response(&client, updated).await)
+}
+
+pub(super) async fn set_source(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, source)): Path<(usize, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
+    let src = minidsp_protocol::source::Source::from_str_lowercase(&source)
+        .or_else(|| minidsp_protocol::source::Source::from_str_pascal(&source))
+        .ok_or_else(|| ApiError::bad_request(format!("this device has no source {source}")))?;
+    let idx = client
+        .profile()
+        .sources
+        .index_for_source(src)
+        .ok_or_else(|| ApiError::bad_request(format!("this device has no source {source}")))?;
+    let _master = state.lock_master(&client).await;
+    client.set_source(idx).await.map_err(ApiError::failed)?;
+
+    let master = client.get_master_status().await.map_err(ApiError::failed)?;
+    Ok(master_response(&client, master).await)
+}
+
+pub(super) async fn set_preset(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, preset)): Path<(usize, u8)>,
+) -> ApiResult<impl IntoResponse> {
+    let client = get_ready_device_or_404(&state, id).await?;
+    if preset >= client.profile().presets {
+        return Err(ApiError::bad_request("unknown preset"));
+    }
+    let master = client.set_config(preset).await.map_err(ApiError::client)?;
+    Ok(master_response(&client, master).await)
+}

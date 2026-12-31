@@ -74,6 +74,17 @@ pub struct MinidspRsReferenceProfile {
 pub static OFFICIAL_MODERN_DEVICES: &[OfficialModernDevice] = &[
     OfficialModernDevice {
         hw_id: 10,
+        dsp_version: 99,
+        product_name: "2x4 HD (48kHz)",
+        source_count: 3,
+        rew_supported: true,
+        has_display: false,
+        has_bluetooth: false,
+        has_dre: false,
+        has_volume_offsets: false,
+    },
+    OfficialModernDevice {
+        hw_id: 10,
         dsp_version: 100,
         product_name: "2x4 HD",
         source_count: 3,
@@ -124,6 +135,17 @@ pub static OFFICIAL_MODERN_DEVICES: &[OfficialModernDevice] = &[
         rew_supported: true,
         has_display: true,
         has_bluetooth: false,
+        has_dre: false,
+        has_volume_offsets: true,
+    },
+    OfficialModernDevice {
+        hw_id: 27,
+        dsp_version: 99,
+        product_name: "Flex (48kHz)",
+        source_count: 5,
+        rew_supported: true,
+        has_display: true,
+        has_bluetooth: true,
         has_dre: false,
         has_volume_offsets: true,
     },
@@ -319,6 +341,32 @@ pub static OFFICIAL_USB_PRODUCT_HINTS: &[OfficialUsbProductHint] = &[
     },
     OfficialUsbProductHint {
         vid: 10066,
+        pid: 76,
+        label: "miniDSP C-DSP 8x12 v3",
+        public_product_family: "C-DSP 8x12 v3",
+        public_software_family: None,
+        public_product_url: None,
+        public_manual_url: None,
+        status: "family_candidate",
+        exact_runtime_known: false,
+        runtime_family_bucket: None,
+        candidate_runtime_profiles: &[],
+    },
+    OfficialUsbProductHint {
+        vid: 10066,
+        pid: 77,
+        label: "miniDSP C-DSP 8x12 (DL) v3",
+        public_product_family: "C-DSP 8x12 (DL) v3",
+        public_software_family: None,
+        public_product_url: None,
+        public_manual_url: None,
+        status: "family_candidate",
+        exact_runtime_known: false,
+        runtime_family_bucket: None,
+        candidate_runtime_profiles: &[],
+    },
+    OfficialUsbProductHint {
+        vid: 10066,
         pid: 71,
         label: "CDSP-8x12/DL",
         public_product_family: "C-DSP 8x12 DL",
@@ -383,6 +431,19 @@ pub static OFFICIAL_USB_PRODUCT_HINTS: &[OfficialUsbProductHint] = &[
         public_manual_url: None,
         status: "covered",
         exact_runtime_known: true,
+        runtime_family_bucket: None,
+        candidate_runtime_profiles: &[],
+    },
+    OfficialUsbProductHint {
+        vid: 10066,
+        pid: 76,
+        label: "miniDSP Tide 16",
+        public_product_family: "Tide16",
+        public_software_family: None,
+        public_product_url: None,
+        public_manual_url: None,
+        status: "alias_only",
+        exact_runtime_known: false,
         runtime_family_bucket: None,
         candidate_runtime_profiles: &[],
     },
@@ -480,6 +541,10 @@ pub static OFFICIAL_FIRMWARE_UPGRADE_USB_PIDS: &[OfficialFirmwareUpgradeUsbPid] 
 pub static OFFICIAL_MIGRATION_HARDWARE_IDS: &[u8] = &[10, 14, 17, 21, 27];
 
 pub static OFFICIAL_DESKTOP_FALLBACK_MODELS: &[OfficialDesktopFallbackModel] = &[
+    OfficialDesktopFallbackModel {
+        dsp_id: 99,
+        models: &["2x4 HD (48kHz)", "Flex (48kHz)"],
+    },
     OfficialDesktopFallbackModel {
         dsp_id: 100,
         models: &["2x4 HD", "Flex"],
@@ -646,7 +711,7 @@ pub static OFFICIAL_LEGACY_DEVICES: &[OfficialLegacyDevice] = &[
     },
 ];
 
-pub static OFFICIAL_DIRAC_DSP_VERSIONS: &[u8] = &[61, 94, 95, 101, 105, 111, 113];
+pub static OFFICIAL_DIRAC_DSP_VERSIONS: &[u8] = &[61, 94, 95, 101, 105, 111, 113, 115, 116, 117];
 
 pub static MINIDSP_RS_REFERENCE_PROFILES: &[MinidspRsReferenceProfile] = &[
     MinidspRsReferenceProfile {

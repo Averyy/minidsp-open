@@ -8,7 +8,7 @@
   const BOARD_BASE = new URL('.', document.currentScript?.src || window.location.href)
     .href
     .replace(/\/$/, '');
-  // Upstream 2.12.4 retains entries only in React memory and reloads them on
+  // Upstream retains entries only in React memory and reloads them on
   // each page load. IndexedDB avoids repeatedly streaming ~10 MB of decoded
   // metadata through the single ESP32 httpd task. A separate name invalidates
   // older caches whose entries were transformed by previous shim versions.
@@ -46,6 +46,28 @@
     });
   }
 
+  async function fetchFromSite(path) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60000);
+    try {
+      let base = DEFAULT_SITE_BASE;
+      try {
+        const config = await fetch(BOARD_BASE + '/debug/updater', { signal: controller.signal });
+        if (config.ok) base = (await config.json()).updaterBaseUrl || base;
+      } catch (e) { /* default published site */ }
+      const resp = await fetch(base.replace(/\/$/, '') + path, { signal: controller.signal });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      // Pages serves .gz as a file; other hosts may decode Content-Encoding.
+      const body = bytes[0] === 0x1f && bytes[1] === 0x8b
+        ? new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')))
+        : new Response(bytes);
+      return await body.json();
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   // React owns selection and receives JSON copies, so hydrate through its
   // existing catalogue update path after the offline listing has been sent.
   // Cache only summaries, keyed by the board's site version and digest/id.
@@ -58,25 +80,7 @@
       let values = cached && cached.version === version ? cached.values : null;
       if (!values) {
         if (navigator.onLine === false) return;
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 15000);
-        try {
-          let base = DEFAULT_SITE_BASE;
-          try {
-            const config = await fetch(BOARD_BASE + '/debug/updater', { signal: controller.signal });
-            if (config.ok) base = (await config.json()).updaterBaseUrl || base;
-          } catch (e) { /* default published site */ }
-          const resp = await fetch(base.replace(/\/$/, '') + '/overviews.json.gz', { signal: controller.signal });
-          if (!resp.ok) return;
-          const bytes = new Uint8Array(await resp.arrayBuffer());
-          // Pages serves .gz as a file; other hosts may decode Content-Encoding.
-          const body = bytes[0] === 0x1f && bytes[1] === 0x8b
-            ? new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')))
-            : new Response(bytes);
-          values = await body.json();
-        } finally {
-          clearTimeout(timeout);
-        }
+        values = await fetchFromSite('/overviews.json.gz');
         if (db) await idbPut(db, 'overviews', { version, values }).catch(() => {});
       }
       // A reconnect/version change may have replaced this catalogue meanwhile.
@@ -121,11 +125,7 @@
       if (!entries) {
         console.log('[ezbeq-shim] fetching database.json from ' + BOARD_BASE + '...');
         const resp = await fetch(BOARD_BASE + '/database.json');
-        if (!resp.ok) {
-          throw new Error('HTTP ' + resp.status);
-        }
-        const raw = await resp.json();
-        entries = raw;
+        entries = resp.ok ? await resp.json() : await fetchFromSite('/database.json.gz');
         const version = remoteVersion || 'unknown';
         catalogueVersion = version;
         if (db) {
@@ -197,4 +197,63 @@
   window.WebSocket.CLOSED = OrigWebSocket.CLOSED;
 
   console.log('[ezbeq-shim] loaded — board origin ' + BOARD_BASE);
+})();
+
+// Put Board status beside Pair Mobile App in the toolbar or phone menu.
+(function() {
+  const wide = matchMedia('(min-width: 600px)');
+  const link = document.createElement('a');
+  link.href = '/status';
+  link.title = 'Board status';
+  link.setAttribute('aria-label', link.title);
+  link.innerHTML = '<span><svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a10 10 0 0 0-8 16h16A10 10 0 0 0 12 3zm0 2a8 8 0 0 1 6.93 12H5.07A8 8 0 0 1 12 5zm-1.41 6.59a2 2 0 1 0 2.82 2.82L17 8z"/></svg></span>';
+  const icon = link.firstChild;
+  icon.style.display = 'flex';
+  link.onfocus = () => link.style.outline = wide.matches ? '2px solid white' : '2px solid currentColor';
+  link.onblur = () => link.style.outline = '';
+
+  const observer = new MutationObserver(([change]) => place(change.target));
+  function place(changed) {
+    observer.disconnect();
+    const bar = wide.matches;
+    const host = bar ? document.querySelector('header') : document.getElementById('mobile-menu');
+    const group = host?.querySelector(bar ? '.MuiToolbar-root' : '[role="menu"]');
+    const pair = bar ? group?.querySelector('button[aria-label="Pair Mobile App"]') :
+      Array.from(group?.children || []).find(el => el.matches('[role="menuitem"]') && el.textContent.trim() === 'Pair Mobile App');
+    if (pair) {
+      link.className = pair.className.replace(/\bMui-focusVisible\b/g, '');
+      icon.className = bar ? '' : pair.querySelector('.MuiListItemIcon-root')?.className || '';
+      if (pair.nextElementSibling !== link) pair.after(link);
+      observer.observe(pair, {attributeFilter:['class']});
+    } else link.remove();
+    if (host) observer.observe(host, {subtree:true, childList:true, characterData:!bar, attributeFilter:['aria-label']});
+    else if (changed?.isConnected) observer.observe(changed, {childList:true});
+    let node = host?.parentElement || document.querySelector('.App-root') || document.getElementById('root') || document.body;
+    for (; node; node = node.parentElement) observer.observe(node, {childList:true});
+  }
+
+  function layout() {
+    const bar = wide.matches;
+    link.tabIndex = bar ? 0 : -1;
+    link.setAttribute('role', bar ? 'link' : 'menuitem');
+    link.replaceChildren(icon, bar ? '' : link.title);
+    link.style.cssText = 'outline-offset:-3px;' + (bar ? 'min-width:40px;min-height:40px;margin-left:5px' : 'min-height:48px');
+    place();
+  }
+
+  document.addEventListener('keydown', event => {
+    if (wide.matches || !link.parentElement?.contains(event.target)) return;
+    const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    if (!step) return;
+    const items = Array.from(link.parentElement.querySelectorAll('[role="menuitem"]'));
+    const next = items[items.indexOf(event.target) + step];
+    if (next && (next === link || event.target === link)) {
+      event.preventDefault();
+      event.stopPropagation();
+      next.focus();
+    }
+  }, true);
+  wide.addEventListener('change', layout);
+  if (document.body) layout();
+  else document.addEventListener('DOMContentLoaded', layout, {once:true});
 })();

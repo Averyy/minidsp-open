@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use minidsp::client::MiniDspClient;
+use minidsp::client::{ClientError, MiniDspClient};
 use minidsp::transport::hid::HidTransport;
 use minidsp::transport::tcp::TcpTransport;
 use minidsp::transport::ws::WsTransport;
@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing_subscriber::Layer;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -18,7 +18,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
 mod cli;
+mod filters;
 mod output;
+mod server;
 
 #[derive(Parser)]
 #[command(name = "minidsp", version, about = "MiniDSP controller")]
@@ -105,7 +107,7 @@ fn resolve_authorization(
         }
         Some(text)
     } else {
-        env
+        env.filter(|password| !password.is_empty())
     };
     password
         .map(|password| {
@@ -157,22 +159,22 @@ enum Command {
     },
     /// Start the HTTP API daemon
     Server {
-        /// Bind address
-        #[arg(long, default_value = "0.0.0.0:5380")]
-        bind: String,
+        /// Bind address [default: the config file's, else 0.0.0.0:5380]
+        #[arg(long)]
+        bind: Option<String>,
         /// TOML config file (minidsp-rs compatible)
         #[arg(long = "config", value_name = "FILE")]
         config: Option<String>,
-        /// Override advertised hostname for mDNS/UDP discovery
+        /// Name in the UDP discovery beacons
         #[arg(long)]
         advertise: Option<String>,
-        /// Override advertised IP for UDP discovery
+        /// IP address in the UDP discovery beacons
         #[arg(long)]
         ip: Option<String>,
     },
     /// Set master volume in dB
     Gain {
-        /// Volume in dB (negative values require --)
+        /// Volume in dB, from -127 to 0
         #[arg(allow_hyphen_values = true)]
         db: f32,
         /// Relative adjustment (add to current volume instead of absolute)
@@ -207,7 +209,7 @@ enum Command {
         #[command(subcommand)]
         cmd: ChannelCommand,
     },
-    /// Bass management (Flex HT / HTx 113+115 firmware only)
+    /// Bass management (Flex HT, Flex HTx and DDRC-88BM only)
     Bm {
         #[command(subcommand)]
         cmd: BmCommand,
@@ -226,35 +228,51 @@ enum Command {
 
 #[derive(Subcommand, Clone)]
 pub enum BmCommand {
-    /// Print the full bass-management state (channels + mixer)
+    /// Print the channels and both matrices
     Status,
-    /// Set per-channel gain or mute on the BM gain block
+    /// Show or set what an input adds to the bass sum
     Channel {
-        /// 0-based channel index (0..8)
+        /// 0-based input index
         channel: u8,
-        /// Set the channel gain in dB
+        /// Set the gain in dB
         #[arg(long, allow_hyphen_values = true)]
         gain: Option<f32>,
-        /// Set the channel mute state
+        /// Mute the input in the bass sum, not elsewhere
         #[arg(long, value_parser = parse_on_off)]
         mute: Option<bool>,
     },
-    /// Modify one cell of the 9 × 8 BM matrix mixer
+    /// Show or set one cell of the matrix in front of Dirac Live
     Mixer {
-        /// 0-based row index (0..9; row 8 is the LFE virtual channel)
+        /// 0-based input index; the one after the last input is the bass sum
+        /// with the LFE channel
         row: u8,
-        /// 0-based output column (0..8)
+        /// 0-based output index
         col: u8,
-        /// Enable / disable this cell
-        #[arg(long, value_parser = parse_on_off)]
-        enable: Option<bool>,
-        /// Set the cell gain in dB
-        #[arg(long, allow_hyphen_values = true)]
-        gain: Option<f32>,
-        /// Invert the cell polarity
-        #[arg(long, value_parser = parse_on_off)]
-        invert: Option<bool>,
+        #[command(flatten)]
+        cell: BmCellArgs,
     },
+    /// Show or set one cell of the matrix to the outputs
+    OutputMixer {
+        /// 0-based channel index
+        row: u8,
+        /// 0-based output index
+        col: u8,
+        #[command(flatten)]
+        cell: BmCellArgs,
+    },
+}
+
+#[derive(clap::Args, Clone, Copy)]
+pub struct BmCellArgs {
+    /// Switch this cell on or off
+    #[arg(long, value_parser = parse_on_off)]
+    pub enable: Option<bool>,
+    /// Set the cell's gain in dB
+    #[arg(long, allow_hyphen_values = true)]
+    pub gain: Option<f32>,
+    /// Invert the cell's polarity (not on the DDRC-88BM)
+    #[arg(long, value_parser = parse_on_off)]
+    pub invert: Option<bool>,
 }
 
 #[derive(Subcommand, Clone)]
@@ -374,7 +392,7 @@ enum ChannelCommand {
         /// Disable this route instead of enabling it
         #[arg(long)]
         off: bool,
-        /// Invert per-cell polarity (Flex Eight / Flex HT/HTx + DDRC-88BM only)
+        /// Invert per-cell polarity (Flex Eight, Flex HT/HTx and C-DSP 8x12 v2 only)
         #[arg(long, value_parser = parse_on_off)]
         invert: Option<bool>,
     },
@@ -382,18 +400,20 @@ enum ChannelCommand {
 
 #[derive(Subcommand, Clone)]
 enum CrossoverCommand {
-    /// Upstream syntax: crossover <group> <index> <set|bypass|clear>
+    /// Upstream syntax: crossover <group> <index> <set|bypass|clear|import>
     #[command(external_subcommand)]
     Compatibility(Vec<String>),
-    /// Set crossover biquad coefficients (group of 4: [b0 b1 b2 a1 a2] x4)
+    /// Set the biquads of a crossover filter, [b0 b1 b2 a1 a2] for each
     Set {
-        /// "0" for group 0 (e.g. low-pass), "1" for group 1 (e.g. high-pass)
+        /// 0 for the low-pass, 1 for the high-pass; with bass management 2 and
+        /// 3 for those of it
         group: u8,
-        /// 20 coefficients: 4 biquads x 5 coefficients each
-        #[arg(allow_hyphen_values = true, num_args = 20)]
+        /// 4 biquads x 5 coefficients; the bass management of a DDRC-88BM has
+        /// 2 biquads
+        #[arg(allow_hyphen_values = true, num_args = 10..=20)]
         coefficients: Vec<f32>,
     },
-    /// Bypass crossover
+    /// Bypass the low-pass and the high-pass
     Bypass {
         #[arg(action = clap::ArgAction::Set, value_parser = parse_on_off)]
         state: bool,
@@ -428,10 +448,24 @@ enum FirCommand {
         #[arg(action = clap::ArgAction::Set, value_parser = parse_on_off)]
         state: bool,
     },
-    /// Load FIR coefficients from file (one coefficient per line)
+    /// Set the coefficients
+    Set {
+        #[arg(allow_hyphen_values = true)]
+        taps: Vec<f32>,
+    },
+    /// Load a filter that passes the signal unchanged
+    Clear,
+    /// Load the coefficients from a file: text with one on each line, or a mono WAV file
     Load {
         /// Path to FIR coefficient file
         file: String,
+    },
+    /// Same as load
+    Import {
+        /// Path to FIR coefficient file
+        file: String,
+        #[arg(hide = true)]
+        format: Option<String>,
     },
 }
 
@@ -462,6 +496,13 @@ enum PeqCommand {
     },
     /// Clear PEQ band (set to identity biquad and enable it)
     Clear,
+    /// Import filters from a file in REW's miniDSP format, and enable them
+    Import {
+        /// Path to the exported filters
+        file: String,
+        #[arg(hide = true)]
+        format: Option<String>,
+    },
 }
 
 fn parse_on_off(s: &str) -> Result<bool, String> {
@@ -591,7 +632,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         ref ip,
     }) = cli.command
     {
-        return cli::server(bind, config.as_deref(), advertise.as_deref(), ip.as_deref()).await;
+        return server::server(
+            bind.as_deref(),
+            config.as_deref(),
+            advertise.as_deref(),
+            ip.as_deref(),
+        )
+        .await;
     }
 
     if cli._all_local_devices {
@@ -601,7 +648,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         for client in &mut clients {
             let result = async {
-                apply_force_kind(client, &cli).await?;
+                prepare_client(client, &cli).await?;
                 execute_command(client, &cli).await
             }
             .await;
@@ -615,7 +662,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Connect to device
     let mut client = connect(&cli).await?;
     let result = async {
-        apply_force_kind(&mut client, &cli).await?;
+        prepare_client(&mut client, &cli).await?;
         execute_command(&client, &cli).await
     }
     .await;
@@ -625,7 +672,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub(crate) async fn apply_force_kind(
+pub(crate) async fn prepare_client(
     client: &mut MiniDspClient,
     cli: &Cli,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -643,21 +690,42 @@ pub(crate) async fn apply_force_kind(
             return Err(format!("unknown device kind '{kind}'").into());
         }
     }
+    use minidsp_daemon::state::{default_cache_path, stored_tokens};
+    client
+        .note_stored_tokens(stored_tokens(&default_cache_path(), client.serial()))
+        .await;
     Ok(())
 }
 
+/// Nobody else finishes what broke off on a MiniDSP that is connected by USB.
 async fn execute_command(
     client: &MiniDspClient,
     cli: &Cli,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let result = try_command(client, cli).await;
+    let refusal = result.as_ref().err().and_then(|err| err.downcast_ref());
+    let is_refused = matches!(refusal, Some(ClientError::Conflict(_)));
+    let is_local = client.transport_url().starts_with("usb:");
+    if !is_refused || !is_local || !client.can_be_put_in_order() {
+        return result;
+    }
+    eprintln!("The MiniDSP has to be put in order first. That can take a minute.");
+    client.repair_broken_writes().await?;
+    try_command(client, cli).await
+}
+
+async fn try_command(client: &MiniDspClient, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     match &cli.command {
         None | Some(Command::Status) => {
             cli::status(client, cli.output.as_deref()).await?;
         }
         Some(Command::Gain { db, relative }) => {
             if *relative {
+                if !db.is_finite() {
+                    return Err(format!("gain must be a number, not {db}").into());
+                }
                 let current = client.get_master_status().await?;
-                let new_vol = current.volume_db() + *db;
+                let new_vol = (current.volume_db() + *db).clamp(-127.5, 0.0);
                 client.set_volume_db(new_vol).await?;
             } else {
                 client.set_volume_db(*db).await?;
@@ -854,16 +922,66 @@ pub(crate) async fn discover_local_clients()
 -> Result<Vec<MiniDspClient>, Box<dyn std::error::Error>> {
     let mut clients = Vec::new();
     for device in minidsp::transport::hid::enumerate()? {
-        match HidTransport::open(&device.path) {
-            Ok(transport) => match MiniDspClient::connect(Box::new(transport)).await {
-                Ok(client) => clients.push(client),
-                Err(error) => tracing::warn!("Device {}: {error}", device.path),
-            },
+        match open_usb(&device.path).await {
+            Ok(client) => clients.push(client),
             Err(error) => tracing::warn!("Device {}: {error}", device.path),
         }
     }
     clients.sort_by_key(MiniDspClient::serial);
     Ok(clients)
+}
+
+pub(crate) async fn open_usb(path: &str) -> Result<MiniDspClient, String> {
+    let owned = path.to_owned();
+    let transport = tokio::task::spawn_blocking(move || HidTransport::open(&owned))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    MiniDspClient::connect(Box::new(transport))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn device_index(cli: &Cli) -> Result<usize, String> {
+    parse_device_index(cli.device_index, std::env::var("MINIDSP_INDEX").ok())
+}
+
+fn parse_device_index(flag: Option<usize>, env: Option<String>) -> Result<usize, String> {
+    match (flag, env) {
+        (Some(index), _) => Ok(index),
+        (None, Some(text)) if !text.is_empty() => text
+            .parse()
+            .map_err(|_| format!("MINIDSP_INDEX must be a device number, not '{text}'")),
+        _ => Ok(0),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) const DEFAULT_SOCKET: &str = "/tmp/minidsp.sock";
+
+#[cfg(unix)]
+pub(crate) async fn daemon_is_listening() -> bool {
+    tokio::net::UnixStream::connect(DEFAULT_SOCKET)
+        .await
+        .is_ok()
+}
+
+#[cfg(unix)]
+async fn connect_daemon_socket(
+    path: &str,
+    device_idx: usize,
+) -> Result<MiniDspClient, Box<dyn std::error::Error>> {
+    let devices = discover_daemon_unix(path).await?;
+    if device_idx >= devices.len() {
+        return Err(format!(
+            "device index {device_idx} out of range (found {} device{})",
+            devices.len(),
+            if devices.len() == 1 { "" } else { "s" }
+        )
+        .into());
+    }
+    let transport = WsTransport::connect_unix(path, device_idx).await?;
+    Ok(MiniDspClient::connect(Box::new(transport)).await?)
 }
 
 pub(crate) async fn connect(cli: &Cli) -> Result<MiniDspClient, Box<dyn std::error::Error>> {
@@ -873,33 +991,17 @@ pub(crate) async fn connect(cli: &Cli) -> Result<MiniDspClient, Box<dyn std::err
     let env_sock = std::env::var("MINIDSP_SOCK").ok();
     let env_tcp = std::env::var("MINIDSP_TCP").ok();
     let env_usb = std::env::var("MINIDSP_USB").ok();
-    let env_index: Option<usize> = std::env::var("MINIDSP_INDEX")
-        .ok()
-        .and_then(|s| s.parse().ok());
 
     // Connection order per ref-compatibility.md:
     // 1. --daemon-sock  2. --tcp  3. --url  4. --daemon-url  5. --usb
-    // 6. Default: try /tmp/minidsp.sock, then USB HID
 
     // Resolve device index from CLI flag or env var (used by WS and USB paths)
-    let device_idx = cli.device_index.or(env_index).unwrap_or(0);
+    let device_idx = device_index(cli)?;
 
     // 1. Explicit daemon socket (or MINIDSP_DAEMON_SOCK env var) — WebSocket over Unix
     if let Some(path) = cli.daemon_sock.as_deref().or(env_sock.as_deref()) {
         #[cfg(unix)]
-        {
-            let devices = discover_daemon_unix(path).await?;
-            if device_idx >= devices.len() {
-                return Err(format!(
-                    "device index {device_idx} out of range (found {} device{})",
-                    devices.len(),
-                    if devices.len() == 1 { "" } else { "s" }
-                )
-                .into());
-            }
-            let transport = WsTransport::connect_unix(path, device_idx).await?;
-            return Ok(MiniDspClient::connect(Box::new(transport)).await?);
-        }
+        return connect_daemon_socket(path, device_idx).await;
         #[cfg(not(unix))]
         return Err("--daemon-sock (Unix socket) is not supported on this platform".into());
     }
@@ -939,20 +1041,9 @@ pub(crate) async fn connect(cli: &Cli) -> Result<MiniDspClient, Box<dyn std::err
         return Ok(MiniDspClient::connect(Box::new(transport)).await?);
     }
 
-    // 6. Default: try Unix socket (WebSocket) first, then USB HID
     #[cfg(unix)]
-    {
-        let sock_path = "/tmp/minidsp.sock";
-        if std::path::Path::new(sock_path).exists() {
-            match WsTransport::connect_unix(sock_path, device_idx).await {
-                Ok(transport) => {
-                    return Ok(MiniDspClient::connect(Box::new(transport)).await?);
-                }
-                Err(_) => {
-                    tracing::debug!("Unix socket at {sock_path} not responding, trying USB");
-                }
-            }
-        }
+    if daemon_is_listening().await {
+        return connect_daemon_socket(DEFAULT_SOCKET, device_idx).await;
     }
 
     let mut clients = discover_local_clients().await?;
@@ -1010,12 +1101,13 @@ pub(crate) async fn connect_transport_url(
             Box::new(HidTransport::open(&decoded)?)
         }
     } else {
-        return Err(format!(
-            "unsupported URL scheme in '{url}' (expected tcp://, ws://, http://, usb://, or usb:)"
-        )
-        .into());
+        return Err(unsupported_url(url).into());
     };
     Ok(MiniDspClient::connect(transport).await?)
+}
+
+fn unsupported_url(url: &str) -> String {
+    format!("unsupported URL scheme in '{url}' (expected tcp://, ws://, http://, usb://, or usb:)")
 }
 
 fn tcp_address(addr: &str) -> String {
@@ -1108,26 +1200,41 @@ pub(crate) async fn discover_daemon_tcp_authenticated(
     authorization: Option<&str>,
 ) -> Result<Vec<DeviceJson>, Box<dyn std::error::Error>> {
     let addr = normalize_http_addr(base);
-    let mut stream = tokio::net::TcpStream::connect(&addr).await?;
     let auth = authorization
         .map(|value| format!("Authorization: {value}\r\n"))
         .unwrap_or_default();
     let request =
         format!("GET /devices HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    let buf = read_http_response(&mut stream).await?;
-    parse_device_list_response(&buf)
+    let connect = tokio::net::TcpStream::connect(&addr);
+    discover_daemon(connect, &request)
+        .await
+        .map_err(|error| format!("{addr}: {error}").into())
 }
 
 #[cfg(unix)]
 pub(crate) async fn discover_daemon_unix(
     path: &str,
 ) -> Result<Vec<DeviceJson>, Box<dyn std::error::Error>> {
-    let mut stream = tokio::net::UnixStream::connect(path).await?;
     let request = "GET /devices HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    stream.write_all(request.as_bytes()).await?;
-    let buf = read_http_response(&mut stream).await?;
-    parse_device_list_response(&buf)
+    discover_daemon(tokio::net::UnixStream::connect(path), request)
+        .await
+        .map_err(|error| format!("{path}: {error}").into())
+}
+
+const DEVICE_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn discover_daemon<S: AsyncRead + AsyncWrite + Unpin>(
+    connect: impl Future<Output = io::Result<S>>,
+    request: &str,
+) -> Result<Vec<DeviceJson>, Box<dyn std::error::Error>> {
+    let answer = tokio::time::timeout(DEVICE_LIST_TIMEOUT, async {
+        let mut stream = connect.await?;
+        stream.write_all(request.as_bytes()).await?;
+        read_http_response(&mut stream).await
+    })
+    .await
+    .map_err(|_| "no answer to the request for its devices")??;
+    parse_device_list_response(&answer)
 }
 
 fn parse_device_list_response(data: &[u8]) -> Result<Vec<DeviceJson>, Box<dyn std::error::Error>> {
@@ -1357,6 +1464,13 @@ pub(crate) fn discover_network_devices(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_answers_is_not_waited_for_without_end() {
+        let (stream, _silent) = tokio::io::duplex(1024);
+        let devices = discover_daemon(async { Ok(stream) }, "GET /devices HTTP/1.1\r\n\r\n").await;
+        assert!(devices.is_err());
+    }
+
     // minidsp-rs 8e987f9, protocol/src/device/probe.rs:19-49 and
     // minidsp/src/transport/hid/discover.rs:26-37, main.rs:127-133.
     #[test]
@@ -1388,7 +1502,11 @@ mod tests {
             result,
             Some(minidsp_protocol::auth::basic_header("file secret"))
         );
-        assert!(resolve_authorization(None, Some(String::new())).is_err());
+        assert!(
+            resolve_authorization(None, Some(String::new()))
+                .unwrap()
+                .is_none()
+        );
         assert!(resolve_authorization(Some(&path), Some("fallback".into())).is_err());
     }
 
@@ -1469,6 +1587,13 @@ mod tests {
         assert_eq!(parse_usb_vid_pid("2752:0011"), Some((0x2752, Some(0x0011))));
         assert_eq!(parse_usb_vid_pid("DevSrvsID%3A1234567890"), None);
         assert_eq!(parse_usb_vid_pid("/dev/hidraw3"), None);
+    }
+
+    #[test]
+    fn a_mistyped_device_index_does_not_mean_the_first_device() {
+        assert!(parse_device_index(None, Some("one".into())).is_err());
+        assert_eq!(parse_device_index(None, None), Ok(0));
+        assert_eq!(parse_device_index(Some(2), Some("one".into())), Ok(2));
     }
 
     #[test]

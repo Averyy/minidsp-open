@@ -1,101 +1,41 @@
-# 12V Trigger (FUTURE — separate project, after v1)
+# 12 V trigger
 
-ESP32 GPIO-controlled power switching for MiniDSP devices. Solves minidsp-rs #663 (no standby/power control).
+A plan for switching a MiniDSP's power from the ESP32 board. Nothing is built: there are
+no routes, commands or settings for it, and the circuit hasn't been tried. It comes after
+the open work in [next steps](TODO1-next-steps.md).
 
-## Current status
+Reason: a MiniDSP can't be switched on or off over USB or TCP. The Flex's standby works
+with the remote only and takes the unit off USB, and the 2x4 HD has no standby. So the
+only way is its 12 V supply (minidsp-rs issue #663).
 
-The trigger API, CLI commands, NVS pin/state settings, and switching hardware
-validation remain unimplemented. [PROJECT.md](../PROJECT.md) lists the routes
-as planned; neither [the CLI](../app-desktop/src/cli.rs) nor
-[ESP32 HTTP routes](../app-esp32/src/http_server.rs) implements them. Keep the
-wiring and behavior design below for that future work.
+## Circuit
 
-## Why
+- An N-channel MOSFET with a logic-level gate (IRLZ34N; a MiniDSP draws less than 1 A at 12 V) in the ground line of the MiniDSP's supply: drain to the MiniDSP's ground, source to the supply's ground, gate to a GPIO. High is on, low is off. The positive line goes straight through.
+- A flyback diode (1N4007) across the load.
+- The board has its own USB supply, so it stays on the network while the MiniDSP is off.
+- Parts cost about $0.50.
+- Optional input: an AV receiver's 12 V trigger output through a voltage divider to another GPIO, so that the MiniDSP follows the receiver.
 
-MiniDSP devices have no standby control via USB/TCP. The Flex standby is IR-only. USB drops off the bus in standby. The 2x4 HD has no standby at all. The only way to power-cycle a MiniDSP remotely is to switch its DC power supply.
+**Solve first:** the USB cable connects the grounds of board and MiniDSP, and the gate only works if the board shares the supply's ground. Then the ground line is bridged past the MOSFET, and so it may be through audio cables. The switch probably belongs in the positive line. This follows from the circuit; it hasn't been measured.
 
-## Hardware
+## Interface
 
-- ESP32 GPIO → IRLZ34N MOSFET (logic-level, N-channel) → switches MiniDSP 12V DC barrel jack power
-- Flyback diode across the load (1N4007 or similar)
-- ESP32 stays powered independently via its own USB — always reachable on WiFi even when MiniDSP is off
-- Hardware cost: ~$0.50 (MOSFET + diode)
+| Route | CLI | Function |
+|---|---|---|
+| `POST /trigger/on` | `minidsp trigger on` | Power on |
+| `POST /trigger/off` | `minidsp trigger off` | Power off |
+| `GET /trigger/status` | `minidsp trigger status` | `{"power": true, "input": false}`; `input` is the receiver's state |
 
-### Optional: Trigger INPUT
-- Detect receiver/AVR power state via 12V trigger output → voltage divider → ESP32 GPIO input
-- Auto-power MiniDSP when receiver turns on, auto-off when receiver turns off
-- Useful for home theater setups where the AVR controls the power sequence
-
-### Wiring
-
-```
-ESP32 GPIO pin ──┐
-                 │
-            ┌────┴────┐
-            │  GATE   │
-  MiniDSP   │         │
-  DC GND ───┤ DRAIN   │  IRLZ34N
-            │         │
-  PSU GND ──┤ SOURCE  │
-            └─────────┘
-                 │
-            ┌────┴────┐
-            │ 1N4007  │  (flyback, cathode toward drain)
-            └─────────┘
-```
-
-MiniDSP DC+ goes straight through. The MOSFET switches the ground side. When GPIO is HIGH, MOSFET conducts, MiniDSP powers on. When LOW, power is cut.
-
-## API
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/trigger/on` | Power on (GPIO HIGH) |
-| POST | `/trigger/off` | Power off (GPIO LOW) |
-| GET | `/trigger/status` | Current state: `{"power": true/false, "input": true/false}` |
-
-The `input` field reports the optional trigger input state (receiver power detection).
-
-## CLI
-
-```
-minidsp trigger on
-minidsp trigger off
-minidsp trigger status
-```
-
-## Config
-
-GPIO pin numbers configured in NVS (set during provisioning or via API):
+Settings in NVS, set in the first WiFi setup or over the API:
 
 ```json
-{
-  "trigger_output_pin": 4,
-  "trigger_input_pin": 5,
-  "trigger_auto": false
-}
+{"trigger_output_pin": 4, "trigger_input_pin": 5, "trigger_auto": false}
 ```
 
-`trigger_auto: true` enables automatic power-on/off based on the trigger input.
+`trigger_auto` switches the MiniDSP with the input. The last state is saved, and the
+board restores it when it starts.
 
-## Implementation
+## Later: a board of its own
 
-- ~50 lines of Rust: GPIO init, two HTTP handlers, one status read
-- Pin config stored in NVS alongside WiFi credentials
-- State persisted across reboots (NVS) — remembers last power state
-- On boot: restore last power state from NVS
-
-## Dependencies
-
-- Requires the ESP32 core (phase 1) to be working: WiFi, HTTP API, NVS
-- Requires hardware validation — need to verify MOSFET switching works reliably with MiniDSP's power draw
-- The IRLZ34N is rated for 60V/20A — MiniDSP draws <1A at 12V, so massive margin
-
-## Custom PCB (future)
-
-ESP32-S3-WROOM module, USB-A male plug, LDO, MOSFET for trigger. USB stick form factor. BOM ~$5-8. Integrates trigger hardware directly on the board — no external wiring.
-
-## Related
-
-- minidsp-rs #663: "Feature request: standby/power control"
-- PROJECT.md: Device Behavior Notes (no standby control via USB/TCP)
+ESP32-S3-WROOM, USB-A plug, voltage regulator and the switch on one board the size of a
+USB stick, parts for about $5 to $8.

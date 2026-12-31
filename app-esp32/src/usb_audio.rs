@@ -3,9 +3,11 @@
 //! This wraps the external `esp-uac2-host` component and maintains shared
 //! playback state independently from the HID device state.
 
+use crate::threads::{spawn_psram_thread, Queue};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_sys::{
-    esp_err_t, esp_timer_get_time, BaseType_t, EspError, ESP_ERR_INVALID_ARG, ESP_OK,
+    esp_err_t, esp_timer_get_time, BaseType_t, EspError, ESP_ERR_INVALID_ARG,
+    ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT, ESP_OK,
 };
 use log::{debug, error, info, warn};
 use minidsp_protocol::playback::{BitDepth, PlayResponse, PlaybackRunStatus, PlaybackStatus};
@@ -15,8 +17,7 @@ use minidsp_protocol::rattle::{
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,19 +32,58 @@ static TX_NEED_DATA_COUNT: AtomicU32 = AtomicU32::new(0);
 #[link_section = ".rtc_noinit"]
 static mut STREAM_ACTIVE: u32 = 0;
 const STREAM_ACTIVE_MAGIC: u32 = 0x5354_524D;
+const STREAM_IDLE_MAGIC: u32 = 0x4944_4C45;
 
 /// An EN-pin reset (RST button, esptool) clears RTC memory too, so the main
 /// task also persists the flag to NVS. Streams start on PSRAM-stack workers,
-/// which can't write flash, so they only flip this atomic.
-static STREAM_RUNNING: AtomicBool = AtomicBool::new(false);
-static STREAM_PERSISTED: AtomicBool = AtomicBool::new(false);
+/// which can't write flash.
+pub(crate) static STREAM_RUNNING: AtomicBool = AtomicBool::new(false);
+static LAST_AUDIO_SECS: AtomicU32 = AtomicU32::new(0);
 static INTERRUPTED_AT_BOOT: AtomicBool = AtomicBool::new(false);
+static STREAM_SAVED: Mutex<bool> = Mutex::new(false);
+static STREAM_SAVED_CHANGED: Condvar = Condvar::new();
 const STREAM_LIVE_KEY: &str = "stream_live";
+const STREAM_FLAG_HOLD_SECS: u32 = 60;
+const STREAM_FLAG_SAVE_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn set_rtc_flag(value: u32) {
+    unsafe { ptr::write_volatile(&raw mut STREAM_ACTIVE, value) };
+}
 
 fn set_stream_active(active: bool) {
-    let value = if active { STREAM_ACTIVE_MAGIC } else { 0 };
-    unsafe { ptr::write_volatile(&raw mut STREAM_ACTIVE, value) };
-    STREAM_RUNNING.store(active, Ordering::SeqCst);
+    set_rtc_flag(if active {
+        STREAM_ACTIVE_MAGIC
+    } else {
+        STREAM_IDLE_MAGIC
+    });
+    let was_active = STREAM_RUNNING.swap(active, Ordering::SeqCst);
+    if active || was_active {
+        note_audio();
+    }
+}
+
+fn note_audio() {
+    LAST_AUDIO_SECS.store(uptime_secs().max(1), Ordering::SeqCst);
+    crate::wake_main_loop();
+}
+
+fn uptime_secs() -> u32 {
+    (server_time_us() / 1_000_000) as u32
+}
+
+fn audio_was_recent() -> bool {
+    let last = LAST_AUDIO_SECS.load(Ordering::SeqCst);
+    last != 0 && uptime_secs() - last < STREAM_FLAG_HOLD_SECS
+}
+
+fn wait_until_stream_flag_is_saved() {
+    let saved = STREAM_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let waited = STREAM_SAVED_CHANGED
+        .wait_timeout_while(saved, STREAM_FLAG_SAVE_TIMEOUT, |saved| !*saved)
+        .unwrap_or_else(|e| e.into_inner());
+    if waited.1.timed_out() {
+        warn!("USB audio: starting before the stream flag is saved");
+    }
 }
 
 fn settings_nvs(
@@ -54,13 +94,20 @@ fn settings_nvs(
 
 /// Reads both copies once at boot, before the first device activation.
 pub fn load_stream_flag(partition: &EspDefaultNvsPartition) {
-    let stored = settings_nvs(partition)
+    let saved = settings_nvs(partition)
         .ok()
         .and_then(|nvs| nvs.get_u8(STREAM_LIVE_KEY).ok().flatten())
         .is_some_and(|v| v != 0);
-    let rtc = unsafe { ptr::read_volatile(&raw const STREAM_ACTIVE) == STREAM_ACTIVE_MAGIC };
-    STREAM_PERSISTED.store(stored, Ordering::SeqCst);
-    INTERRUPTED_AT_BOOT.store(stored || rtc, Ordering::SeqCst);
+    let interrupted = match unsafe { ptr::read_volatile(&raw const STREAM_ACTIVE) } {
+        STREAM_ACTIVE_MAGIC => true,
+        STREAM_IDLE_MAGIC => false,
+        _ => saved,
+    };
+    if !interrupted {
+        set_rtc_flag(STREAM_IDLE_MAGIC);
+    }
+    *STREAM_SAVED.lock().unwrap_or_else(|e| e.into_inner()) = saved;
+    INTERRUPTED_AT_BOOT.store(interrupted, Ordering::SeqCst);
 }
 
 /// Whether the previous run reset while a stream was active.
@@ -72,36 +119,61 @@ pub fn stream_was_interrupted() -> bool {
 pub fn clear_interrupted_stream(partition: &EspDefaultNvsPartition) {
     INTERRUPTED_AT_BOOT.store(false, Ordering::SeqCst);
     if !STREAM_RUNNING.load(Ordering::SeqCst) {
-        unsafe { ptr::write_volatile(&raw mut STREAM_ACTIVE, 0) };
+        set_rtc_flag(STREAM_IDLE_MAGIC);
     }
     persist_stream_flag(partition);
 }
 
 /// Main task only: NVS writes need its internal-RAM stack. A pending
-/// recovery stays persisted until it has run.
-pub fn persist_stream_flag(partition: &EspDefaultNvsPartition) {
-    let want = STREAM_RUNNING.load(Ordering::SeqCst) || INTERRUPTED_AT_BOOT.load(Ordering::SeqCst);
-    if want == STREAM_PERSISTED.load(Ordering::SeqCst) {
-        return;
+/// recovery stays persisted until it has run. False if it has to be tried again.
+pub fn persist_stream_flag(partition: &EspDefaultNvsPartition) -> bool {
+    let mut saved = STREAM_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let want = STREAM_RUNNING.load(Ordering::SeqCst)
+        || INTERRUPTED_AT_BOOT.load(Ordering::SeqCst)
+        || audio_was_recent();
+    if want == *saved {
+        return true;
     }
-    match settings_nvs(partition).and_then(|nvs| nvs.set_u8(STREAM_LIVE_KEY, u8::from(want))) {
-        Ok(()) => STREAM_PERSISTED.store(want, Ordering::SeqCst),
+    let written =
+        settings_nvs(partition).and_then(|nvs| nvs.set_u8(STREAM_LIVE_KEY, u8::from(want)));
+    match &written {
+        Ok(()) => {
+            *saved = want;
+            STREAM_SAVED_CHANGED.notify_all();
+        }
         Err(e) => warn!("USB audio: could not persist the stream flag: {e}"),
     }
+    written.is_ok()
 }
 
 pub struct AudioState {
     device: Mutex<Option<Arc<Uac2Device>>>,
     last_tx_interface: Mutex<Option<(u8, u8)>>,
+    last_open_result: AtomicI32,
     connected_flag: Mutex<bool>,
     pub connected: Condvar,
     pub playing: AtomicBool,
-    last_run: Mutex<Option<PlaybackRunStatus>>,
+    play: Mutex<PlaySession>,
     rattle: Mutex<RattleSessionState>,
     open_gate: Mutex<AudioOpenGate>,
     open_gate_changed: Condvar,
-    open_tx: mpsc::Sender<(u8, u8)>,
-    cleanup_tx: mpsc::Sender<Arc<Uac2Device>>,
+    interfaces_to_open: Queue<(u8, u8)>,
+    devices_to_close: Queue<Arc<Uac2Device>>,
+}
+
+/// What holds the audio output busy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AudioSession {
+    Play,
+    Rattle,
+}
+
+#[derive(Default)]
+struct PlaySession {
+    /// A `/play` signal is being prepared or streamed.
+    active: bool,
+    stop_requested: bool,
+    last: Option<PlaybackRunStatus>,
 }
 
 #[derive(Default)]
@@ -109,7 +181,6 @@ struct RattleSessionState {
     active: bool,
     stop_requested: bool,
     audio_ended: bool,
-    output_latency_us: i64,
     last: Option<RattleRunStatus>,
 }
 
@@ -145,79 +216,47 @@ impl Drop for AudioOpenHold {
 
 impl AudioState {
     pub fn new() -> SharedAudioState {
-        let (open_tx, open_rx) = mpsc::channel::<(u8, u8)>();
-        let (cleanup_tx, cleanup_rx) = mpsc::channel::<Arc<Uac2Device>>();
-        let state = Arc::new_cyclic(|weak: &std::sync::Weak<AudioState>| {
-            if let Err(err) = std::thread::Builder::new()
-                .name("uac2_open".into())
-                .stack_size(12 * 1024)
-                .spawn({
-                    let weak = weak.clone();
-                    move || {
-                        while let Ok((addr, iface_num)) = open_rx.recv() {
-                            let Some(state) = weak.upgrade() else {
-                                break;
-                            };
-                            state.begin_open_when_allowed();
-                            // The device may have re-enumerated while this
-                            // waited at the gate (a MiniDSP reboot), so open
-                            // the newest reported interface.
-                            let (addr, iface_num) = state
-                                .last_tx_interface
-                                .lock()
-                                .unwrap()
-                                .unwrap_or((addr, iface_num));
-                            open_tx_device(&state, addr, iface_num);
-                            state.finish_open();
-                        }
-                    }
-                })
-            {
-                error!("failed to spawn UAC2 open worker: {err}");
-            }
-
-            Self {
-                device: Mutex::new(None),
-                last_tx_interface: Mutex::new(None),
-                connected_flag: Mutex::new(false),
-                connected: Condvar::new(),
-                playing: AtomicBool::new(false),
-                last_run: Mutex::new(None),
-                rattle: Mutex::new(RattleSessionState::default()),
-                open_gate: Mutex::new(AudioOpenGate {
-                    enabled: false,
-                    cleanup_inflight: 0,
-                    open_inflight: false,
-                    holds: 0,
-                }),
-                open_gate_changed: Condvar::new(),
-                open_tx,
-                cleanup_tx,
-            }
+        let state = Arc::new(Self {
+            device: Mutex::new(None),
+            last_tx_interface: Mutex::new(None),
+            last_open_result: AtomicI32::new(ESP_OK as esp_err_t),
+            connected_flag: Mutex::new(false),
+            connected: Condvar::new(),
+            playing: AtomicBool::new(false),
+            play: Mutex::new(PlaySession::default()),
+            rattle: Mutex::new(RattleSessionState::default()),
+            open_gate: Mutex::new(AudioOpenGate {
+                enabled: false,
+                cleanup_inflight: 0,
+                open_inflight: false,
+                holds: 0,
+            }),
+            open_gate_changed: Condvar::new(),
+            interfaces_to_open: Queue::new(),
+            devices_to_close: Queue::new(),
         });
 
-        if let Err(err) = std::thread::Builder::new()
-            .name("uac2_cleanup".into())
-            .stack_size(8 * 1024)
-            .spawn({
-                let weak: std::sync::Weak<AudioState> = Arc::downgrade(&state);
-                move || {
-                    while let Ok(device) = cleanup_rx.recv() {
-                        // Close explicitly instead of relying on the last Arc
-                        // drop: other holders (a playback thread, an HTTP
-                        // handler) may still have a reference, and cleanup
-                        // completion must mean the interface is really closed.
-                        device.close_with_retry();
-                        drop(device);
-                        if let Some(state) = weak.upgrade() {
-                            state.finish_cleanup();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            })
-        {
+        let opener = state.clone();
+        if let Err(err) = spawn_psram_thread(c"uac2_open", "uac2_open", 8 * 1024, move || loop {
+            let requested = opener.interfaces_to_open.pop();
+            opener.begin_open_when_allowed();
+            let newest = *opener.last_tx_interface.lock().unwrap();
+            let (addr, iface_num) = newest.unwrap_or(requested);
+            open_tx_device(&opener, addr, iface_num);
+            opener.finish_open();
+        }) {
+            error!("failed to spawn UAC2 open worker: {err}");
+        }
+
+        let closer = state.clone();
+        if let Err(err) = spawn_psram_thread(c"uac2_close", "uac2_close", 8 * 1024, move || loop {
+            // Close explicitly instead of relying on the last Arc drop: other
+            // holders (a playback thread, an HTTP handler) may still have a
+            // reference, and cleanup completion must mean the interface is
+            // really closed.
+            closer.devices_to_close.pop().close_with_retry();
+            closer.finish_cleanup();
+        }) {
             error!("failed to spawn UAC2 cleanup worker: {err}");
         }
 
@@ -277,32 +316,35 @@ impl AudioState {
 
     pub fn defer_device_cleanup(&self, device: Arc<Uac2Device>) {
         self.begin_cleanup();
-        if let Err(err) = self.cleanup_tx.send(device) {
-            error!("UAC2 cleanup queue send failed: {err}");
-            self.finish_cleanup();
-            drop(err.0);
-        }
+        self.devices_to_close.push(device);
     }
 
     pub fn queue_open(&self, addr: u8, iface_num: u8) {
         *self.last_tx_interface.lock().unwrap() = Some((addr, iface_num));
-        if let Err(err) = self.open_tx.send((addr, iface_num)) {
-            error!("UAC2 open queue send failed: {err}");
-        }
+        self.interfaces_to_open.push((addr, iface_num));
     }
 
-    // The busy flag only changes under the last_run lock, so a status
-    // snapshot never pairs one run's flag with another run's record.
-    pub fn try_begin_playback(&self) -> bool {
-        let _last_run = self.last_run.lock().unwrap();
-        self.playing
+    // The busy flag only changes under the play lock, so a status snapshot
+    // never pairs one run's flag with another run's record.
+    pub fn try_begin_playback(&self, session: AudioSession) -> bool {
+        let mut play = self.play.lock().unwrap();
+        let begun = self
+            .playing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+            .is_ok();
+        if begun {
+            play.active = session == AudioSession::Play;
+            play.stop_requested = false;
+            note_audio();
+        }
+        begun
     }
 
     pub fn finish_playback(&self) {
-        let _last_run = self.last_run.lock().unwrap();
+        let mut play = self.play.lock().unwrap();
+        play.active = false;
         self.rattle.lock().unwrap().active = false;
+        crate::restores::end_run();
         self.playing.store(false, Ordering::SeqCst);
     }
 
@@ -311,40 +353,48 @@ impl AudioState {
     }
 
     pub fn playback_status(&self) -> PlaybackStatus {
-        let last_run = self.last_run.lock().unwrap();
+        let play = self.play.lock().unwrap();
         PlaybackStatus {
             playing: self.is_playing(),
-            last: last_run.clone(),
+            last: play.last.clone(),
         }
     }
 
-    pub fn record_run_started(&self, response: &PlayResponse) {
-        *self.last_run.lock().unwrap() = Some(PlaybackRunStatus::started(response));
+    /// Fade out the `/play` signal. False when none is playing.
+    pub fn request_playback_stop(&self) -> bool {
+        let mut play = self.play.lock().unwrap();
+        play.stop_requested |= play.active;
+        play.active
     }
 
-    /// Settle the run recorded by `record_run_started()`: completed, or
-    /// failed with `error`.
-    pub fn finish_last_run(&self, error: Option<String>) {
-        if let Some(run) = self.last_run.lock().unwrap().as_mut() {
-            run.finish(error);
+    pub fn playback_stop_requested(&self) -> bool {
+        self.play.lock().unwrap().stop_requested
+    }
+
+    pub fn record_run_started(&self, response: &PlayResponse) {
+        self.play.lock().unwrap().last = Some(PlaybackRunStatus::started(response));
+    }
+
+    /// Settle the run recorded by `record_run_started()`.
+    pub fn finish_last_run(&self, error: Option<String>, stopped: bool) {
+        let mut play = self.play.lock().unwrap();
+        play.active = false;
+        if let Some(run) = play.last.as_mut() {
+            run.finish(error, stopped);
         }
     }
 
     pub fn set_last_run_source_restore_error(&self, error: String) {
-        if let Some(run) = self.last_run.lock().unwrap().as_mut() {
+        if let Some(run) = self.play.lock().unwrap().last.as_mut() {
             run.source_restore_error = Some(error);
         }
     }
 
-    pub fn record_rattle_started(&self, response: &RattleResponse, first_write_time_us: i64) {
-        // Initial URBs carry about 9 ms of silence. Include prefill/write time
-        // conservatively; MiniDSP's own output latency remains hardware-specific.
-        const SILENCE_URBS_US: i64 = 9_000;
+    pub fn record_rattle_started(&self, response: &RattleResponse) {
         *self.rattle.lock().unwrap() = RattleSessionState {
             active: true,
             stop_requested: false,
             audio_ended: false,
-            output_latency_us: first_write_time_us + SILENCE_URBS_US,
             last: Some(RattleRunStatus::started(response)),
         };
     }
@@ -362,7 +412,7 @@ impl AudioState {
                     run.started_at_us,
                     server_time_us(),
                     run.schedule.sample_rate,
-                    session.output_latency_us,
+                    0,
                 ))
             });
         RattleStatus {
@@ -441,21 +491,24 @@ impl AudioState {
         self.open_gate_changed.notify_all();
     }
 
-    pub fn pause_and_close_current(&self, reason: &str) {
+    /// Returns whether an interface was open.
+    pub fn pause_and_close_current(&self, reason: &str) -> bool {
         self.pause_opening(reason);
 
         let Some(device) = self.current_device() else {
-            return;
+            return false;
         };
         let handle = device.handle_ptr();
         if handle.is_null() {
-            return;
+            return false;
         }
 
         info!("UAC2 closing TX interface ({reason})");
-        if let Some(device) = self.clear_device_by_handle(handle) {
-            self.defer_device_cleanup(device);
-        }
+        let Some(device) = self.clear_device_by_handle(handle) else {
+            return false;
+        };
+        self.defer_device_cleanup(device);
+        true
     }
 
     pub fn reopen_last_known(&self, reason: &str) -> bool {
@@ -469,11 +522,16 @@ impl AudioState {
         };
 
         info!("UAC2 requesting TX reopen ({reason})");
-        if let Err(err) = self.open_tx.send((addr, iface_num)) {
-            error!("UAC2 reopen queue send failed: {err}");
-            return false;
-        }
+        self.last_open_result
+            .store(ESP_OK as esp_err_t, Ordering::SeqCst);
+        self.interfaces_to_open.push((addr, iface_num));
         true
+    }
+
+    /// The driver refused the last open. While the device is connected, that
+    /// means an earlier control request is still unanswered.
+    pub fn open_was_refused(&self) -> bool {
+        self.last_open_result.load(Ordering::SeqCst) == ESP_ERR_INVALID_STATE as esp_err_t
     }
 
     pub fn wait_for_current_device(&self, timeout: Duration) -> Option<Arc<Uac2Device>> {
@@ -555,11 +613,21 @@ impl AudioState {
     }
 }
 
+static DRIVER_INSTALLED: Mutex<bool> = Mutex::new(false);
+
+/// Does nothing when the driver is already installed.
 pub fn install(state: SharedAudioState) -> Result<(), UsbAudioError> {
+    let mut installed = DRIVER_INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+    if !*installed {
+        install_driver(state)?;
+        *installed = true;
+    }
+    Ok(())
+}
+
+fn install_driver(state: SharedAudioState) -> Result<(), UsbAudioError> {
     let config = uac2_host_driver_config_t {
         create_background_task: true,
-        // Keep the UAC2 event/submit task above default pthread priority so
-        // USB transfer callbacks are not delayed by normal app threads.
         task_priority: UAC2_TASK_PRIORITY,
         stack_size: 6 * 1024,
         core_id: UAC2_TASK_CORE,
@@ -574,8 +642,38 @@ pub fn install(state: SharedAudioState) -> Result<(), UsbAudioError> {
 
 pub fn restart(state: SharedAudioState, reason: &str) -> Result<(), UsbAudioError> {
     info!("restarting UAC2 host driver ({reason})");
-    driver_call("uac2_host_uninstall", unsafe { uac2_host_uninstall() })?;
-    install(state)
+    let mut installed = DRIVER_INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+    if *installed {
+        driver_call(
+            "uac2_host_uninstall",
+            watched_teardown(|| unsafe { uac2_host_uninstall() }),
+        )?;
+        *installed = false;
+    }
+    install_driver(state)?;
+    *installed = true;
+    Ok(())
+}
+
+static TEARDOWN_STARTED_MS: AtomicU32 = AtomicU32::new(0);
+
+pub fn teardown_started_ms() -> Option<u32> {
+    match TEARDOWN_STARTED_MS.load(Ordering::SeqCst) {
+        0 => None,
+        started => Some(started),
+    }
+}
+
+fn watched_teardown<T>(call: impl FnOnce() -> T) -> T {
+    let now = ((server_time_us() / 1000) as u32).max(1);
+    let first = TEARDOWN_STARTED_MS
+        .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    let result = call();
+    if first {
+        TEARDOWN_STARTED_MS.store(0, Ordering::SeqCst);
+    }
+    result
 }
 
 pub fn server_time_us() -> i64 {
@@ -590,6 +688,10 @@ pub fn tx_need_data_count() -> u32 {
     TX_NEED_DATA_COUNT.load(Ordering::SeqCst)
 }
 
+/// The first control request of a run. INVALID_STATE from it means that an
+/// earlier control request is still unanswered.
+pub const SAMPLE_RATE_RANGE_CALL: &str = "uac2_host_device_get_sample_rate_range";
+
 #[derive(Debug)]
 pub enum UsbAudioError {
     Open(String),
@@ -599,8 +701,8 @@ pub enum UsbAudioError {
         call: &'static str,
         code: esp_err_t,
     },
-    /// The stream started but the driver never reported when its first URB
-    /// went out, so there is no valid `startedAtUs` anchor.
+    /// The stream started, but the driver never reported that audio went out,
+    /// so there is no valid `startedAtUs` anchor.
     NoStartTime,
 }
 
@@ -628,10 +730,7 @@ impl std::fmt::Display for UsbAudioError {
             Self::Open(msg) => write!(f, "{msg}"),
             Self::Unsupported(msg) => write!(f, "{msg}"),
             Self::Driver { call, code } => write!(f, "{call}: {}", esp_err_name(*code)),
-            Self::NoStartTime => write!(
-                f,
-                "USB audio stream did not report a start time (stream stopped or device gone)"
-            ),
+            Self::NoStartTime => write!(f, "the USB audio stream started, but no audio went out"),
         }
     }
 }
@@ -695,27 +794,32 @@ impl Uac2Device {
     }
 
     pub fn start_stream(&self, sample_rate: u32, bit_depth: BitDepth) -> Result<(), UsbAudioError> {
-        self.validate_stream(sample_rate, bit_depth)?;
+        self.check_format(sample_rate, bit_depth)?;
         let config = uac2_host_stream_config_t {
             channels: 2,
             bit_resolution: bit_depth.bits(),
             sample_freq: sample_rate,
-            flags: 0,
+            flags: RESET_DEVICE_BUFFER,
         };
         self.stream_errors.store(0, Ordering::SeqCst);
         self.transfer_errors.store(0, Ordering::SeqCst);
         // Set before starting, so a reset during startup counts as well.
         set_stream_active(true);
+        wait_until_stream_flag_is_saved();
+        crate::device::wait_for_running_saves();
         let result = driver_call("uac2_host_device_start", unsafe {
             uac2_host_device_start(self.handle_ptr(), &config)
         });
-        if result.is_err() {
-            set_stream_active(false);
+        // INVALID_STATE can mean that an earlier stream still runs.
+        if let Err(err) = &result {
+            if err.esp_code() != Some(ESP_ERR_INVALID_STATE as esp_err_t) {
+                set_stream_active(false);
+            }
         }
         result
     }
 
-    fn validate_stream(&self, sample_rate: u32, bit_depth: BitDepth) -> Result<(), UsbAudioError> {
+    pub fn check_format(&self, sample_rate: u32, bit_depth: BitDepth) -> Result<(), UsbAudioError> {
         const MAX_ALT_SETTINGS: u8 = 8;
         const MAX_SAMPLE_RATE_RANGES: usize = 16;
 
@@ -783,6 +887,14 @@ impl Uac2Device {
                 &mut num_ranges,
             )
         };
+        if self.is_connected()
+            && (err == ESP_ERR_TIMEOUT as esp_err_t || err == ESP_ERR_INVALID_STATE as esp_err_t)
+        {
+            return Err(UsbAudioError::Driver {
+                call: SAMPLE_RATE_RANGE_CALL,
+                code: err,
+            });
+        }
         if err == ESP_OK as esp_err_t {
             let advertised = &ranges[..num_ranges as usize];
             if !advertised.is_empty()
@@ -815,8 +927,27 @@ impl Uac2Device {
         })
     }
 
-    pub fn start_time_us(&self) -> i64 {
-        unsafe { uac2_host_device_get_start_time(self.handle_ptr()) }
+    fn buffer_status(&self) -> uac2_host_buffer_status_t {
+        let mut status = uac2_host_buffer_status_t::default();
+        let result = driver_call("uac2_host_device_get_buffer_status", unsafe {
+            uac2_host_device_get_buffer_status(self.handle_ptr(), &mut status)
+        });
+        if let Err(err) = result {
+            debug!("USB audio: {err}");
+        }
+        status
+    }
+
+    pub fn underrun_bytes(&self) -> u32 {
+        self.buffer_status().underrun_bytes
+    }
+
+    pub fn missed_ms(&self) -> u32 {
+        self.buffer_status().missed_frames
+    }
+
+    pub fn audio_start_time_us(&self) -> i64 {
+        unsafe { uac2_host_device_get_audio_start_time(self.handle_ptr()) }
     }
 
     pub fn feedback_raw(&self) -> u32 {
@@ -824,10 +955,13 @@ impl Uac2Device {
     }
 
     pub fn stop_stream(&self) -> Result<(), UsbAudioError> {
-        let result = driver_call("uac2_host_device_stop", unsafe {
-            uac2_host_device_stop(self.handle_ptr())
-        });
-        set_stream_active(false);
+        let result = driver_call(
+            "uac2_host_device_stop",
+            watched_teardown(|| unsafe { uac2_host_device_stop(self.handle_ptr()) }),
+        );
+        if result.is_ok() {
+            set_stream_active(false);
+        }
         result
     }
 
@@ -838,16 +972,17 @@ impl Uac2Device {
     fn close(&self) -> Result<(), UsbAudioError> {
         let _close = self.close_lock.lock().unwrap_or_else(|e| e.into_inner());
         let handle = self.handle_ptr();
-        // Closing stops any stream; a disconnect also lands here.
-        set_stream_active(false);
         if handle.is_null() {
+            set_stream_active(false);
             return Ok(());
         }
 
-        let err = unsafe { uac2_host_device_close(handle) };
+        let err = watched_teardown(|| unsafe { uac2_host_device_close(handle) });
         if err == ESP_OK as esp_err_t || err == ESP_ERR_INVALID_ARG as esp_err_t {
             self.connected.store(false, Ordering::SeqCst);
             self.handle.store(ptr::null_mut(), Ordering::SeqCst);
+            // Closing stops any stream; a disconnect also lands here.
+            set_stream_active(false);
             return Ok(());
         }
         Err(UsbAudioError::Driver {
@@ -964,10 +1099,9 @@ fn open_tx_device(state: &SharedAudioState, addr: u8, iface_num: u8) {
     };
     let mut handle: uac2_host_device_handle_t = ptr::null_mut();
 
-    let result = driver_call("uac2_host_device_open", unsafe {
-        uac2_host_device_open(&config, &mut handle)
-    });
-    match result {
+    let code = unsafe { uac2_host_device_open(&config, &mut handle) };
+    state.last_open_result.store(code, Ordering::SeqCst);
+    match driver_call("uac2_host_device_open", code) {
         Ok(()) => {
             let device = Arc::new(Uac2Device::new(handle));
             match state.publish_opened_device(device) {
@@ -985,7 +1119,7 @@ fn open_tx_device(state: &SharedAudioState, addr: u8, iface_num: u8) {
                     // Re-queue the request so it waits at the gate like any
                     // open that arrives while paused; resume_opening() alone
                     // (e.g. after HID recovery) relies on that.
-                    state.queue_open(addr, iface_num);
+                    state.interfaces_to_open.push((addr, iface_num));
                 }
             }
         }
@@ -1111,6 +1245,19 @@ struct uac2_sample_rate_range_t {
 }
 
 #[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct uac2_host_buffer_status_t {
+    ring_bytes: u32,
+    ring_capacity: u32,
+    ring_us: u32,
+    in_flight_us: u32,
+    underrun_bytes: u32,
+    dropped_bytes: u32,
+    missed_frames: u32,
+}
+
+#[allow(non_camel_case_types)]
 #[repr(C)]
 struct uac2_host_stream_config_t {
     channels: u8,
@@ -1161,11 +1308,15 @@ unsafe extern "C" {
         size: u32,
         timeout_ms: u32,
     ) -> esp_err_t;
-    fn uac2_host_device_get_start_time(dev: uac2_host_device_handle_t) -> i64;
+    fn uac2_host_device_get_buffer_status(
+        dev: uac2_host_device_handle_t,
+        status: *mut uac2_host_buffer_status_t,
+    ) -> esp_err_t;
+    fn uac2_host_device_get_audio_start_time(dev: uac2_host_device_handle_t) -> i64;
     fn uac2_host_device_get_feedback(dev: uac2_host_device_handle_t) -> u32;
 }
 const UAC2_TASK_CORE: BaseType_t = 1;
-const UAC2_TASK_PRIORITY: usize = 20;
+const UAC2_TASK_PRIORITY: usize = 24;
 // Keep the playback ring buffer aligned to the chunk sizes we use in practice.
 // 46,080 bytes is an exact multiple of both the older 10 ms writes and the
 // current shorter 2 ms cadence, so steady-state writes never straddle the
@@ -1174,6 +1325,8 @@ pub const TX_RING_BUFFER_BYTES: usize = 46_080;
 /// Audio the driver keeps in submitted URBs beyond the ring buffer:
 /// CONFIG_UAC2_NUM_ISOC_URBS (3) x CONFIG_UAC2_NUM_PACKETS_PER_URB (3) x 1 ms.
 pub const TX_URB_PIPELINE: Duration = Duration::from_millis(9);
+pub const GAP_REPORT_DELAY: Duration = Duration::from_millis(20);
+const RESET_DEVICE_BUFFER: u16 = 1 << 1;
 const CLOSE_RETRY_FAST_ATTEMPTS: u32 = 20;
 const CLOSE_RETRY_FAST_DELAY: Duration = Duration::from_millis(500);
 const CLOSE_RETRY_SLOW_DELAY: Duration = Duration::from_secs(2);

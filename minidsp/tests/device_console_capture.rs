@@ -226,7 +226,7 @@ fn captured_requests_match_our_encoders_and_hid_framing() {
         if let Some(encoded) = encoded_request(exchange) {
             assert_eq!(encoded, captured, "{}", exchange.id);
             assert_eq!(
-                packet::encode_hid(&encoded).as_slice(),
+                packet::encode_hid(&encoded).unwrap().as_slice(),
                 hex(&exchange.request.hex),
                 "{}",
                 exchange.id
@@ -238,7 +238,7 @@ fn captured_requests_match_our_encoders_and_hid_framing() {
                 [0x31, exchange.arguments["selector"].as_u64().unwrap() as u8]
             );
             assert_eq!(
-                packet::encode_hid(&captured).as_slice(),
+                packet::encode_hid(&captured).unwrap().as_slice(),
                 hex(&exchange.request.hex)
             );
         }
@@ -420,16 +420,20 @@ async fn queue_skips_source_notifications_and_wrong_address_stale_reads() {
     assert_drained(&state);
 }
 
-// Device Console reads these status fields separately. The client reads four
-// contiguous bytes, so ONLY this status response is reconstructed from captured
-// fields; it is not presented as a captured four-byte request/reply exchange.
-fn master_step(master: &[u8; 4]) -> Step {
-    let mut payload = vec![commands::CMD_READ_FLASH, 0xff, 0xd8];
-    payload.extend_from_slice(master);
+// Device Console reads the status fields and the tokens separately. The client
+// reads them in one go, so ONLY these two responses are reconstructed from
+// captured fields; they are not presented as captured exchanges.
+fn flash_step(addr_lo: u8, data: &[u8]) -> Step {
+    let mut payload = vec![commands::CMD_READ_FLASH, 0xff, addr_lo];
+    payload.extend_from_slice(data);
     Step {
-        request: commands::read_flash(0xff, 0xd8, 4),
+        request: commands::read_flash(0xff, addr_lo, data.len() as u8),
         reports: vec![packet::encode_tcp_response(&payload)],
     }
+}
+
+fn master_step(master: &[u8; 4]) -> Step {
+    flash_step(0xd8, master)
 }
 
 #[tokio::test]
@@ -466,6 +470,8 @@ async fn client_probes_and_writes_using_captured_reports() {
         master_step(&after_volume),
         Step::captured(source),
         master_step(&after_source),
+        flash_step(0xc8, &flash("capture-26").repeat(4)),
+        Step::captured(find(&fixture, "capture-17")),
         Step::captured(peq),
         Step::captured(bypass),
     ]);
@@ -473,7 +479,7 @@ async fn client_probes_and_writes_using_captured_reports() {
     assert_eq!(client.serial(), 912345);
     assert_eq!(
         client.hw_id(),
-        &commands::HardwareId {
+        commands::HardwareId {
             fw_major: 1,
             fw_minor: 85,
             hw_id: 10

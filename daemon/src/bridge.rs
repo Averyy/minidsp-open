@@ -4,7 +4,9 @@ use crate::state::DaemonState;
 use minidsp::client::MiniDspClient;
 use minidsp::queue::Priority;
 use minidsp_protocol::commands;
-use minidsp_protocol::eeprom;
+use minidsp_protocol::harmful;
+use minidsp_protocol::packet::MAX_PAYLOAD;
+use minidsp_protocol::programs::BridgeProgram;
 use std::sync::Arc;
 
 /// Execute a raw bridge command against the live device and return the raw
@@ -18,30 +20,63 @@ use std::sync::Arc;
 pub async fn execute_raw_bridge_command(
     state: &DaemonState,
     client: &Arc<MiniDspClient>,
+    program: &mut BridgeProgram,
     mut payload: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
-    // Hold the policy read lock through HID completion so lowering a ceiling
-    // cannot be followed by an older, louder in-flight volume write.
-    let settings = state.settings.read().await;
+    let opcode = payload.first().copied().unwrap_or_default();
+    if payload.len() > MAX_PAYLOAD {
+        return Err(format!(
+            "payload of {} bytes exceeds one HID report",
+            payload.len()
+        ));
+    }
+    if let Some(reason) = harmful::refused_command(client.profile(), &payload) {
+        return Err(reason.into());
+    }
+    if !commands::is_read_command(opcode) && state.operation_active_for(client).await {
+        return Err("device busy".into());
+    }
+    let is_sent_by_client = matches!(
+        opcode,
+        commands::CMD_SET_CONFIG
+            | commands::CMD_RESET
+            | commands::CMD_ENTER_BOOTLOADER
+            | commands::CMD_COPY_PRESET
+    ) || commands::begins_preset_block(&payload);
+    if is_sent_by_client {
+        client.queue().end_packets_of(program.id());
+    }
+    if opcode == commands::CMD_COPY_PRESET {
+        client
+            .refuse_copy_of_measurement()
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    let _master = match opcode {
+        commands::CMD_SET_VOLUME | commands::CMD_SET_MUTE | commands::CMD_SET_SOURCE => {
+            Some(state.lock_master(client).await)
+        }
+        _ => None,
+    };
+    let settings = *state.settings.read().await;
     settings.clamp_payload(&mut payload);
     let request = payload.clone();
-    client.invalidate_config_readback_for_write(&payload).await;
-    // Raw flash writes other than modification-token bookkeeping can replace
-    // stored presets that this controller never sees again.
-    if matches!(
-        payload.first().copied(),
-        Some(
-            commands::CMD_WRITE_FLASH
-                | commands::CMD_WRITE_FLASH_FULL_ADDR
-                | commands::CMD_WRITE_FLASH_BLOCK
-                | commands::CMD_FINISH_FLASH_BLOCK
-                | commands::CMD_ERASE_FLASH
-        )
-    ) && commands::invalidates_snapshot_context(&payload)
+    client
+        .refuse_from_bridge(&payload, program)
+        .await
+        .map_err(|err| err.to_string())?;
+    if !commands::is_read_command(opcode) && !state.note_sent(client, program.id(), &payload).await
     {
-        client.revoke_all_snapshot_trust().await;
+        return Err("device busy".into());
     }
-
+    if commands::begins_preset_block(&payload) {
+        let begun = client.begin_block_for(program.id(), &payload).await;
+        return begun.map_err(|err| err.to_string());
+    }
+    client
+        .renew_tokens_for_bridge(&payload, program)
+        .await
+        .map_err(|err| err.to_string())?;
     if payload.first().copied() == Some(commands::CMD_SET_CONFIG) && payload.len() >= 2 {
         let preset = payload[1];
         let reset_mode = payload
@@ -54,17 +89,17 @@ pub async fn execute_raw_bridge_command(
             .map_err(|e| e.to_string())?;
 
         let raw_resp = vec![if reset_mode == commands::PRESET_CHANGE_WITHOUT_RESET {
+            client.leave_to(program.id());
             commands::RESP_OK
         } else {
+            note_taken(client, program, &request).await;
             commands::RESP_PRESET_COMPLETE
         }];
-        client
-            .mirror_raw_command_if_success(&request, &raw_resp)
-            .await;
         state.persist_device_shadow(client).await;
         return Ok(raw_resp);
     }
 
+    client.invalidate_config_readback_for_write(&payload).await;
     if payload.first().copied() == Some(commands::CMD_RESET) {
         client
             .reset_with_verification()
@@ -90,181 +125,109 @@ pub async fn execute_raw_bridge_command(
         return Ok(raw_resp);
     }
 
-    let raw_resp = match client.queue().execute_raw(payload, Priority::Normal).await {
-        Ok(resp) => resp,
+    let copied = match opcode {
+        commands::CMD_COPY_PRESET => {
+            let begun = client.begin_copy(program.id()).await;
+            Some(begun.map_err(|err| err.to_string())?)
+        }
+        _ => None,
+    };
+    let result = client
+        .queue()
+        .execute_raw_for(program.id(), payload, Priority::Normal)
+        .await;
+    if opcode == commands::CMD_SET_VOLUME {
+        let now = *state.settings.read().await;
+        if now != settings
+            && let Err(err) = client.enforce_volume_settings(now).await
+        {
+            tracing::warn!("cannot lower the volume to the new maximum: {err}");
+        }
+    }
+    let raw_resp = match result {
+        Ok(resp) => client
+            .renew_tokens_for_bridge(&request, program)
+            .await
+            .map(|()| resp)
+            .map_err(|err| err.to_string()),
         Err(err) => {
-            client.revoke_trust_after_failed_write(&request).await;
-            return Err(err.to_string());
+            client.unfinished().note_lost(&request);
+            Err(err.to_string())
         }
     };
+    if raw_resp.is_err() {
+        client.revoke_trust_after_failed_write(&request).await;
+    }
+    let raw_resp = raw_resp?;
     client
         .mirror_raw_command_if_success(&request, &raw_resp)
         .await;
-
-    // Modification-token bookkeeping for raw bridge writes:
-    //
-    // Device Console writes a fresh token after every UI mutation as part of
-    // its `updateModificationToken()` flow. When DC drives our daemon over
-    // the TCP bridge, IT sends both the parameter write AND a follow-up
-    // WriteFlash to `0xFFC8 + slot*4` — so we don't need to bump on DC's
-    // behalf, just refresh our local token shadow afterwards.
-    //
-    // But if a non-DC bridge client (a custom tool, an old minidsp-rs
-    // session, ezBEQ via TCP, etc.) sends a parameter write WITHOUT a
-    // follow-up token write, the device's flash token will stay stale and
-    // any cached Device Console session will not detect the drift. To match
-    // the official cache-coherency model in the cross-client case, classify
-    // the request and bump the token after a successful preset content
-    // mutation that was NOT itself a token write.
-    if is_token_bumping_write(&request) {
-        state
-            .persist_device_shadow_after_preset_mutation(client)
-            .await;
-    } else {
-        state.persist_device_shadow(client).await;
+    let is_taken = !matches!(
+        raw_resp.first(),
+        Some(&(commands::RESP_ERROR | commands::RESP_FAILED))
+    );
+    if let Some(before) = copied
+        && let Err(err) = client.end_copy(before, is_taken).await
+    {
+        tracing::warn!("the other presets don't have their tokens yet after a copy: {err}");
     }
+    if is_taken {
+        note_taken(client, program, &request).await;
+    }
+    persist_after_write(state, client, &request).await;
     Ok(raw_resp)
 }
 
-/// Returns true if `payload` is a parameter / preset-content mutation whose
-/// success should bump the active preset's modification token.
-///
-/// Excludes:
-/// - reads (`CMD_READ_*`),
-/// - master controls (`CMD_SET_VOLUME`, `CMD_SET_MUTE`, `CMD_SET_SOURCE`),
-/// - preset switches and resets (handled by their dedicated paths above),
-/// - writes targeting the modification-token flash region itself — those are
-///   already-bump-correct token-set requests from a smart client (e.g. DC),
-///   re-bumping would invalidate the token they just wrote.
-fn is_token_bumping_write(payload: &[u8]) -> bool {
-    let Some(opcode) = payload.first().copied() else {
-        return false;
+/// The program has its answer either way.
+async fn note_taken(client: &MiniDspClient, program: &BridgeProgram, request: &[u8]) {
+    if let Err(err) = client.note_taken(program.id(), request).await {
+        tracing::warn!("a preset doesn't have its token yet although it is whole: {err}");
+    }
+}
+
+async fn persist_after_write(state: &DaemonState, client: &Arc<MiniDspClient>, request: &[u8]) {
+    let serial = client.serial();
+    let Some(&opcode) = request.first() else {
+        return;
     };
     match opcode {
+        commands::CMD_FIR_LOAD_START => {
+            state.fir_transfer(serial, Some(true));
+            return;
+        }
+        commands::CMD_FIR_LOAD_DATA | commands::CMD_WRITE_FLASH_BLOCK => return,
+        _ if commands::is_read_command(opcode) => return,
+        _ => {}
+    }
+    if state.fir_transfer(serial, None) {
+        if writes_tap_count(client, request) {
+            return;
+        }
+        state.fir_transfer(serial, Some(false));
+    }
+    if matches!(
+        opcode,
         commands::CMD_WRITE_DSP
-        | commands::CMD_WRITE_BIQUAD
-        | commands::CMD_BYPASS_FILTER
-        | commands::CMD_FIR_LOAD_DATA
-        | commands::CMD_RELOAD_DSP_PARAM
-        | commands::CMD_WRITE_FLASH_BLOCK
-        | commands::CMD_FINISH_FLASH_BLOCK
-        | commands::CMD_COPY_PRESET => true,
-        commands::CMD_WRITE_FLASH => !is_token_flash_write(payload),
-        commands::CMD_WRITE_FLASH_FULL_ADDR => !is_token_flash_full_addr_write(payload),
-        _ => false,
+            | commands::CMD_WRITE_BIQUAD
+            | commands::CMD_BYPASS_FILTER
+            | commands::CMD_RELOAD_DSP_PARAM
+            | commands::CMD_FINISH_FLASH_BLOCK
+            | commands::CMD_COPY_PRESET
+            | commands::CMD_WRITE_FLASH
+            | commands::CMD_WRITE_FLASH_FULL_ADDR
+            | commands::CMD_ERASE_FLASH
+    ) {
+        state.persist_device_shadow(client).await;
     }
 }
 
-/// Detect a `CMD_WRITE_FLASH` command targeting the modification-token region
-/// at `0xFFC8..0xFFD8` (4 preset slots × 4 bytes). Layout:
-/// `[0x04][hi][lo][..data]`. We deliberately match on the address bytes only.
-fn is_token_flash_write(payload: &[u8]) -> bool {
-    if payload.len() < 3 {
+fn writes_tap_count(client: &MiniDspClient, request: &[u8]) -> bool {
+    let [commands::CMD_WRITE_DSP, _, hi, lo, ..] = *request else {
         return false;
-    }
-    let hi = payload[1];
-    let lo = payload[2];
-    if hi != eeprom::TOKENS_ADDR.0 {
-        return false;
-    }
-    let token_lo_start = eeprom::TOKENS_ADDR.1;
-    let token_lo_end = token_lo_start + 4 * eeprom::TOKEN_SIZE_BYTES;
-    (token_lo_start..token_lo_end).contains(&lo)
-}
-
-/// Same as [`is_token_flash_write`] but for the extended-address opcode
-/// `CMD_WRITE_FLASH_FULL_ADDR`. Layout: `[0x3C][addr_be32][..data]`.
-fn is_token_flash_full_addr_write(payload: &[u8]) -> bool {
-    if payload.len() < 5 {
-        return false;
-    }
-    let addr = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
-    let token_full = u32::from_be_bytes([eeprom::TOKENS_ADDR.0, eeprom::TOKENS_ADDR.1, 0, 0]) >> 16;
-    let token_lo_start: u32 = ((eeprom::TOKENS_ADDR.0 as u32) << 8) | eeprom::TOKENS_ADDR.1 as u32;
-    let token_lo_end = token_lo_start + 4 * eeprom::TOKEN_SIZE_BYTES as u32;
-    let _ = token_full;
-    (token_lo_start..token_lo_end).contains(&addr)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_commands_do_not_bump_token() {
-        // CMD_READ_FLOATS / CMD_READ_FLASH / CMD_READ_HARDWARE_ID / etc.
-        // None of these mutate any preset state.
-        for cmd in [0x05u8, 0x14, 0x31, 0x40] {
-            assert!(
-                !is_token_bumping_write(&[cmd, 0xff, 0xd8, 0x04]),
-                "read opcode 0x{cmd:02x} should not bump"
-            );
-        }
-    }
-
-    #[test]
-    fn master_status_writes_do_not_bump_token() {
-        // SetVolume / SetMute / SetSource are device-wide controls that
-        // don't change preset content.
-        assert!(!is_token_bumping_write(&[commands::CMD_SET_VOLUME, 0x00]));
-        assert!(!is_token_bumping_write(&[commands::CMD_SET_MUTE, 0x01]));
-        assert!(!is_token_bumping_write(&[commands::CMD_SET_SOURCE, 0x00]));
-    }
-
-    #[test]
-    fn parameter_writes_bump_token() {
-        // WriteDSP / WriteBiquad / BypassFilter / etc. all need a bump.
-        assert!(is_token_bumping_write(&[
-            commands::CMD_WRITE_DSP,
-            0x80,
-            0x00,
-            0x2a,
-            0x00,
-            0x00,
-            0x80,
-            0x40
-        ]));
-        assert!(is_token_bumping_write(&[commands::CMD_WRITE_BIQUAD, 0x80]));
-        assert!(is_token_bumping_write(&[commands::CMD_BYPASS_FILTER, 0x80]));
-        assert!(is_token_bumping_write(&[commands::CMD_FIR_LOAD_DATA, 0x00]));
-        assert!(is_token_bumping_write(&[commands::CMD_RELOAD_DSP_PARAM]));
-    }
-
-    #[test]
-    fn flash_writes_outside_token_region_bump() {
-        // Writes to non-token flash regions (e.g. 0xFFEA selectable source
-        // descriptor) are treated as bump-eligible mutations since we don't
-        // know the semantics from opcode alone.
-        let payload = [commands::CMD_WRITE_FLASH, 0xFF, 0xEA, 0x01, 0x02];
-        assert!(is_token_bumping_write(&payload));
-    }
-
-    #[test]
-    fn flash_writes_targeting_token_region_do_not_bump() {
-        // Device Console's `saveModificationTokenToDevice` writes 4 bytes to
-        // 0xFFC8 + slot*4. Our daemon must NOT re-bump those writes —
-        // otherwise we'd overwrite DC's freshly chosen token with our own
-        // random one and DC would see drift on its very next read.
-        for slot in 0u8..4 {
-            let lo = eeprom::TOKENS_ADDR.1 + slot * eeprom::TOKEN_SIZE_BYTES;
-            let payload = [commands::CMD_WRITE_FLASH, 0xFF, lo, 0x11, 0x22, 0x33, 0x44];
-            assert!(
-                !is_token_bumping_write(&payload),
-                "WriteFlash 0xFF{lo:02X} (token slot {slot}) should NOT bump"
-            );
-        }
-
-        // Just outside the token region (0xFFD8 = master status, after the
-        // last token slot 0xFFD4) — that's NOT a token write.
-        let payload = [commands::CMD_WRITE_FLASH, 0xFF, 0xD8, 0x00];
-        assert!(
-            is_token_bumping_write(&payload),
-            "WriteFlash 0xFFD8 (master status) is not a token region write"
-        );
-    }
-
-    #[test]
-    fn copy_preset_command_bumps() {
-        assert!(is_token_bumping_write(&[commands::CMD_COPY_PRESET, 0x01]));
-    }
+    };
+    let addr = u16::from_be_bytes([hi, lo]);
+    client
+        .profile()
+        .dsp_table
+        .is_some_and(|table| table.firs().any(|fir| fir.taps_count == addr))
 }

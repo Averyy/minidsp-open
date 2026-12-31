@@ -4,10 +4,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$ROOT_DIR/app-esp32"
 DEFAULT_HTTP_PORT=8766
+# shellcheck source=tools/lib-board-auth.sh
+source "$ROOT_DIR/tools/lib-board-auth.sh"
 
 PORT="${MINIDSP_ESP32_PORT:-}"
 BOARD_URL="${MINIDSP_BOARD_URL:-}"
 SITE_DIR=""
+PASSWORD_FILE=""
+RUN_DIR=""
 LOCAL_PORT="$DEFAULT_HTTP_PORT"
 SKIP_BUILD=0
 SKIP_FLASH=0
@@ -26,6 +30,7 @@ LittleFS storage image directly.
 
 Options:
   --board-url URL      Board base URL, e.g. http://192.0.2.251:5380
+  --password-file FILE Board password (or MINIDSP_PASSWORD)
   --port DEV           Serial port for esptool flashing (or MINIDSP_ESP32_PORT)
   --site-dir DIR       Existing site bundle directory (skips local site build)
   --http-port N        Local temporary HTTP port for side-load server
@@ -57,6 +62,10 @@ parse_args() {
     case "$1" in
       --board-url)
         BOARD_URL="$2"
+        shift 2
+        ;;
+      --password-file)
+        PASSWORD_FILE="$2"
         shift 2
         ;;
       --port)
@@ -112,6 +121,11 @@ parse_args() {
 
   BOARD_URL="${BOARD_URL%/}"
 
+  if [[ -n "$SITE_DIR" ]]; then
+    SKIP_SITE_BUILD=1
+    [[ "$SITE_DIR" == /* ]] || SITE_DIR="$PWD/$SITE_DIR"
+  fi
+
   if [[ "$SKIP_SITE_BUILD" -eq 1 && -z "$SITE_DIR" ]]; then
     echo "--skip-site-build requires --site-dir" >&2
     exit 1
@@ -148,7 +162,7 @@ wait_for_http() {
 post_json() {
   local url="$1"
   local body="$2"
-  curl -fsS -X POST "$url" -H 'Content-Type: application/json' -d "$body"
+  board_curl -fsS -X POST "$url" -H 'Content-Type: application/json' -d "$body"
 }
 
 cleanup() {
@@ -158,12 +172,16 @@ cleanup() {
     wait "$HTTP_PID" 2>/dev/null || true
   fi
   if [[ "${KEEP_OVERRIDE:-0}" -eq 0 && "${OVERRIDE_APPLIED:-0}" -eq 1 ]]; then
-    curl -fsS -X POST "$BOARD_URL/debug/updater" \
+    board_curl -fsS --max-time 10 -X POST "$BOARD_URL/debug/updater" \
       -H 'Content-Type: application/json' \
       -d '{"baseUrl":""}' >/dev/null 2>&1 || true
   fi
-  if [[ -n "${TEMP_SITE_DIR:-}" ]]; then
-    rm -rf "$TEMP_SITE_DIR"
+  if [[ -n "$RUN_DIR" ]]; then
+    if (( exit_code != 0 )) && [[ -s "$RUN_DIR/site-server.log" ]]; then
+      echo "last lines of the temporary site server log:" >&2
+      tail -n 20 "$RUN_DIR/site-server.log" >&2
+    fi
+    rm -rf "$RUN_DIR"
   fi
   exit "$exit_code"
 }
@@ -184,6 +202,8 @@ main() {
   local board_version
 
   trap cleanup EXIT
+  RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/minidsp-flash-site.XXXXXX")"
+  board_auth_setup "$PASSWORD_FILE" "$RUN_DIR"
 
   local_ip="$(detect_local_ip)"
   if [[ -z "$local_ip" ]]; then
@@ -201,7 +221,7 @@ main() {
     echo "==> Flashing ESP32 firmware on $PORT"
     "$ROOT_DIR/tools/esptool" --chip esp32s3 elf2image \
       "$APP_DIR/target/xtensa-esp32s3-espidf/debug/minidsp-esp32" \
-      -o /tmp/app.bin
+      -o "$RUN_DIR/app.bin"
     # Blank otadata makes the bootloader start ota_0, the slot written here.
     "$ROOT_DIR/tools/esptool" --chip esp32s3 -p "$PORT" -b 460800 erase-region \
       "$(partition_csv_value otadata 4)" "$(partition_csv_value otadata 5)"
@@ -209,12 +229,11 @@ main() {
       --flash-size 16MB \
       0x0 "$APP_DIR/target/xtensa-esp32s3-espidf/debug/bootloader.bin" \
       0x8000 "$APP_DIR/target/xtensa-esp32s3-espidf/debug/partition-table.bin" \
-      "$(partition_csv_value ota_0 4)" /tmp/app.bin
+      "$(partition_csv_value ota_0 4)" "$RUN_DIR/app.bin"
   fi
 
   if [[ -z "$SITE_DIR" ]]; then
-    TEMP_SITE_DIR="$(mktemp -d /tmp/minidsp-site.XXXXXX)"
-    SITE_DIR="$TEMP_SITE_DIR"
+    SITE_DIR="$RUN_DIR/site"
   fi
 
   if [[ "$SKIP_SITE_BUILD" -eq 0 ]]; then
@@ -233,12 +252,12 @@ main() {
   fi
 
   echo "==> Starting temporary site server at $site_url"
-  (cd "$ROOT_DIR" && uv run python -m http.server "$LOCAL_PORT" --bind 0.0.0.0 --directory "$SITE_DIR" >/tmp/minidsp-site-server.log 2>&1) &
+  (cd "$ROOT_DIR" && uv run python -m http.server "$LOCAL_PORT" --bind "$local_ip" --directory "$SITE_DIR" >"$RUN_DIR/site-server.log" 2>&1) &
   HTTP_PID=$!
   wait_for_http "$site_url/manifest.json" 30 1
 
   echo "==> Waiting for board HTTP at $BOARD_URL"
-  wait_for_http "$BOARD_URL/debug/info" 90 1
+  wait_for_board "$BOARD_URL/debug/info" 90 1
 
   echo "==> Pointing board updater at temporary site"
   post_json "$BOARD_URL/debug/updater" "{\"baseUrl\":\"$site_url\"}" >/dev/null
@@ -254,7 +273,7 @@ main() {
     exit 1
   fi
 
-  board_version="$(curl -fsS "$BOARD_URL/version.txt" | tr -d '\r\n')"
+  board_version="$(board_curl -fsS "$BOARD_URL/version.txt" | tr -d '\r\n')"
   if [[ "$board_version" != "$expected_version" ]]; then
     echo "board version mismatch: expected $expected_version, got $board_version" >&2
     exit 1
@@ -265,7 +284,7 @@ main() {
     echo "==> Restoring normal updater URL"
     post_json "$BOARD_URL/debug/updater" '{"baseUrl":""}' >/dev/null
     OVERRIDE_APPLIED=0
-    final_status="$(curl -fsS "$BOARD_URL/debug/updater")"
+    final_status="$(board_curl -fsS "$BOARD_URL/debug/updater")"
     echo "$final_status"
   fi
 }

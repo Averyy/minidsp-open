@@ -4,6 +4,9 @@
 
 use core::fmt;
 
+/// What minidsp-rs reports for a source number without a name.
+pub const NOT_INSTALLED: &str = "NotInstalled";
+
 /// Audio input source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -18,6 +21,7 @@ pub enum Source {
     AnalogSingleEnd,
     AnalogBalanced,
     Lan,
+    I2s,
 }
 
 impl fmt::Display for Source {
@@ -34,6 +38,7 @@ impl fmt::Display for Source {
             Source::AnalogSingleEnd => write!(f, "analog_se"),
             Source::AnalogBalanced => write!(f, "analog_bal"),
             Source::Lan => write!(f, "lan"),
+            Source::I2s => write!(f, "i2s"),
         }
     }
 }
@@ -52,6 +57,7 @@ impl Source {
             Source::AnalogSingleEnd => "Rca",
             Source::AnalogBalanced => "Xlr",
             Source::Lan => "Lan",
+            Source::I2s => "I2S",
         }
     }
 
@@ -68,6 +74,7 @@ impl Source {
             "analog_se" | "rca" => Some(Source::AnalogSingleEnd),
             "analog_bal" | "xlr" => Some(Source::AnalogBalanced),
             "lan" => Some(Source::Lan),
+            "i2s" => Some(Source::I2s),
             _ => None,
         }
     }
@@ -85,6 +92,7 @@ impl Source {
             "Rca" | "RCA" | "AnalogSingleEnd" => Some(Source::AnalogSingleEnd),
             "Xlr" | "XLR" | "AnalogBalanced" => Some(Source::AnalogBalanced),
             "Lan" => Some(Source::Lan),
+            "I2S" => Some(Source::I2s),
             _ => None,
         }
     }
@@ -108,6 +116,12 @@ impl SourceMap {
             .map(|(_, s)| *s)
     }
 
+    /// PascalCase name of the source a device reports as `idx`.
+    pub fn name_for_index(&self, idx: u8) -> &'static str {
+        self.source_for_index(idx)
+            .map_or(NOT_INSTALLED, |source| source.pascal_case())
+    }
+
     pub fn index_for_source(&self, source: Source) -> Option<u8> {
         self.entries
             .iter()
@@ -128,6 +142,13 @@ impl SourceMap {
 
 pub static SOURCES_2X4HD: SourceMap =
     SourceMap::new(&[(0, Source::Analog), (1, Source::Toslink), (2, Source::Usb)]);
+
+/// The hardware of the 2x4 HD with any other DSP structure.
+pub static SOURCES_2X4HD_OTHER: SourceMap =
+    SourceMap::new(&[(0, Source::I2s), (1, Source::Toslink), (2, Source::Usb)]);
+
+/// Models without inputs to choose from, or whose inputs nobody has listed.
+pub static SOURCES_NONE: SourceMap = SourceMap::new(&[]);
 
 pub static SOURCES_FLEX: SourceMap = SourceMap::new(&[
     (0, Source::Analog),

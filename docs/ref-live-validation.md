@@ -1,12 +1,12 @@
 # Live Validation Harness
 
-[`tools/run-live-validation.py`](../tools/run-live-validation.py) is the shared
-entry point for desktop-daemon and ESP32 compatibility and destructive checks.
-Run Python through `uv`.
+How to run [`tools/run-live-validation.py`](../tools/run-live-validation.py), which
+checks the desktop daemon or a board with a real MiniDSP, and which checks are done by
+hand. Read this before a run and before you change the script. Run Python through `uv`.
 
-## Offline verification and planning
+## Offline
 
-These commands do not contact a daemon, LAN target, USB device, or audio output:
+No daemon, LAN target, USB device or audio output is touched:
 
 ```bash
 uv run --offline --no-project python tools/test-live-validation.py
@@ -16,106 +16,111 @@ uv run --offline --no-project python tools/run-live-validation.py \
   --destructive-profile full --manual-reconnect --manual-device-console --plan
 ```
 
-`--plan` (alias `--dry-run`) exits before target access, CLI execution, builds,
-manual-answer reads, prompts, or artifact writes. It prints selected phases,
-confirmations and hard stops. With no URL flags, it shows both lanes using
-reserved `.invalid` example hosts. WebSocket dependencies are loaded only by live WS
-checks; the offline commands need only Python's standard library.
+`--plan` (alias `--dry-run`) prints the phases, confirmations and hard stops, then
+exits before any target access, build, prompt or artifact write. The unit tests
+run against a fake device and don't show that hardware works.
 
-The unit tests use an in-memory fake HTTP/device layer and prohibit real HTTP,
-sockets and CLI execution. They cover manual answers, CI skips, confirmation,
-strict-capture and restore failures, identity mismatches, audio volume safety,
-maximum-volume ceilings, playback terminal failures, settings rollback, password
-protection, firmware status, reconnect timeouts, both snapshot concurrency models,
-failure artifacts, and the new full workflow. They do not establish hardware
-correctness.
+## Before a live run
 
-## Live lanes
+- The suite expects the current API. Don't run it against v0.2.1 or older:
+  its measurement-mode step could leave guessed filters on a tuned unit.
+- Back up the MiniDSP's configuration, and turn the amplifiers off or the volume to
+  -60 dB ([hardware checks](TODO1-hardware-session.md#before-anything-else)).
+- Leave out `--manual-device-console` until the unit may be updated: Device Console
+  1.2.5 and newer asks for new firmware before it opens a unit.
+- Keep the unit idle, stop other clients and close Device Console except at its
+  checkpoint. Leave measurement mode first if it is on.
+- Clear the ESP32 password. The suite sends no credentials, any `401` is a hard
+  stop, and the TCP bridge is off while a password is set.
+- Stop at the first result that doesn't match. `--continue-on-fail` runs the
+  remaining checks anyway; hard stops override it.
 
-Only run the following commands on an intentionally prepared bench. Keep the
-unit idle, stop external control clients, and close Device Console except during
-its explicit checkpoint. Confirm there is no pending measurement-mode restore;
-the compatibility API does not expose a portable read-only check for that state.
-
-The non-audio compatibility lane covers HTTP controls/config/measurement-mode,
-WS/TCP bridges, CLI transports/flags/environment variables, embedded ezBEQ,
-hosted bundle/updater smoke, and optional upstream ezBEQ. It still performs
-control mutations and local restores; it is not a read-only smoke test.
-
-Both lanes validate `GET /settings` and cache `maxVolumeDb` for volume and audio
-checks. Master-volume and ezBEQ volume steps go down by 0.5 dB when the current
-volume is at or within 0.5 dB of the ceiling. A starting volume above the
-ceiling (set with the knob or IR remote) can't be restored through the API, so
-those steps skip and audio validation refuses to start. With `--allow-destructive`, a
-same-value settings POST is verified by GET and the original setting is restored
-in `finally`, including on failure. Settings are re-read for that round trip.
-With a ceiling at or below -35.5 dB and `--allow-audio`, an above-ceiling
-rattle request must return `400` and leave playback idle with the previous
-rattle run unchanged. A broken rejection would play that request, so the check
-needs the audio confirmation and a ceiling that keeps any tone at or below the
--35 dB test level. If playback starts anyway, the suite sends rattle stop and
-hard-stops. It skips otherwise, and never changes the ceiling to create coverage.
+## Runs
 
 ```bash
 uv run --script tools/run-live-validation.py \
-  --desktop-url http://127.0.0.1:5380 --restore-on-exit --continue-on-fail
+  --desktop-url http://127.0.0.1:5380 --restore-on-exit
 ```
 
-For ESP32, replace `--desktop-url` with `--esp32-url http://BOARD:5380`.
-Both flags can be supplied for two independently owned bench devices. Do not
-point both lanes at the same physical MiniDSP or let a daemon and direct-USB CLI
-own its HID interface concurrently.
+For the board, use `--esp32-url http://BOARD:5380`. Both URLs can be given for
+two separate bench units. Never point both at one MiniDSP, and don't let a
+daemon and a direct-USB CLI own its HID interface at once.
 
-The suite sends no credentials. Any HTTP `401` is a hard stop explaining that the
-target is password-protected and the TCP bridge is off while protected. Clear
-the ESP32 password before validation; open LAN control is the default.
+Each run starts with static checks (cargo tests, CLI build, and for the board the
+firmware and catalogue builds); `--skip-static` leaves them out. Then, per
+target:
 
-### Desktop daemon lane
+1. With `--restore-on-exit` (implied by the flags marked below): idle playback,
+   strict snapshot and HTTP state captured, device identity matched, the baseline
+   imported back and compared, then another model's snapshot must get 400 and an
+   incomplete one 409.
+2. Full profile only: snapshot concurrency, for export and for restore.
+3. HTTP: settings, device list, status (with `dsp`), `/config` (with
+   `write_options`), `/openapi.json`, volume, mute, preset, source, gains,
+   refused writes, measurement mode, `/sync`, bass management, then with
+   `--allow-destructive` a saved and a temporary gain over a preset change, and
+   preset copy;
+   on the board also bad-request answers (400, 404, 413).
+4. WebSockets, TCP bridge, `Connection: close` and an answer beside 20 idle
+   connections, then the CLI. A failed TCP error-frame, close or idle-connection
+   check doesn't stop the run.
+5. Playback, with `--allow-audio`.
+6. Board only: embedded ezBEQ, an open ezBEQ page following a volume changed
+   elsewhere, firmware, updater and hosted bundle. Then
+   upstream ezBEQ with `--run-upstream-ezbeq` (runs it through `uvx`).
+   Loading and clearing a film, through the board or upstream ezBEQ, needs
+   `--allow-destructive`: it replaces the filters of the `--ezbeq-slot` preset,
+   sets its input gains to 0 dB and unmutes its inputs. The final restore puts
+   them back.
+7. Full profile or `--manual-reconnect`: recovery. Then the Device Console
+   checkpoint.
+8. Final restore from the baseline, when one was captured. The active preset must
+   then play the gains and delays it had before.
 
-Required coverage is HTTP, raw and compatibility WebSockets, TCP 5333, CLI
-`--daemon-url`, CLI `--url http://`, `--url ws://`, `--url tcp://`, and transport
-environment variables. Snapshot guards use the shared HTTP routes and remain
-active with `--skip-cli`. `--desktop-cli-transport` changes CLI compatibility
-checks; it does not redirect the HTTP snapshot guard to a different device.
+A run without audio or destructive flags is not read-only: it changes controls
+and puts them back. Its gain check writes with `"persist": false`, so if a run is cut
+short, changing preset and back brings the saved gains back.
 
-The daemon can reach the MiniDSP through an ESP32's TCP bridge (a
-`[[static_device]] url = "tcp://BOARD:5333"` config, with the daemon bound to
-`127.0.0.1`). The suite then skips the playback suite after the audio
-confirmation, because desktop playback needs the MiniDSP's USB audio interface
-on the computer; every other check runs. Don't run the ESP32 lane against the
-same board at the same time.
+The board's film check reads the slot's input and output PEQ before and after
+the load. After the clear, every band the load changed must be bypassed or flat.
 
-### Desktop direct-USB lane (separate, required hardware gate)
+Checks that change volume, mute, preset, source, gains or measurement mode put
+the old value back even when they fail.
 
-The daemon-backed harness does not prove direct USB. Stop the daemon and close
-Device Console, select one physical MiniDSP explicitly with `--device-index`,
-and use the same built CLI for a strict direct-USB round-trip:
+Measurement mode reports SKIP when the server refuses it because it doesn't know
+the bypass switches. Refused writes must name the field and leave `GET /config`
+unchanged: unknown output, band and preset, a delay over
+`dsp.max_output_delay_ms` (400), and route polarity on a model without it (501).
+
+The saved-gain check writes output 0 0.5 dB quieter, changes preset and back, and
+must read the new value. It then writes 1 dB less with `"persist": false`, which must
+be gone after the same change. A backup must show the saved change in the active
+preset only, and be the old one again at the end.
+
+### Desktop daemon
+
+The daemon can reach the MiniDSP through a board's TCP bridge
+(`[[static_device]] url = "tcp://BOARD:5333"`, daemon bound to `127.0.0.1`).
+Playback then skips after its confirmation, because it needs the MiniDSP's USB
+audio on the computer. Don't run the ESP32 lane against that board meanwhile.
+`--desktop-cli-transport` changes only the CLI checks, not where the HTTP
+snapshot guard reads and writes.
+
+### Direct USB (separate, required)
+
+The daemon lane doesn't prove direct USB. Stop the daemon, close Device Console,
+pick one unit with `--device-index` and round-trip with the built CLI:
 
 ```bash
-# Hardware only: daemon stopped, exactly the intended MiniDSP selected.
 target/debug/minidsp --device-index 0 snapshot export /tmp/usb-before.json
 target/debug/minidsp --device-index 0 snapshot import /tmp/usb-before.json
 target/debug/minidsp --device-index 0 snapshot export /tmp/usb-after.json
 ```
 
-Use fresh artifact paths. Compare device identity, master state, per-preset
-payloads/tokens and FIR blocks; exclude capture/tool/notes metadata and
-per-preset provenance, which records how the target knows a preset (an ESP32
-re-derives it from the factory token after the MiniDSP reboots). Save both
-snapshots with the run evidence, then restart the daemon for its lane. Never
-substitute `--daemon-url` or a network transport for this direct-USB gate.
-Multiple attached USB devices and indexing require a separate physical test.
-
-### ESP32 lane
-
-The same snapshot-backed workflow uses ESP32 HTTP snapshot export/import,
-compatibility HTTP, WS, TCP 5333, embedded ezBEQ REST/WS, hosted bundle/updater,
-playback and recovery routes. Read-only `GET /firmware` must include string
-`version`, `build`, `runningSlot` and `slotState` fields, with a recognized slot
-state. Firmware checks run only for ESP32 targets. Strict export and a verified
-baseline replay must succeed before destructive mutations. Optional
-`--run-upstream-ezbeq` adds the spawned upstream process checks; the full profile
-does not install or spawn it implicitly.
+Use fresh paths. Compare identity, master state, preset payloads, tokens and FIR
+blocks; ignore capture time, tool, notes and per-preset provenance. Keep both
+files with the run evidence. Never substitute `--daemon-url` or a network
+transport here.
 
 ## Full destructive profile
 
@@ -123,144 +128,177 @@ does not install or spawn it implicitly.
 uv run --script tools/run-live-validation.py \
   --desktop-url http://127.0.0.1:5380 \
   --destructive-profile full \
-  --manual-reconnect --manual-device-console \
-  --artifacts-dir .scratch/live-validation-runs
+  --manual-reconnect --manual-device-console
 ```
 
-`--destructive-profile full` implies `--allow-destructive`, `--allow-audio`,
-`--manual-audio`, `--require-strict-snapshot` and `--restore-on-exit`.
-Physical reconnect and Device Console remain optional explicit checkpoints.
+It implies `--allow-destructive`, `--allow-audio`, `--manual-audio`,
+`--require-strict-snapshot` and `--restore-on-exit`.
 
-The sequence is:
+The baseline must be strictly complete. If the export answers 409 the run stops
+with nothing written; see
+[device state recovery](ref-device-state-recovery.md). A family without a
+truthful strict snapshot (FIR and Dirac state included) can't run this profile.
 
-1. Verify idle playback, capture a strict complete snapshot and baseline HTTP
-   state, and match snapshot identity against the selected device.
-2. Import the baseline and re-export/compare it before any mutation suites.
-   A complete export alone is insufficient proof that restore works.
-3. Exercise snapshot GET/export and POST/restore concurrently with same-value
-   master and config writes. On desktop, both mutations must return `409` inside
-   an observed busy window. ESP32's single HTTP task queues requests behind the
-   synchronous snapshot handler: launch the status probe and both mutations
-   0.5 s after the snapshot starts, require successful responses, and require
-   each to finish no earlier than the snapshot response headers arrived (with
-   0.25 s for client scheduling), which body size and decoding can't skew.
-   Each request must start
-   before that response to establish overlap. An ESP32 export of trusted
-   presets is answered from the board's cache in about 0.3 s, before the
-   requests start; the GET case then skips with that timing, and the POST
-   restore (about 66 s on a 2x4 HD) still has to prove serialization. Both lanes
-   require a strictly complete snapshot equal to baseline. Unobserved overlap or
-   boundary races fail as unproven; retain artifacts and investigate on hardware.
-4. Run existing HTTP, transport, CLI and destructive preset-copy checks.
-5. Confirm audio, save the previous listening volume, and set/read back **-35 dB**
-   before every `/play` request. Announce before playing sweep-only, marker-only,
-   combined marker/sweep, and ESP32 playback-busy checks. Record three separate
-   audio approvals. A ceiling below -35 dB stops audio preflight with instructions
-   to raise or clear it; the suite never raises the ceiling or changes the test
-   level. After every started run, poll `GET /devices/{id}/play` until idle and
-   require matching `last.startedAtUs`, `last.state == "completed"` and no `error`,
-   `sourceRestoreError` or `volumeRestoreError`. Elapsed time alone does not prove
-   completion. Wait until playback is idle before restoring and verifying the
-   previous volume, including on failure. A stuck playback run stops cleanup
-   before raising the listening volume.
-6. Run ESP32 ezBEQ/hosted-bundle checks and optional upstream ezBEQ.
-7. Restore the baseline, then confirm each active-preset reset, alternate-preset
-   reset, reset-all (which reboots), and explicit MiniDSP reboot. After each,
-   require two consecutive live status reads of the same identity within
-   `--reconnect-timeout`, capture a strict snapshot, and restore/compare baseline.
-   Explicit reboot additionally requires its recovered snapshot to match the
-   baseline before restore. The reboot route reboots the MiniDSP, not the ESP32.
-8. Record optional physical reconnect and Device Console checkpoints. A passed
-   physical reconnect answer triggers bounded identity/status and baseline
-   snapshot checks. Include observed reconnect duration in its operator note.
-9. In `finally`, verify idle playback and identity, import baseline, re-export,
-   compare snapshots and capture HTTP state. ESP32 ezBEQ slot metadata must also
-   match. Emit reports on success and failure.
+Snapshot concurrency, during `GET` and then `POST /snapshot`, with same-value
+writes:
 
-Hard stops override `--continue-on-fail`: failed/incomplete baseline capture,
-unsupported strict snapshot, failed restore/equality, identity mismatch, unsafe
-volume verification/restoration, failed settings restoration, HTTP `401`, failed
-recovery, or unproven snapshot concurrency assertions. Identity mismatch prevents
-snapshot import into the replacement device. Failed restore details are durable
-in `restore-result.json`. Cleanup is attempted after ordinary failures and
-interrupts; it cannot guarantee recovery
-after process termination, power loss, or unavailable hardware.
+- Desktop: once a status read returns 409, a master and a `/config` write must
+  get 409 too.
+- ESP32: 0.5 s after the snapshot starts, a second snapshot request and both
+  writes must get 409, and `GET /firmware` 200, all before the snapshot answers.
+  A status read may be 200 or 409. An export that answers before all of these
+  are sent, as one from the board's cache does, reports SKIP; the restore still
+  has to pass.
 
-Before audio, reset or reboot, the operator must type `YES`. For a deliberately
-unattended run, `--yes-i-know` explicitly authorizes those actions. Neither manual
-answer files nor `--continue-on-fail` provide this authorization. Full mode is
-not a claim that every family supports these operations: strict snapshot
-validation and baseline replay are eligibility gates, and hardware rollout is
-still pending below.
+A window that isn't observed fails as unproven.
+
+Audio: every `/play` is preceded by setting and reading back **-35 dB**, and
+announced. The passes are sweep, marker, combined, legacy-field rejection, a
+`/play/stop` of a sweep at `levelDbfs` -20 (must report `stopped`; needs
+`--manual-audio`) and, on the board, the busy guard. Each run must end in the
+expected state with no `error`, `sourceRestoreError` or `volumeRestoreError`.
+The previous volume returns only once playback is idle. A ceiling below -35 dB,
+or a current volume above the ceiling, stops audio; the suite never changes the
+ceiling. It doesn't send a stop before the sound starts.
+
+Recovery: baseline restore, then reset of the active preset, of another preset,
+reset-all (reboots) and reboot of the MiniDSP. After each, two consecutive status
+reads of the same unit within `--reconnect-timeout`, a strict snapshot, and the
+baseline restored. After reboot the snapshot must also match before the restore.
+
+Hard stops: baseline export or restore failure, identity mismatch (nothing more
+is written to the replacement), unsafe volume, a settings value that can't be
+restored, a volume, mute, preset or source that can't be put back, measurement
+mode that can't be left, `401`, failed recovery, or failed snapshot concurrency. A restore that
+fails partway leaves the MiniDSP muted; see `restore-result.json`.
+Cleanup runs after failures and interrupts, not after a killed process or power
+loss.
+
+Audio, each reset or reboot, and a physical reconnect need a typed `YES`, or
+`--yes-i-know` for an unattended run.
+
+## Settings and volume checks
+
+Volume steps go down 0.5 dB when the current volume is within 0.5 dB of
+`maxVolumeDb`, and skip when it is above (knob or IR remote), since the API can't
+restore it. With `--allow-destructive` the current settings are POSTed back
+unchanged. An above-ceiling rattle request must get 400 without playing; it runs
+only with `--allow-audio` and a ceiling at or below -35.5 dB, so a broken
+rejection can't play louder than -35 dB.
 
 ## Flags and artifacts
 
-- `--allow-destructive`: same-value settings round trip / preset-copy / ezBEQ
-  overwrite, with strict snapshot capture and automatic rollback on either
-  target. Missing CLI does not bypass the guard.
-- `--allow-audio`: playback with confirmation, verified -35 dB and previous-volume
-  restoration. This flag alone does not request a whole-device snapshot guard.
-- `--restore-on-exit`: strict baseline and preflight replay, plus final rollback
-  on success/failure, without enabling audio/reset/reboot.
-- `--require-strict-snapshot`: also enables `--restore-on-exit`.
-- `--snapshot-path PATH`: save an additional copy of the newly captured strict
-  baseline; requires one target, enables rollback, and refuses an existing path.
-  This is an output path, not an externally supplied restore image.
-- `--artifacts-dir DIR`: alias for existing `--artifact-root`; each run creates a
-  timestamped subdirectory with per-target artifacts and top-level reports.
-- `--reconnect-timeout SECONDS`: stable reconnect / idle wait limit (default 60).
-- `--manual-audio`: enables audio and three approval checkpoints.
-- `--manual-reconnect`, `--manual-device-console`: explicit human checks; both
-  enable snapshot rollback. Close Device Console before answering its prompt.
-- `--non-interactive`: no prompts; missing manual answers become explicit skips.
-- `--manual-answers FILE`: JSON answers instead of terminal input, also usable
-  with `--non-interactive`. Answers attest to operator observations, not to an
-  automated acoustic/physical/official-app test.
-- `--ci`: skip all human checkpoints, including supplied answers. Also enabled
-  by a truthy `CI` environment variable. It does not authorize audio or recovery;
-  a live full CI run still requires `--yes-i-know` and deliberately attached hardware.
+| Flag | Effect |
+|------|--------|
+| `--allow-destructive` | Settings round trip, persisted gain, preset copy, ezBEQ film load/clear and overwrite; implies the snapshot guard |
+| `--allow-audio` | Playback. No snapshot guard by itself |
+| `--manual-audio` | Audio, three approvals and the `/play/stop` check |
+| `--restore-on-exit`, `--require-strict-snapshot` | Snapshot guard without audio, reset or reboot |
+| `--snapshot-path PATH` | Extra copy of the new baseline; one target, never overwrites, enables the guard |
+| `--manual-reconnect`, `--manual-device-console` | Human checkpoints; enable the guard. Close Device Console before answering |
+| `--run-upstream-ezbeq`, `--upstream-ezbeq-port` | Real ezBEQ against the target (port 18080) |
+| `--ezbeq-title`, `--ezbeq-slot` | Catalogue entry and slot to load (slot 2) |
+| `--skip-static`, `--skip-cli` | Leave those checks out |
+| `--device-id`, `--tcp-port`, `--cli-bin`, `--desktop-cli-transport`, `--esp32-cli-transport` | Target selection |
+| `--timeout`, `--reconnect-timeout` | Seconds per step (15) and for reconnect or idle (60) |
+| `--non-interactive`, `--manual-answers FILE` | No prompts; answers from a file, unanswered ones skip |
+| `--ci` (or `CI` set) | Skip every checkpoint, file answers included. Doesn't authorize audio or reboot |
+| `--report PATH` | Also write the Markdown report there |
+| `--artifacts-dir DIR` | Artifact root (default `.scratch/live-validation-runs`) |
 
-Example manual-answer file (keys use `desktop` or `esp32`):
+A run with the guard, audio or a checkpoint writes a timestamped folder with
+`report.md` and `report.json`; other runs only print, so pass `--report`. Per
+target it holds `snapshot-before.json`, `snapshot-after.json`,
+`device-before.json`, `device-after.json`, `config-before.json`,
+`config-after.json`, `restore-result.json`, `snapshot-busy-get.json`,
+`snapshot-busy-post.json`, `snapshot-after-*.json` from recovery and, for the
+board, `ezbeq-before.json` and `ezbeq-after.json`. Checkpoint answers go to
+`manual-checkpoints.json`.
+
+Answer file (keys start with `desktop` or `esp32`; each needs `status` of
+`pass`, `fail` or `skip` and a string `note`):
 
 ```json
 {
   "desktop.audio-sweep": {"status": "pass", "note": "Clean sweep"},
   "desktop.audio-marker": {"status": "fail", "note": "Audible click"},
   "desktop.audio-combined": {"status": "skip", "note": "Speaker disconnected"},
-  "desktop.reconnect": {"status": "pass", "note": "Unplug/replug: 4 seconds; controls work"},
-  "desktop.device-console": {"status": "pass", "note": "Discovery and basic controls work; app closed"}
+  "desktop.reconnect": {"status": "pass", "note": "Unplug/replug: 4 seconds"},
+  "desktop.device-console": {"status": "pass", "note": "Basic controls work; app closed"}
 }
 ```
 
-Every answer requires `status` (`pass`, `fail`, `skip`) and a string `note`.
-Invalid answers fail the checkpoint; a failed human answer fails the overall run.
-Answers are written immediately to `manual-checkpoints.json` with target,
-checkpoint, prompt, source and timestamp, and included in `report.json` and the
-Markdown summary. Skips never count as human approval.
+A `fail` or malformed answer fails the run. A skip is not approval.
 
-The bundle also includes per-target `snapshot-before.json`, `snapshot-after.json`,
-`device-before.json`, `device-after.json`, `config-before.json`, `config-after.json`,
-`restore-result.json`, snapshot concurrency/recovery evidence, and ESP32
-`ezbeq-before.json` / `ezbeq-after.json`. Top-level `report.md` / `report.json`
-record each phase. `--report PATH` additionally writes a Markdown report there.
-`snapshot-busy-get.json` / `snapshot-busy-post.json` retain the concurrency model,
-snapshot status/body, probe and mutation statuses, and timeout evidence. For
-ESP32, they include monotonic request start/completion timestamps and the
-snapshot's header-arrival and completion times for the serialization assertion.
+## Hardware status
 
-## Hardware validation still required
+Passed on a 2x4 HD on 2026-12-31, with `--allow-destructive` and without the
+steps that play sound: the ESP32 lane, and the desktop lane with the MiniDSP on
+a Mac's USB port and `--run-upstream-ezbeq`. The steps that play sound last
+passed on 2026-12-28 with an earlier build.
 
-The new orchestration has offline fake-device coverage only. Prior 2x4 HD
-snapshot/restore bench results remain documented in
-[device-state recovery](ref-device-state-recovery.md); they do not validate this
-new full sequence. Before promoting it as a live gate:
+### Recording the outputs without a microphone
 
-- Run no-mutation snapshot/replay, limited destructive, then full profile on the
-  2x4 HD desktop-daemon and ESP32 lanes; retain failure and busy-window evidence.
-- Perform the separate direct-USB round-trip with exclusive ownership.
-- Listen to all three passes, measure physical reconnect timing and complete the
-  Device Console checkpoint; a CI skip cannot satisfy these gates.
-- Repeat on additional device/DSP families, including FIR and Dirac completeness
-  and reset/reboot behavior. Do not mark a profile verified from fake tests.
-- Verify multiple USB-device indexing and richer product-specific mutation
-  surfaces on actual hardware. These are outside this orchestration change.
+A 2x4 HD on a computer's USB port is also a recording device with four channels
+at 48 kHz: outputs 1 to 4 after all filters, volume and mute. A test signal can
+go to outputs with nothing connected and is measured exactly, down to 0 Hz.
+After a preset reset only outputs 1 and 2 have a route, so switch on the ones
+you need. The MiniDSP plays volumes and output gains in steps of about 0.19 dB, rounded to
+the quieter side and the same at every frequency (-1 dB plays as -1.13 dB, -6 dB
+as -6.02 dB). For anything finer, compare recordings with the same volume and
+gains.
+
+## Manual hardware checks
+
+[TODO1-hardware-session.md](TODO1-hardware-session.md) lists the next checks in
+order; these come on top. Audio and playback checks are listed in
+[TODO1-esp32-usb-audio.md](TODO1-esp32-usb-audio.md).
+
+Suite runs that need the bench:
+
+- [ ] ESP32 lane with `--manual-audio`, `--manual-reconnect` (note the recovery time) and `--manual-device-console`.
+- [ ] Desktop daemon lane with `--destructive-profile full` and the MiniDSP on the computer's USB.
+
+Device Console, through the desktop bridge and then the ESP32 bridge (set
+`MINIDSP_DC_HID_LOG` to record, see
+[the capture notes](NOTES-device-console-hid-logging.md)):
+
+- [ ] Status, volume, mute, source, preset, routing matrix, PEQ view/edit and compressor view/edit, with no error or wrong state.
+- [ ] The same session while HTTP status reads, HTTP writes and a levels WebSocket run against the same target; no crossed replies.
+
+Network discovery:
+
+- [ ] Receive the desktop daemon's beacons on the LAN, both broadcast and multicast `224.0.0.250`, and find it with `minidsp probe --net`.
+- [ ] Boot the ESP32 with no MiniDSP attached, decode its beacon and find it with `probe --net`.
+
+2x4 HD:
+
+- [ ] Converted to 48 kHz (DSP version 99): recognised by itself, a film from the board, delays up to 160 ms, a snapshot and its restore.
+
+Other hardware:
+
+- [ ] Two USB MiniDSPs on one computer: indexing matches between CLI and daemon and survives replugging, `--all-local-devices` writes reach both, and two `[[tcp_server]]` listeners on distinct addresses each serve their own device.
+- [ ] Other device/DSP families: staged snapshot, limited destructive and full profile, including FIR/Dirac completeness and reset/reboot.
+- [ ] A Flex HT/HTx or DDRC-88BM: both matrices, the bass sum's gains and mutes, routing polarity, the Dirac switch, and which input carries the LFE for each source.
+- [ ] A DDRC-24, SHD or other model without input filters on the board: choose outputs on `/status`, then load and clear a film.
+- [ ] Whether the older fixed-point models answer parameter reads (`GET /config` says `unavailable` or shows an error if not).
+- [ ] A miniSHARC 4x8: its DSP ID (66 or 67), and whether a delay lasts as long as set. minidsp-open calculates with 48 kHz, or 96 for 67 ([why](ref-legacy-devices.md#sample-rates)).
+
+## Upstream sources
+
+The desktop compatibility surfaces were compared with these files at the commits
+named in [ref-compatibility.md](ref-compatibility.md). Paths are relative to the
+[minidsp-rs](https://github.com/mrene/minidsp-rs/tree/8e987f9d16c580482eda1b52692b3238c18d7ab8)
+and [ezBEQ](https://github.com/3ll3d00d/ezbeq/tree/bd981bf778f76e5ffc7b0ecbfff94c82c4320321)
+trees.
+
+| Surface | minidsp-rs | ezBEQ |
+|---------|------------|-------|
+| CLI status/probe | `minidsp/src/bin/minidsp/main.rs` L462-L559 | `ezbeq/minidsp.py` L678-L710 |
+| CLI selectors | `protocol/src/device/probe.rs` L19-L49; `minidsp/src/transport/hid/discover.rs` L26-L37; `main.rs` L127-L133 | |
+| CLI writes/files | `main.rs` L353-L384; `handlers.rs` L240-L243 | `ezbeq/minidsp.py` L1185-L1198; `ezbeq/config.py` L194-L224 |
+| HTTP config | `minidsp/src/model.rs` L208-L250, L316-L350; `minidsp/src/biquad.rs` L6-L43 | |
+| HTTP status/WS | `daemon/src/http/mod.rs` L131-L250 | `ezbeq/minidsp.py` L1068-L1090 |
+| TCP | `minidsp/src/transport/net/codec.rs` L10-L12; `daemon/src/tcp/mod.rs` L143-L177 | |
+| UDP | `minidsp/src/transport/net/discovery/mod.rs` L51-L74; `daemon/src/tcp/mod.rs` L98-L127 | |
+| TOML | `daemon/src/config.rs` L5-L84 | |

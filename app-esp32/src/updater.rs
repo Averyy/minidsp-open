@@ -1,11 +1,9 @@
 //! Auto-updater: downloads ezBEQ data from GitHub Pages to LittleFS.
 //!
-//! On boot (after WiFi connects), checks manifest.json for new versions.
+//! After WiFi connects, checks version.txt, then manifest.json when it is newer.
 //! Downloads catalogue.bin (biquad index) and UI files in 4KB streaming chunks.
 //! Tracks installed version in NVS to skip redundant downloads.
 //! Owns the background scheduling policy for periodic update checks.
-
-#![allow(dead_code)] // Public API — used by main.rs and future modules
 
 #[path = "bundle_update.rs"]
 mod bundle;
@@ -16,7 +14,8 @@ use esp_idf_svc::http::Method;
 use esp_idf_svc::sys;
 use log::{error, info, warn};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Base URL for catalogue data on GitHub Pages.
 const BASE_URL: &str = "https://averyy.github.io/minidsp-open";
@@ -29,16 +28,32 @@ const NVS_VERSION_KEY: &str = "cat_ver";
 #[cfg(feature = "dev-updater-override")]
 const NVS_BASE_URL_KEY: &str = "base_url";
 
+const PAUSE_EVERY_BYTES: usize = 256 * 1024;
 /// Chunk size for streaming downloads to flash (4KB).
 const DOWNLOAD_CHUNK: usize = 4096;
+/// While flash is written, the board receives nothing, and what gets lost comes again only
+/// after a pause that doubles each time. So downloading and writing take turns, and between
+/// two writes there is time for everybody else's packets.
+const DOWNLOAD_PIECE: usize = 256 * 1024;
+/// For what is still on its way when a piece is complete.
+const BEFORE_WRITING: Duration = Duration::from_millis(50);
+const BETWEEN_WRITES: Duration = Duration::from_millis(10);
 const UPDATER_THREAD_STACK_BYTES: usize = 12 * 1024;
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+static LAST_CHECK_FAILED: AtomicBool = AtomicBool::new(false);
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
+const SCHEDULE_POLL: Duration = Duration::from_secs(60);
+const MAX_MANIFEST_BYTES: usize = 32 * 1024;
 
 /// Cooldown between user-triggered refreshes so repeated 404s on a missing
 /// GitHub Pages manifest don't burn TLS handshakes on every page load.
 const TRIGGER_COOLDOWN_SECS: u32 = 5 * 60;
 /// Monotonic seconds since boot of the most recent refresh attempt (0 = never).
 static LAST_TRIGGER_SECS: AtomicU32 = AtomicU32::new(0);
+static UPDATER_STARTED: AtomicBool = AtomicBool::new(false);
+static REQUESTED: Mutex<Option<&'static str>> = Mutex::new(None);
+static WAKE: Condvar = Condvar::new();
 
 fn uptime_secs() -> u32 {
     // esp_timer_get_time returns i64 microseconds since boot; cap at u32 seconds.
@@ -133,20 +148,10 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
         }
     }
     let installed = storage_installed;
-    let has_catalogue = has_catalogue_data();
 
     let remote_version = match fetch_remote_version(&base_url) {
         Ok(version) => version,
-        Err(err) => {
-            if should_keep_installed_data(installed.as_deref(), has_catalogue) {
-                info!(
-                    "catalogue update unavailable at {base_url}: {err}; keeping installed {}",
-                    installed.as_deref().unwrap_or("(unknown)")
-                );
-                return UpdateResult::Current;
-            }
-            return UpdateResult::Error(format!("version fetch: {err}"));
-        }
+        Err(err) => return UpdateResult::Error(format!("version fetch: {err}")),
     };
 
     if !remote_version_requires_update(installed.as_deref(), &remote_version) {
@@ -189,7 +194,7 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
     let _led = crate::led::begin_background_update();
 
     // Two current bundles exceed the storage partition, so files are replaced
-    // one at a time. The durable journal prevents a partial bundle from ever
+    // in groups. The durable journal prevents a partial bundle from ever
     // appearing current.
     if !manifest.files.contains_key("catalogue.bin") || new_version.trim().is_empty() {
         return UpdateResult::Error("manifest has no catalogue or version".into());
@@ -236,13 +241,7 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
         Ok(plan) => plan,
         Err(e) => return UpdateResult::Error(e),
     };
-    let delete_before_download = plan.delete_before_download;
-    if delete_before_download {
-        warn!(
-            "not enough space to keep old files during the update ({} bytes free); replacing in place",
-            available
-        );
-    }
+    crate::wait_until_silent();
     if let Err(e) = bundle::begin(std::path::Path::new(&root)) {
         return UpdateResult::Error(format!("begin bundle update: {e}"));
     }
@@ -250,23 +249,44 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
     // Retain obsolete assets until commit so the currently published UI can
     // still load them. The planner accounts only for pending replacements.
     let mut downloaded = 0;
-    for index in plan.order {
-        let (filename, info) = pending[index];
-        if delete_before_download {
-            let _ = std::fs::remove_file(storage::full_path(filename));
-        }
-        match download_file(&base_url, filename, info) {
-            Ok(()) => {
-                info!("  downloaded {filename} ({} bytes)", info.size);
-                downloaded += 1;
+    for step in plan {
+        crate::wait_until_silent();
+        let result = match step {
+            bundle::Step::Delete(index) => {
+                let path = storage::full_path(pending[index].0);
+                match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        warn!("could not free {path} before downloading: {e}");
+                    }
+                    _ => {}
+                }
+                Ok(())
             }
-            Err(e) => {
-                error!("  failed to download {filename}: {e}");
-                return UpdateResult::Error(format!("download {filename}: {e}"));
+            bundle::Step::Download(index) => {
+                let (filename, info) = pending[index];
+                download_file(&base_url, filename, info)
+                    .map(|()| {
+                        info!("  downloaded {filename} ({} bytes)", info.size);
+                        downloaded += 1;
+                    })
+                    .map_err(|e| format!("download {filename}: {e}"))
             }
+            bundle::Step::Publish(index) => {
+                let filename = pending[index].0;
+                bundle::publish(std::path::Path::new(&storage::full_path(filename)))
+                    .map_err(|e| format!("publish {filename}: {e}"))
+            }
+        };
+        if let Err(e) = result {
+            error!("  {e}");
+            if let Err(e) = bundle::discard_downloads(std::path::Path::new(&root)) {
+                warn!("remove unpublished downloads: {e}");
+            }
+            return UpdateResult::Error(e);
         }
     }
 
+    crate::wait_until_silent();
     // Publish the marker only after every asset passed size/hash verification.
     if let Err(e) = bundle::commit(std::path::Path::new(&root), &new_version) {
         return UpdateResult::Error(format!("commit bundle version: {e}"));
@@ -275,16 +295,22 @@ pub fn check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> Updat
     // partition fills with old releases until no update fits. An interrupted
     // reclaim only leaves dead files for the next update to remove.
     let keep: std::collections::HashSet<&str> = manifest.files.keys().map(String::as_str).collect();
-    match bundle::reclaim_unreferenced(std::path::Path::new(&root), &keep) {
+    crate::wait_until_silent();
+    match bundle::reclaim_unreferenced(
+        std::path::Path::new(&root),
+        &keep,
+        crate::known_presets::FOLDER,
+    ) {
         Ok(0) => {}
         Ok(removed) => info!("removed {removed} file(s) no longer in the bundle"),
         Err(e) => warn!("failed to remove stale bundle files: {e}"),
     }
+    crate::wait_until_silent();
     if let Err(e) = write_nvs_version(nvs, &new_version) {
         warn!("failed to save version to NVS: {e}");
     }
     // Open ezBEQ pages learn of the new catalogue from the levels worker.
-    crate::http_server::refresh_catalogue_meta();
+    crate::http::refresh_catalogue_meta();
 
     UpdateResult::Updated {
         version: new_version,
@@ -301,8 +327,13 @@ pub fn try_check_and_update(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> U
         }
     };
 
-    let result = check_and_update(nvs);
-    UpdateAttempt::Completed(result)
+    UpdateAttempt::Completed(check_and_record(nvs))
+}
+
+fn check_and_record(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) -> UpdateResult {
+    let result = crate::psram::external(|| check_and_update(nvs));
+    LAST_CHECK_FAILED.store(matches!(result, UpdateResult::Error(_)), Ordering::Release);
+    result
 }
 
 /// Return whether an update check is currently running.
@@ -310,14 +341,9 @@ pub fn is_updating() -> bool {
     UPDATE_RUNNING.load(Ordering::Acquire)
 }
 
-/// Kick off a one-shot background refresh if no update is currently running.
-///
-/// Returns true if a new refresh task was started, false if an update was already running
-/// or the thread could not be spawned.
-pub fn trigger_background_refresh(
-    nvs: esp_idf_svc::nvs::EspDefaultNvsPartition,
-    reason: &'static str,
-) -> bool {
+/// Wake the updater for a check now. False if one is running, the last request
+/// is too recent, or there is no updater, as during the WiFi setup.
+pub fn trigger_background_refresh(reason: &'static str) -> bool {
     // Throttle user-triggered refreshes. Each attempt costs a TLS handshake
     // and — when the manifest 404s — only learns that it still 404s.
     let now = uptime_secs();
@@ -325,32 +351,21 @@ pub fn trigger_background_refresh(
     if last != 0 && now.saturating_sub(last) < TRIGGER_COOLDOWN_SECS {
         return false;
     }
-
-    let guard = match UpdateRunGuard::acquire() {
-        Some(guard) => guard,
-        None => return false,
-    };
-
-    match std::thread::Builder::new()
-        .name("beq_refresh".into())
-        .stack_size(UPDATER_THREAD_STACK_BYTES)
-        .spawn(move || {
-            info!("starting background catalogue refresh: {reason}");
-            let _guard = guard;
-            log_update_result(check_and_update(&nvs));
-        }) {
-        Ok(_) => {
-            // Only mark the cooldown consumed once the refresh thread actually
-            // started — otherwise spawn failures would block the next attempt
-            // for 5 minutes even though no refresh ran.
-            LAST_TRIGGER_SECS.store(now, Ordering::Release);
-            true
-        }
-        Err(e) => {
-            warn!("failed to spawn background catalogue refresh: {e}");
-            false
-        }
+    if is_updating() || !UPDATER_STARTED.load(Ordering::Acquire) {
+        return false;
     }
+    LAST_TRIGGER_SECS.store(now, Ordering::Release);
+    *REQUESTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+    WAKE.notify_one();
+    true
+}
+
+fn wait_for_request(timeout: Duration) -> Option<&'static str> {
+    let requested = REQUESTED.lock().unwrap_or_else(|e| e.into_inner());
+    WAKE.wait_timeout_while(requested, timeout, |requested| requested.is_none())
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .take()
 }
 
 /// Start the background updater thread.
@@ -362,27 +377,47 @@ pub fn start_background_updater(
         .stack_size(UPDATER_THREAD_STACK_BYTES)
         .spawn(move || {
             // Wait for WiFi to stabilize before hitting the network.
-            std::thread::sleep(INITIAL_CHECK_DELAY);
-
+            let mut requested = wait_for_request(INITIAL_CHECK_DELAY);
+            let mut retry_delay = FIRST_RETRY_DELAY;
             loop {
-                run_scheduled_check(&nvs);
-                std::thread::sleep(PERIODIC_CHECK_INTERVAL);
+                if let Some(reason) = requested.take() {
+                    info!("checking for a new bundle: {reason}");
+                }
+                run_check(&nvs);
+                let checked = Instant::now();
+                loop {
+                    requested = wait_for_request(SCHEDULE_POLL);
+                    if requested.is_some() {
+                        break;
+                    }
+                    let failed = LAST_CHECK_FAILED.load(Ordering::Acquire);
+                    if !failed {
+                        retry_delay = FIRST_RETRY_DELAY;
+                    }
+                    let due = if failed {
+                        retry_delay
+                    } else {
+                        PERIODIC_CHECK_INTERVAL
+                    };
+                    if checked.elapsed() >= due {
+                        if failed {
+                            retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+                        }
+                        break;
+                    }
+                }
             }
         })
-        .map(|_| ())
+        .map(|_| UPDATER_STARTED.store(true, Ordering::Release))
 }
 
-fn run_scheduled_check(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) {
+fn run_check(nvs: &esp_idf_svc::nvs::EspDefaultNvsPartition) {
     match try_check_and_update(nvs) {
         UpdateAttempt::Busy => {
-            info!("scheduled catalogue check skipped: another update is already running");
+            info!("catalogue check skipped: another update is already running");
         }
         UpdateAttempt::Completed(result) => log_update_result(result),
     }
-}
-
-fn should_keep_installed_data(installed: Option<&str>, has_catalogue_data: bool) -> bool {
-    installed.is_some() && has_catalogue_data
 }
 
 fn log_update_result(result: UpdateResult) {
@@ -403,7 +438,7 @@ fn log_update_result(result: UpdateResult) {
 /// Fetch and parse the manifest.json.
 fn fetch_manifest(base_url: &str) -> Result<Manifest, Box<dyn std::error::Error>> {
     let url = format!("{base_url}/manifest.json");
-    let body = fetch_to_memory(&url, 8192)?;
+    let body = fetch_to_memory(&url, MAX_MANIFEST_BYTES)?;
     let manifest: Manifest = serde_json::from_slice(&body)?;
     Ok(manifest)
 }
@@ -419,8 +454,8 @@ fn fetch_remote_version(base_url: &str) -> Result<String, Box<dyn std::error::Er
     Ok(trimmed.to_string())
 }
 
-/// Download a file from the catalogue server directly to LittleFS in chunks.
-/// Verifies SHA-256 integrity after download; deletes corrupted files.
+/// Download a file from the catalogue server to LittleFS in pieces, as `<name>.part` for
+/// `bundle::publish`. Verifies size and SHA-256.
 fn download_file(
     base_url: &str,
     filename: &str,
@@ -444,23 +479,29 @@ fn download_file(
             return Err(format!("HTTP {status} for {url}").into());
         }
 
-        // Stream to a temporary file in chunks, computing SHA-256 on the fly.
+        crate::wait_until_silent();
         let mut file = std::fs::File::create(&temp_path)?;
-        let mut buf = [0u8; DOWNLOAD_CHUNK];
+        let mut piece = Vec::new();
+        piece.try_reserve_exact(DOWNLOAD_PIECE)?;
         let mut total = 0u64;
         let mut hasher = Sha256::new();
 
         loop {
-            let n = conn.read(&mut buf)?;
-            if n == 0 {
+            read_piece(&mut conn, &mut piece)?;
+            if piece.is_empty() {
                 break;
             }
-            total += n as u64;
+            total += piece.len() as u64;
             if total > info.size {
                 return Err(format!("download exceeds manifest size for {filename}").into());
             }
-            std::io::Write::write_all(&mut file, &buf[..n])?;
-            hasher.update(&buf[..n]);
+            std::thread::sleep(BEFORE_WRITING);
+            for chunk in piece.chunks(DOWNLOAD_CHUNK) {
+                crate::wait_until_silent();
+                std::io::Write::write_all(&mut file, chunk)?;
+                hasher.update(chunk);
+                std::thread::sleep(BETWEEN_WRITES);
+            }
         }
 
         if total != info.size {
@@ -480,16 +521,31 @@ fn download_file(
             .into());
         }
 
+        crate::wait_until_silent();
         file.sync_all()?;
         Ok(())
     })();
 
-    if let Err(err) = result {
+    if result.is_err() {
         let _ = std::fs::remove_file(&temp_path);
-        return Err(err);
     }
+    result
+}
 
-    std::fs::rename(&temp_path, &path)?;
+/// The next `DOWNLOAD_PIECE` bytes, fewer at the end.
+fn read_piece(
+    conn: &mut EspHttpConnection,
+    piece: &mut Vec<u8>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut buf = [0u8; DOWNLOAD_CHUNK];
+    piece.clear();
+    while piece.len() < DOWNLOAD_PIECE {
+        let free = (DOWNLOAD_PIECE - piece.len()).min(buf.len());
+        match conn.read(&mut buf[..free])? {
+            0 => break,
+            count => piece.extend_from_slice(&buf[..count]),
+        }
+    }
     Ok(())
 }
 
@@ -506,10 +562,17 @@ fn installed_file_matches(path: &str, info: &FileInfo) -> bool {
     };
     let mut hasher = Sha256::new();
     let mut buf = [0u8; DOWNLOAD_CHUNK];
+    let mut hashed = 0;
     loop {
         match std::io::Read::read(&mut file, &mut buf) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                hashed += n;
+                if hashed % PAUSE_EVERY_BYTES == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             Err(_) => return false,
         }
     }
@@ -525,6 +588,7 @@ fn fetch_to_memory(url: &str, max_size: usize) -> Result<Vec<u8>, Box<dyn std::e
     if status != 200 {
         return Err(format!("HTTP {status} for {url}").into());
     }
+    set_clock(conn.header("Date"));
 
     let mut body = Vec::with_capacity(max_size.min(4096));
     let mut buf = [0u8; 1024];
@@ -540,6 +604,31 @@ fn fetch_to_memory(url: &str, max_size: usize) -> Result<Vec<u8>, Box<dyn std::e
     }
 
     Ok(body)
+}
+
+extern "C" {
+    fn strptime(
+        text: *const core::ffi::c_char,
+        format: *const core::ffi::c_char,
+        time: *mut sys::tm,
+    ) -> *const core::ffi::c_char;
+}
+
+fn set_clock(date: Option<&str>) {
+    let Some(date) = date.and_then(|date| std::ffi::CString::new(date).ok()) else {
+        return;
+    };
+    let mut time = sys::tm::default();
+    unsafe {
+        if strptime(date.as_ptr(), c"%a, %d %b %Y %H:%M:%S".as_ptr(), &mut time).is_null() {
+            return;
+        }
+        let now = sys::timeval {
+            tv_sec: sys::mktime(&mut time),
+            tv_usec: 0,
+        };
+        sys::settimeofday(&now, core::ptr::null());
+    }
 }
 
 /// Create an HTTP connection with TLS cert bundle for HTTPS.
@@ -673,13 +762,6 @@ mod tests {
         };
 
         assert_eq!(manifest.combined_version(), "2026.04.13");
-    }
-
-    #[test]
-    fn keep_installed_data_requires_version_and_catalogue() {
-        assert!(should_keep_installed_data(Some("2026.04.13"), true));
-        assert!(!should_keep_installed_data(Some("2026.04.13"), false));
-        assert!(!should_keep_installed_data(None, true));
     }
 
     #[test]

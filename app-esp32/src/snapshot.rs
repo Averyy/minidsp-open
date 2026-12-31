@@ -1,372 +1,319 @@
-use crate::device::{CachedPeqShadow, DeviceState, PresetShadowState};
+use crate::device::{unfinished, DeviceState};
+use crate::http::{usb_status, DEVICE_BUSY, OPERATION_WAIT};
+use crate::preset_watch::PresetWatch;
+use crate::restores::{self, Restore};
+use crate::service_input::parse_json;
 use crate::usb_hid::UsbHidError;
-use log::info;
-use minidsp_protocol::commands;
-use minidsp_protocol::default_preset::{default_preset_image_for_dsp, DefaultPresetImage};
-use minidsp_protocol::device::dsp::{Compressor, FirFilter};
-use minidsp_protocol::device::DeviceProfile;
-use minidsp_protocol::status::DeviceConfig;
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
+use log::{info, warn};
+use minidsp_protocol::commands::{self, COPIED_PRESET, READ_WORDS_MAX};
+use minidsp_protocol::device::dsp::FirFilter;
+use minidsp_protocol::reading;
+use minidsp_protocol::settings::volume_to_raw;
+use minidsp_protocol::snapshot::{
+    restore_plan, restored_shadow, restored_token, snapshot_addresses, validate, DeviceSnapshot,
+    MasterSettings, PresetShadowState, PresetSnapshot, PresetSource, RestoreOp, SnapshotDevice,
+    SnapshotError, SnapshotMasterState, SnapshotTool, SnapshotTransport, TargetDevice,
+};
+use std::sync::Arc;
+use std::time::Duration;
 
-#[path = "snapshot_validation.rs"]
-mod validation;
+pub const MAX_BODY: usize = 512 * 1024;
 
-const SNAPSHOT_FORMAT_VERSION: u32 = 1;
-const RECOVERY_MODIFICATION_TOKEN: [u8; 4] = [0xFE, 0xEF, 0x8F, 0xCF];
+// Bus reset to protocol-ready takes about 22 s on a 2x4 HD.
+pub const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSnapshot {
-    pub format_version: u32,
-    pub captured_at: String,
-    pub tool: SnapshotTool,
-    pub device: SnapshotDevice,
-    pub transport: SnapshotTransport,
-    pub master: SnapshotMasterState,
-    pub presets: Vec<PresetSnapshot>,
-    pub completeness: SnapshotCompleteness,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
+const CAPTURE_ATTEMPTS: usize = 2;
+
+pub struct Reply {
+    pub status: u16,
+    pub body: String,
 }
 
-impl DeviceSnapshot {
-    pub fn is_strict_complete(&self) -> bool {
-        self.completeness.strict
-    }
+struct Interrupted {
+    next: usize,
+    error: UsbHidError,
+    /// This run has written nothing of its own yet.
+    is_refused: bool,
+}
 
-    pub fn preset_by_slot(&self, slot: u8) -> Option<&PresetSnapshot> {
-        self.presets.iter().find(|preset| preset.slot == slot)
-    }
-
-    pub fn semantically_matches(&self, other: &Self) -> Result<(), Vec<String>> {
-        let mut mismatches = Vec::new();
-
-        if self.device.serial != other.device.serial {
-            mismatches.push(format!(
-                "serial mismatch: expected {}, got {}",
-                self.device.serial, other.device.serial
-            ));
-        }
-        if self.device.hw_id != other.device.hw_id {
-            mismatches.push(format!(
-                "hw_id mismatch: expected {}, got {}",
-                self.device.hw_id, other.device.hw_id
-            ));
-        }
-        if self.device.dsp_version != other.device.dsp_version {
-            mismatches.push(format!(
-                "dsp_version mismatch: expected {}, got {}",
-                self.device.dsp_version, other.device.dsp_version
-            ));
-        }
-        if self.master.active_preset != other.master.active_preset {
-            mismatches.push(format!(
-                "active preset mismatch: expected {}, got {}",
-                self.master.active_preset, other.master.active_preset
-            ));
-        }
-        if self.master.source != other.master.source {
-            mismatches.push(format!(
-                "source mismatch: expected {}, got {}",
-                self.master.source, other.master.source
-            ));
-        }
-        if !approx_equal(self.master.volume, other.master.volume, 0.001) {
-            mismatches.push(format!(
-                "volume mismatch: expected {:.6}, got {:.6}",
-                self.master.volume, other.master.volume
-            ));
-        }
-        if self.master.mute != other.master.mute {
-            mismatches.push(format!(
-                "mute mismatch: expected {}, got {}",
-                self.master.mute, other.master.mute
-            ));
-        }
-        if self.master.dirac != other.master.dirac {
-            mismatches.push(format!(
-                "dirac mismatch: expected {:?}, got {:?}",
-                self.master.dirac, other.master.dirac
-            ));
-        }
-
-        for expected in &self.presets {
-            let Some(actual) = other.preset_by_slot(expected.slot) else {
-                mismatches.push(format!("missing preset {}", expected.slot));
-                continue;
-            };
-            if expected.token != actual.token {
-                mismatches.push(format!(
-                    "preset {} token mismatch: expected {:?}, got {:?}",
-                    expected.slot, expected.token, actual.token
-                ));
-            }
-            if expected.shadow != actual.shadow {
-                mismatches.push(format!("preset {} shadow mismatch", expected.slot));
-            }
-            if expected.fir_blocks.len() != actual.fir_blocks.len() {
-                mismatches.push(format!(
-                    "preset {} fir block count mismatch: expected {}, got {}",
-                    expected.slot,
-                    expected.fir_blocks.len(),
-                    actual.fir_blocks.len()
-                ));
-            }
-            for expected_block in &expected.fir_blocks {
-                let Some(actual_block) = actual
-                    .fir_blocks
-                    .iter()
-                    .find(|block| block.data_start == expected_block.data_start)
-                else {
-                    mismatches.push(format!(
-                        "preset {} missing FIR block at addr {}",
-                        expected.slot, expected_block.data_start
-                    ));
-                    continue;
-                };
-                if expected_block.coefficients.len() != actual_block.coefficients.len() {
-                    mismatches.push(format!(
-                        "preset {} FIR block {} length mismatch: expected {}, got {}",
-                        expected.slot,
-                        expected_block.data_start,
-                        expected_block.coefficients.len(),
-                        actual_block.coefficients.len()
-                    ));
-                    continue;
-                }
-                if expected_block
-                    .coefficients
-                    .iter()
-                    .zip(&actual_block.coefficients)
-                    .any(|(left, right)| !approx_equal(*left, *right, 1e-6))
-                {
-                    mismatches.push(format!(
-                        "preset {} FIR block {} coefficients mismatch",
-                        expected.slot, expected_block.data_start
-                    ));
-                }
-            }
-        }
-
-        if mismatches.is_empty() {
-            Ok(())
-        } else {
-            Err(mismatches)
-        }
+pub fn export(dev: &DeviceState) -> Reply {
+    match dev.capture_device_snapshot() {
+        Ok(snapshot) => strictness_reply(&snapshot),
+        Err(error) => device_failure("snapshot export failed", &error),
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotTool {
-    pub name: String,
-    pub version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub git_commit: Option<String>,
+pub fn learn(dev: &DeviceState) -> Reply {
+    match dev.learn_device_snapshot() {
+        Ok(snapshot) => strictness_reply(&snapshot),
+        Err(error) => device_failure("snapshot learn failed", &error),
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotDevice {
-    pub serial: u32,
-    pub hw_id: u8,
-    pub dsp_version: u8,
-    pub fw_major: u8,
-    pub fw_minor: u8,
-    pub product_name: String,
-    pub preset_count: u8,
+pub fn restore(
+    dev: Arc<DeviceState>,
+    wait_for_device: impl FnOnce(Arc<DeviceState>) -> Result<Arc<DeviceState>, String>,
+    body: &[u8],
+) -> Reply {
+    let Ok(mut snapshot) = parse_json::<DeviceSnapshot>(body) else {
+        return error_reply(400, "invalid snapshot JSON");
+    };
+    snapshot.master.volume = crate::settings::SETTINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clamp_db(snapshot.master.volume);
+    let checked = dev.validate_restore(&snapshot);
+    let master = match checked.and_then(|()| MasterSettings::of(dev.profile(), &snapshot.master)) {
+        Ok(master) => master,
+        Err(error) => {
+            let message = format!("snapshot restore failed: {error}");
+            return error_reply(snapshot_status(&error), &message);
+        }
+    };
+    let mut presets = snapshot.presets;
+    presets.sort_unstable_by_key(|preset| preset.slot);
+    let written =
+        restore_surviving_stall(dev, wait_for_device, &presets, &master, "snapshot restore");
+    let dev = match written {
+        Ok(dev) => dev,
+        Err(stopped) => return stopped,
+    };
+    match dev.capture_device_snapshot() {
+        Ok(verified) => snapshot_reply(200, &verified),
+        Err(error) => error_reply(
+            500,
+            &format!("the snapshot is restored, but it could not be exported to compare: {error}"),
+        ),
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotTransport {
-    pub kind: String,
-    pub target: String,
+/// Copy the active preset to all others. The MiniDSP itself can only copy its first
+/// one, which takes 23 s; where presets can be read, writing the settings that differ
+/// is faster.
+pub fn copy_active_preset(
+    dev: Arc<DeviceState>,
+    wait_for_device: impl FnOnce(Arc<DeviceState>) -> Result<Arc<DeviceState>, String>,
+) -> Result<(), Reply> {
+    let refused = |error| device_failure("preset copy failed", &error);
+    let backup = {
+        let guard = dev.begin_operation_with_wait(OPERATION_WAIT);
+        let _guard = guard.ok_or_else(|| refused(busy()))?;
+        let active = dev.get_master_status().map_err(refused)?.preset;
+        dev.refuse_to_load(active).map_err(refused)?;
+        if active == COPIED_PRESET && !dev.reads_stored_presets().map_err(refused)? {
+            return dev.copy_first_preset().map_err(refused);
+        }
+        dev.refuse_while_measuring(|_| true).map_err(refused)?;
+        let others: Vec<u8> = (0..dev.profile().presets)
+            .filter(|&slot| slot != active)
+            .collect();
+        dev.prepare_presets(&others).map_err(refused)?;
+        dev.capture_device_snapshot_locked().map_err(refused)?
+    };
+    let (copies, master) = backup
+        .copies_of_active_preset()
+        .map_err(|error| error_reply(snapshot_status(&error), &error.to_string()))?;
+    let dev = restore_surviving_stall(dev, wait_for_device, &copies, &master, "preset copy")?;
+    for copy in &copies {
+        dev.note_replaced(copy.slot, Some(master.preset));
+    }
+    Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotMasterState {
-    pub active_preset: u8,
-    pub source: String,
-    pub volume: f32,
-    pub mute: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dirac: Option<bool>,
+fn restore_surviving_stall(
+    mut dev: Arc<DeviceState>,
+    wait_for_device: impl FnOnce(Arc<DeviceState>) -> Result<Arc<DeviceState>, String>,
+    presets: &[PresetSnapshot],
+    master: &MasterSettings,
+    what: &str,
+) -> Result<Arc<DeviceState>, Reply> {
+    let serial = dev.serial();
+    let keep_muted = || {
+        restores::on_reattach(
+            serial,
+            Restore {
+                mute: Some(true),
+                ..Default::default()
+            },
+        )
+    };
+    let mut wait_for_device = Some(wait_for_device);
+    let mut start = 0;
+    loop {
+        let stopped = match dev.write_presets_from(presets, master, start) {
+            Ok(()) => return Ok(dev),
+            Err(stopped) => stopped,
+        };
+        let lost = matches!(
+            stopped.error,
+            UsbHidError::Timeout | UsbHidError::Disconnected
+        );
+        let is_first_run = wait_for_device.is_some();
+        if stopped.is_refused && is_first_run && !lost {
+            return Err(device_failure(&format!("{what} failed"), &stopped.error));
+        }
+        let failed = |reason: &dyn std::fmt::Display| {
+            let message = format!("{what} failed, the device stays muted: {reason}");
+            error_reply(500, &message)
+        };
+        let Some(wait) = wait_for_device.take().filter(|_| lost) else {
+            if dev.set_mute(true).is_err() {
+                keep_muted();
+            }
+            return Err(failed(&stopped.error));
+        };
+        warn!(
+            "{what} stopped after {} of {} presets ({}); resuming when the MiniDSP answers",
+            stopped.next,
+            presets.len(),
+            stopped.error
+        );
+        if dev.assert_connection_current().is_err() {
+            dev = wait(dev).map_err(|error| {
+                keep_muted();
+                failed(&error)
+            })?;
+        }
+        if dev.serial() != serial {
+            keep_muted();
+            return Err(failed(&"another MiniDSP is connected now"));
+        }
+        start = stopped.next;
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PresetSnapshot {
-    pub slot: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-    pub complete: bool,
-    pub provenance: Vec<SnapshotProvenance>,
-    pub completeness: SnapshotCompleteness,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shadow: Option<PresetShadowState>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fir_blocks: Vec<SnapshotFirBlock>,
+fn snapshot_reply(status: u16, snapshot: &DeviceSnapshot) -> Reply {
+    match serde_json::to_string(snapshot) {
+        Ok(body) => Reply { status, body },
+        Err(error) => error_reply(500, &format!("snapshot encoding failed: {error}")),
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotFirBlock {
-    pub data_start: u16,
-    pub coefficients: Vec<f32>,
+fn strictness_reply(snapshot: &DeviceSnapshot) -> Reply {
+    let status = if snapshot.is_strict_complete() {
+        200
+    } else {
+        409
+    };
+    snapshot_reply(status, snapshot)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SnapshotProvenance {
-    ControllerShadow,
-    LiveDeviceConfig,
-    TokenMatchedOfficialXml,
-    DefaultPresetImage,
+fn error_reply(status: u16, message: &str) -> Reply {
+    Reply {
+        status,
+        body: serde_json::json!({ "error": message }).to_string(),
+    }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotCompleteness {
-    pub strict: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub issues: Vec<String>,
+fn device_failure(context: &str, error: &UsbHidError) -> Reply {
+    match error {
+        UsbHidError::Protocol(message) if message == DEVICE_BUSY => error_reply(409, DEVICE_BUSY),
+        UsbHidError::Conflict(message) => error_reply(409, message),
+        _ => error_reply(usb_status(error), &format!("{context}: {error}")),
+    }
 }
 
-#[derive(Debug, Clone, Default)]
-struct PresetSource {
-    shadow: Option<PresetShadowState>,
-    fir_blocks: Vec<SnapshotFirBlock>,
-    provenance: Vec<SnapshotProvenance>,
-    issues: Vec<String>,
+fn snapshot_status(error: &SnapshotError) -> u16 {
+    match error {
+        SnapshotError::Incomplete | SnapshotError::UnknownPreset(_) => 409,
+        SnapshotError::Invalid(_) => 400,
+    }
+}
+
+fn busy() -> UsbHidError {
+    UsbHidError::Protocol(DEVICE_BUSY.into())
+}
+
+fn protocol_error(error: SnapshotError) -> UsbHidError {
+    UsbHidError::Protocol(error.to_string())
 }
 
 impl DeviceState {
     pub fn capture_device_snapshot(&self) -> Result<DeviceSnapshot, UsbHidError> {
         let _guard = self
-            .try_begin_operation()
-            .ok_or_else(|| UsbHidError::Protocol("device busy".into()))?;
+            .begin_operation_with_wait(OPERATION_WAIT)
+            .ok_or_else(busy)?;
+        self.refuse_while_measuring(|_| true)?;
         self.capture_device_snapshot_locked()
     }
 
     pub fn learn_device_snapshot(&self) -> Result<DeviceSnapshot, UsbHidError> {
         let _guard = self
-            .try_begin_operation()
-            .ok_or_else(|| UsbHidError::Protocol("device busy".into()))?;
+            .begin_operation_with_wait(OPERATION_WAIT)
+            .ok_or_else(busy)?;
+        self.refuse_while_measuring(|_| true)?;
+        if self.reads_stored_presets()? {
+            return self.capture_device_snapshot_locked();
+        }
+        for slot in 0..self.profile().presets {
+            self.refuse_to_load(slot)?;
+        }
         self.learn_device_snapshot_locked()
     }
 
-    /// Restore `snapshot`, treating presets before `start` (in slot order) as
-    /// already written by an earlier connection. On failure, reports where it
-    /// stopped so a caller can continue on a replacement connection.
-    pub fn restore_device_snapshot_from(
-        &self,
-        snapshot: &DeviceSnapshot,
-        start: usize,
-    ) -> Result<(), RestoreInterrupted> {
-        let _guard = self.try_begin_operation().ok_or(RestoreInterrupted {
-            next: start,
-            error: UsbHidError::Protocol("device busy".into()),
-        })?;
-        self.restore_device_snapshot_locked(snapshot, start)
+    fn validate_restore(&self, snapshot: &DeviceSnapshot) -> Result<(), SnapshotError> {
+        let target = TargetDevice {
+            serial: self.serial(),
+            hw_id: self.hw_id().hw_id,
+            dsp_version: self.dsp_version(),
+        };
+        validate(self.profile(), &target, snapshot)
     }
 
     fn capture_device_snapshot_locked(&self) -> Result<DeviceSnapshot, UsbHidError> {
-        let active_config = self.read_device_config()?;
-        let master = self.get_master_status()?;
+        for _ in 0..CAPTURE_ATTEMPTS {
+            let before = self.snapshot_token()?;
+            let snapshot = self.capture_once()?;
+            if self.snapshot_token()? == before {
+                return Ok(snapshot);
+            }
+        }
+        Err(UsbHidError::Conflict(
+            "the device changed preset or reconnected while the snapshot was read; try again"
+                .into(),
+        ))
+    }
+
+    fn capture_once(&self) -> Result<DeviceSnapshot, UsbHidError> {
+        let config = self.read_device(reading::preset_settings)?.0;
         let profile = self.profile();
-        let token_map = self.read_modification_tokens()?;
-        let shadows = self.export_shadow_snapshots();
-        let trusted = self.trusted_snapshot_slots();
-        let invalidated = self.invalidated_snapshot_slots();
-        let default_image = default_preset_image_for_dsp(self.dsp_version());
+        let tokens = self.read_modification_tokens()?;
 
-        let mut presets = Vec::with_capacity(profile.presets as usize);
-        let mut issues = Vec::new();
-        // Presets below use their own trusted sources; master state is taken
-        // from this live config and must not silently inherit Dirac defaults.
-        match &active_config.readback {
-            Some(readback) => issues.extend(
-                readback
-                    .issues()
-                    .into_iter()
-                    .filter(|issue| issue.starts_with("config master_status.")),
-            ),
-            None => issues.push("live master config readback provenance is unavailable".into()),
-        }
-        let mut notes = vec![
-            "ESP32 snapshot export is controller-shadow-backed and will refuse strict export for presets the board has not learned truthfully.".to_string(),
-        ];
+        let master_issues = match &config.readback {
+            Some(readback) => readback
+                .issues()
+                .into_iter()
+                .filter(|issue| issue.starts_with("config master_status."))
+                .collect(),
+            None => vec!["live master config readback provenance is unavailable".into()],
+        };
 
-        if !trusted.is_empty() {
-            notes.push(
-                "Trusted preset snapshots came from prior snapshot import/restore, explicit snapshot learning, or device-default rebuilds on this board.".to_string(),
-            );
-        }
-        info!("snapshot export trusted presets: {:?}", trusted);
-
+        let mut presets = Vec::new();
         for slot in 0..profile.presets {
-            let token = token_map.get(&slot).copied();
-            let source = if trusted.contains(&slot) {
-                match shadows.get(&slot) {
-                    Some(shadow) => build_shadow_preset_source(profile, shadow),
-                    None => PresetSource {
-                        issues: vec![format!(
-                            "preset {slot} is marked trusted but no controller shadow is cached"
-                        )],
-                        ..PresetSource::default()
-                    },
-                }
-            } else if token == Some(RECOVERY_MODIFICATION_TOKEN) && !invalidated.contains(&slot) {
-                build_default_preset_source(profile, default_image)
-            } else {
-                PresetSource {
-                    issues: vec![
-                        "no trusted controller snapshot for this preset on the ESP32 target"
-                            .to_string(),
-                    ],
-                    ..PresetSource::default()
-                }
-            };
-
-            let mut preset_issues = Vec::new();
-            if token.is_none() {
-                preset_issues.push("missing modification token".to_string());
+            let source = self.preset_source(slot)?;
+            presets.push(source.into_preset(slot, tokens.get(&slot).copied()));
+        }
+        let mut notes = Vec::new();
+        if self.reads_stored_presets()? {
+            notes.push("The presets were read from the device's own memory.".to_string());
+        } else {
+            notes.push("ESP32 snapshot export is controller-shadow-backed and will refuse strict export for presets the board has not learned truthfully.".to_string());
+            if (0..profile.presets).any(|slot| self.is_trusted(slot)) {
+                notes.push(
+                    "Trusted preset snapshots came from prior snapshot import/restore, explicit snapshot learning, or device-default rebuilds on this board.".to_string(),
+                );
             }
-            preset_issues.extend(source.issues);
-            let strict = preset_issues.is_empty();
-            for issue in &preset_issues {
-                issues.push(format!("preset {}: {issue}", slot));
-            }
-
-            presets.push(PresetSnapshot {
-                slot,
-                token: token.map(hex_token),
-                complete: strict,
-                provenance: source.provenance,
-                completeness: SnapshotCompleteness {
-                    strict,
-                    issues: preset_issues,
-                },
-                shadow: source.shadow.map(snapshot_shadow_payload),
-                fir_blocks: source.fir_blocks,
-            });
         }
 
+        let master = self.get_master_status()?;
         self.assert_connection_current()?;
-        Ok(DeviceSnapshot {
-            format_version: SNAPSHOT_FORMAT_VERSION,
-            captured_at: snapshot_timestamp(),
-            tool: SnapshotTool {
+        Ok(DeviceSnapshot::assemble(
+            SnapshotTool {
                 name: "minidsp-open".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 git_commit: option_env!("MINIDSP_OPEN_GIT_COMMIT").map(str::to_string),
             },
-            device: SnapshotDevice {
+            SnapshotDevice {
                 serial: self.serial(),
                 hw_id: self.hw_id().hw_id,
                 dsp_version: self.dsp_version(),
@@ -375,839 +322,310 @@ impl DeviceState {
                 product_name: self.product_name().to_string(),
                 preset_count: profile.presets,
             },
-            transport: SnapshotTransport {
+            SnapshotTransport {
                 kind: "bridge".to_string(),
                 target: "esp32://self".to_string(),
             },
-            master: SnapshotMasterState {
+            SnapshotMasterState {
                 active_preset: master.preset,
-                source: active_config.master_status.source,
-                volume: active_config.master_status.volume,
-                mute: active_config.master_status.mute,
-                dirac: active_config.master_status.dirac,
+                source: config.master_status.source,
+                volume: config.master_status.volume,
+                mute: config.master_status.mute,
+                dirac: config.master_status.dirac,
             },
             presets,
-            completeness: SnapshotCompleteness {
-                strict: issues.is_empty(),
-                issues,
-            },
+            master_issues,
             notes,
+        ))
+    }
+
+    fn preset_source(&self, slot: u8) -> Result<PresetSource, UsbHidError> {
+        let is_in_pieces = unfinished().is_in_pieces(slot);
+        if is_in_pieces {
+            return Ok(PresetSource::unavailable(
+                "a program hasn't finished writing this preset",
+            ));
+        }
+        if let Some(contents) = self.read_stored_preset(slot, true)? {
+            return Ok(PresetSource::from_live(
+                self.profile(),
+                contents,
+                Vec::new(),
+            ));
+        }
+        let known = self.is_trusted(slot).then(|| self.preset_contents(slot));
+        Ok(match known.flatten() {
+            Some(contents) => PresetSource::from_shadow(self.profile(), &contents),
+            None => PresetSource::unavailable(
+                "no trusted controller snapshot for this preset on the ESP32 target",
+            ),
         })
+    }
+
+    /// `shadow` with the coefficients of its FIR filters, read from the device.
+    fn with_live_firs(
+        &self,
+        mut shadow: PresetShadowState,
+    ) -> Result<PresetShadowState, UsbHidError> {
+        for fir in snapshot_addresses(self.profile()).fir {
+            if let Some(coefficients) = self.read_live_fir(&shadow, fir)? {
+                shadow.fir_blocks.insert(fir.data_start, coefficients);
+            }
+        }
+        Ok(shadow)
+    }
+
+    fn read_live_fir(
+        &self,
+        shadow: &PresetShadowState,
+        fir: FirFilter,
+    ) -> Result<Option<Vec<f32>>, UsbHidError> {
+        let taps = shadow.selector.get(&fir.taps_count).copied().unwrap_or(0);
+        if taps == 0 || taps > fir.max_taps {
+            return Ok(None);
+        }
+        let taps = usize::from(taps);
+        let mut coefficients = Vec::with_capacity(taps);
+        while coefficients.len() < taps {
+            let addr = fir.data_start + coefficients.len() as u16;
+            let chunk = (taps - coefficients.len()).min(usize::from(READ_WORDS_MAX));
+            let values = self.read_floats(addr, chunk as u8)?;
+            if values.len() != chunk {
+                return Err(UsbHidError::Protocol(format!(
+                    "short FIR read at data_start {addr}: expected {chunk} floats, got {}",
+                    values.len()
+                )));
+            }
+            coefficients.extend(values);
+        }
+        Ok(Some(coefficients))
     }
 
     fn learn_device_snapshot_locked(&self) -> Result<DeviceSnapshot, UsbHidError> {
         let original_preset = self.get_master_status()?.preset;
         let profile = self.profile();
-        let token_map = self.read_modification_tokens()?;
+        let tokens = self.read_modification_tokens()?;
 
         let learn_result = (|| -> Result<(), UsbHidError> {
             for slot in 0..profile.presets {
-                self.set_config_with_verify(slot, commands::PRESET_CHANGE_WITHOUT_RESET)?;
-                let (shadow, source) = capture_live_preset_source(self)?;
-                let trust_live = token_map.contains_key(&slot)
-                    && !profile.has_unreliable_selector_readback
-                    && source.issues.is_empty();
+                self.set_config_with_verify(slot, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)?;
+                let mut watch = self.watch_preset(Some(slot))?;
+                watch.wrote = false;
+                let (config, contents) = self.read_device(reading::preset_settings)?;
+                let shadow = self.with_live_firs(contents)?;
+                watch.unbroken()?;
+                watch.confirm()?;
+                let issues = config.readback.unwrap_or_default().issues();
+                let source = PresetSource::from_live(profile, shadow.clone(), issues);
+                let trust_live = tokens.contains_key(&slot) && source.issues.is_empty();
                 info!(
-                    "snapshot learn slot {} trust_live={} issues={:?}",
-                    slot, trust_live, source.issues
+                    "snapshot learn slot {slot} trust_live={trust_live} issues={:?}",
+                    source.issues
                 );
-                // An incomplete capture is kept as an untrusted copy: it must not
-                // replace a trusted one, but the default-image path still applies.
-                self.store_preset_shadow_snapshot(slot, shadow);
                 if trust_live {
+                    self.store_preset_shadow_snapshot(slot, shadow);
                     self.mark_snapshot_trusted(slot);
-                } else {
-                    self.untrust_snapshot(slot);
+                } else if !self.is_trusted(slot) {
+                    self.store_preset_shadow_snapshot(slot, shadow);
                 }
             }
             Ok(())
         })();
 
-        info!(
-            "snapshot learn trusted presets after sweep: {:?}",
-            self.trusted_snapshot_slots()
-        );
-
-        let restore_result =
-            self.set_config_with_verify(original_preset, commands::PRESET_CHANGE_WITHOUT_RESET);
-
-        match (learn_result, restore_result) {
-            (Err(err), _) => Err(err),
-            (Ok(()), Err(err)) => Err(err),
-            (Ok(()), Ok(())) => self.capture_device_snapshot_locked(),
-        }
+        let restore_result = self.set_preset(original_preset);
+        learn_result?;
+        restore_result?;
+        self.capture_device_snapshot_locked()
     }
 
-    fn restore_device_snapshot_locked(
+    /// Write `presets` from the one at `start` on, then `master`, muted throughout.
+    /// An earlier connection wrote those before, and the MiniDSP acknowledged every
+    /// write until it stopped answering; this one only records them.
+    fn write_presets_from(
         &self,
-        snapshot: &DeviceSnapshot,
+        presets: &[PresetSnapshot],
+        master: &MasterSettings,
         start: usize,
-    ) -> Result<(), RestoreInterrupted> {
-        let stopped = |next, error| RestoreInterrupted { next, error };
-        validate_snapshot_target(self, snapshot).map_err(|e| stopped(start, e))?;
-        validation::validate_snapshot_payload(self.profile(), snapshot)
-            .map_err(|e| stopped(start, UsbHidError::Protocol(e)))?;
-
-        let mut presets = snapshot.presets.clone();
-        presets.sort_by_key(|preset| preset.slot);
-        // An earlier connection wrote these, and the MiniDSP acknowledged
-        // every write before it stopped answering; this one only records them.
+    ) -> Result<(), Interrupted> {
+        let refused = |error| Interrupted {
+            next: start,
+            error,
+            is_refused: true,
+        };
+        let stopped = |next| {
+            move |error| Interrupted {
+                next,
+                error,
+                is_refused: false,
+            }
+        };
+        let guard = self.begin_operation_with_wait(OPERATION_WAIT);
+        let _guard = guard.ok_or_else(busy).map_err(refused)?;
+        self.refuse_while_program_sends().map_err(refused)?;
+        let slots: Vec<u8> = presets.iter().map(|preset| preset.slot).collect();
+        self.prepare_presets(&slots).map_err(refused)?;
+        self.set_mute(true).map_err(stopped(start))?;
         for preset in presets.iter().take(start) {
-            let shadow = preset_shadow(preset).map_err(|e| stopped(start, e))?;
+            let shadow = self.shadow_after(preset).map_err(stopped(start))?;
             self.store_preset_shadow_snapshot(preset.slot, shadow);
             self.mark_snapshot_trusted(preset.slot);
         }
         for (index, preset) in presets.iter().enumerate().skip(start) {
             self.restore_preset_snapshot(preset)
-                .map_err(|e| stopped(index, e))?;
+                .map_err(stopped(index))?;
         }
 
         let done = presets.len();
-        self.restore_master_state(&snapshot.master)
-            .map_err(|e| stopped(done, e))?;
+        self.restore_master_state(master).map_err(stopped(done))?;
+        self.verify_restore(presets, master)
+            .map_err(stopped(done))?;
+        if !master.mute {
+            self.set_mute(false).map_err(stopped(done))?;
+        }
+        Ok(())
+    }
 
-        let verified = self
-            .capture_device_snapshot_locked()
-            .map_err(|e| stopped(done, e))?;
-        snapshot
-            .semantically_matches(&verified)
-            .map_err(|mismatches| {
-                stopped(
-                    done,
-                    UsbHidError::Protocol(format!(
-                        "post-restore verification failed: {}",
-                        mismatches.join("; ")
-                    )),
-                )
-            })
+    fn shadow_after(&self, preset: &PresetSnapshot) -> Result<PresetShadowState, UsbHidError> {
+        restored_shadow(self.profile(), preset).ok_or_else(|| {
+            UsbHidError::Protocol(format!(
+                "preset {} has no restorable shadow payload",
+                preset.slot
+            ))
+        })
     }
 
     fn restore_preset_snapshot(&self, preset: &PresetSnapshot) -> Result<(), UsbHidError> {
-        let shadow = preset_shadow(preset)?;
+        let shadow = self.shadow_after(preset)?;
 
-        // The enclosing restore holds the operation guard. Replacing the active
-        // slot can make set_config_with_verify a no-op, while the following DSP
-        // writes still replace its contents. Invalidate before either mutation
-        // so a failed/partial restore cannot retain an earlier mute snapshot.
+        // Selecting the already active slot is a no-op, but the writes below
+        // still replace its contents. Invalidate before either, so a partial
+        // restore can't keep an earlier mute snapshot or trust.
         self.invalidate_snapshot_context();
         self.set_config_with_verify(preset.slot, commands::PRESET_CHANGE_WITHOUT_RESET)?;
+        self.note_replaced(preset.slot, None);
+        self.write_new_token(preset.slot)?;
         self.invalidate_snapshot_trust(Some(preset.slot));
-        apply_shadow_to_active_preset(self, &shadow)?;
+        if let Err(error) = self.write_preset_contents(preset) {
+            if !matches!(error, UsbHidError::Protocol(_)) {
+                // The last writes may have reached any preset.
+                self.invalidate_snapshot_trust(None);
+            }
+            return Err(error);
+        }
+        self.end_measurement_if(|slot| slot == preset.slot);
+        self.persist_measurement_or_warn();
 
-        if let Some(token) = preset.token.as_deref() {
-            self.write_preset_token_exact(preset.slot, parse_hex_token(token)?)?;
+        if let Some(token) = restored_token(self.profile(), preset).map_err(protocol_error)? {
+            self.write_preset_token_exact(preset.slot, token)?;
         }
         self.store_preset_shadow_snapshot(preset.slot, shadow);
         self.mark_snapshot_trusted(preset.slot);
         Ok(())
     }
 
-    fn restore_master_state(&self, master: &SnapshotMasterState) -> Result<(), UsbHidError> {
-        self.set_config_with_verify(master.active_preset, commands::PRESET_CHANGE_WITHOUT_RESET)?;
+    fn write_preset_contents(&self, preset: &PresetSnapshot) -> Result<(), UsbHidError> {
+        self.in_one_preset(Some(preset.slot), |watch| {
+            let stored = self.read_stored_preset(preset.slot, true)?;
+            for op in restore_plan(self.profile(), preset, stored.as_ref()) {
+                self.apply_restore_op(watch, op)?;
+                watch.check()?;
+            }
+            Ok(())
+        })
+    }
 
-        let source = minidsp_protocol::source::Source::from_str_pascal(&master.source)
-            .or_else(|| minidsp_protocol::source::Source::from_str_lowercase(&master.source))
-            .ok_or_else(|| UsbHidError::Protocol(format!("unknown source '{}'", master.source)))?;
-        let source_idx = self
-            .profile()
-            .sources
-            .index_for_source(source)
-            .ok_or_else(|| {
-                UsbHidError::Protocol(format!(
-                    "source '{}' not available on this device",
-                    master.source
-                ))
-            })?;
-        self.set_source(source_idx)?;
-        self.set_volume_db(master.volume)?;
-        self.set_mute(master.mute)?;
+    fn apply_restore_op(
+        &self,
+        watch: &mut PresetWatch<'_>,
+        op: RestoreOp<'_>,
+    ) -> Result<(), UsbHidError> {
+        match op {
+            RestoreOp::Gain { addr, db } => self.set_channel_gain(addr, db, true),
+            RestoreOp::Delay { addr, samples } => {
+                self.set_channel_delay_samples(addr, samples, true)
+            }
+            RestoreOp::Polarity { addr, inverted } => self.set_invert(addr, inverted),
+            RestoreOp::Biquad { addr, coeffs } => self.write_biquad(addr, &coeffs),
+            RestoreOp::FilterBypass { addr, bypass } => self.bypass_filter(addr, bypass),
+            RestoreOp::FirLoad { fir, coeffs } => watch.load_fir_coefficients(fir, coeffs),
+            RestoreOp::StatusBypass { addr, bypass } => self.set_status_bypass(addr, bypass),
+            RestoreOp::Param { addr, value } => self.set_compressor_value(addr, value),
+            RestoreOp::Route { addr, enabled } => self.set_route_enabled(addr, enabled, true),
+            RestoreOp::Mute { addr, muted } => self.set_channel_mute(addr, muted),
+        }
+    }
+
+    fn restore_master_state(&self, master: &MasterSettings) -> Result<(), UsbHidError> {
+        self.set_config_with_verify(master.preset, commands::PRESET_CHANGE_RELOAD_SAME_SLOT)?;
+        if let Some(source) = master.source {
+            self.set_source(source)?;
+        }
+        if let Some(volume) = master.volume {
+            self.set_volume_db(volume)?;
+        }
         if let Some(dirac) = master.dirac {
             self.set_dirac_bypass(!dirac)?;
         }
         Ok(())
     }
-}
 
-/// Where a restore stopped: presets before `next` (in slot order) were
-/// written and acknowledged.
-pub struct RestoreInterrupted {
-    pub next: usize,
-    pub error: UsbHidError,
-}
-
-fn preset_shadow(preset: &PresetSnapshot) -> Result<PresetShadowState, UsbHidError> {
-    let mut shadow = preset.shadow.as_ref().cloned().ok_or_else(|| {
-        UsbHidError::Protocol(format!(
-            "preset {} has no restorable shadow payload",
-            preset.slot
-        ))
-    })?;
-    shadow.fir_blocks = preset
-        .fir_blocks
-        .iter()
-        .map(|block| (block.data_start, block.coefficients.clone()))
-        .collect();
-    Ok(shadow)
-}
-
-fn build_shadow_preset_source(profile: &DeviceProfile, shadow: &PresetShadowState) -> PresetSource {
-    let mut issues = Vec::new();
-    let fir_blocks = collect_fir_blocks_from_shadow(profile, shadow, &mut issues);
-    PresetSource {
-        shadow: Some(shadow.clone()),
-        fir_blocks,
-        provenance: vec![SnapshotProvenance::ControllerShadow],
-        issues,
-    }
-}
-
-fn build_live_preset_source(profile: &DeviceProfile, shadow: &PresetShadowState) -> PresetSource {
-    let mut issues = Vec::new();
-    if profile.has_unreliable_selector_readback {
-        issues.push(
-            "active preset live readback is not authoritative on this device family without prior shadow truth".to_string(),
-        );
-    }
-    let fir_blocks = collect_fir_blocks_from_shadow(profile, shadow, &mut issues);
-    PresetSource {
-        shadow: Some(snapshot_shadow_payload(shadow.clone())),
-        fir_blocks,
-        provenance: vec![SnapshotProvenance::LiveDeviceConfig],
-        issues,
-    }
-}
-
-fn snapshot_shadow_payload(shadow: PresetShadowState) -> PresetShadowState {
-    let mut shadow = shadow;
-    shadow.fir_blocks.clear();
-    shadow
-}
-
-fn build_default_preset_source(
-    profile: &DeviceProfile,
-    image: Option<&'static DefaultPresetImage>,
-) -> PresetSource {
-    let Some(image) = image else {
-        return PresetSource {
-            issues: vec!["no bundled default preset image for this DSP family".to_string()],
-            ..PresetSource::default()
-        };
-    };
-
-    let shadow = crate::device::default_preset_shadow(profile, image);
-    let mut issues = Vec::new();
-    let fir_blocks = collect_fir_blocks_from_shadow(profile, &shadow, &mut issues);
-
-    PresetSource {
-        shadow: Some(shadow),
-        fir_blocks,
-        provenance: vec![SnapshotProvenance::DefaultPresetImage],
-        issues,
-    }
-}
-
-fn validate_snapshot_target(
-    device: &DeviceState,
-    snapshot: &DeviceSnapshot,
-) -> Result<(), UsbHidError> {
-    if snapshot.device.serial != device.serial() {
-        return Err(UsbHidError::Protocol(format!(
-            "snapshot serial {} does not match device serial {}",
-            snapshot.device.serial,
-            device.serial()
-        )));
-    }
-    if snapshot.device.hw_id != device.hw_id().hw_id {
-        return Err(UsbHidError::Protocol(format!(
-            "snapshot hw_id {} does not match device hw_id {}",
-            snapshot.device.hw_id,
-            device.hw_id().hw_id
-        )));
-    }
-    if snapshot.device.dsp_version != device.dsp_version() {
-        return Err(UsbHidError::Protocol(format!(
-            "snapshot dsp_version {} does not match device dsp_version {}",
-            snapshot.device.dsp_version,
-            device.dsp_version()
-        )));
-    }
-    Ok(())
-}
-
-fn capture_live_preset_source(
-    device: &DeviceState,
-) -> Result<(PresetShadowState, PresetSource), UsbHidError> {
-    let config = device.read_device_config()?;
-    let mut shadow = shadow_from_device_config(device.profile(), &config);
-    populate_live_fir_blocks(device, &mut shadow)?;
-    let mut source = build_live_preset_source(device.profile(), &shadow);
-    match &config.readback {
-        Some(readback) => source.issues.extend(readback.issues()),
-        None => source
-            .issues
-            .push("live config readback provenance is unavailable".into()),
-    }
-    // Channel polarity is absent from DeviceConfig; replace placeholders only
-    // with successful independent reads, and retain failures as snapshot issues.
-    if let Some(table) = device.profile().dsp_table {
-        for (kind, index, addr) in table
-            .inputs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, ch)| ch.polarity.map(|a| ("inputs", i, a)))
-            .chain(
-                table
-                    .outputs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, ch)| ch.polarity.map(|a| ("outputs", i, a))),
-            )
-        {
-            shadow.selector.remove(&addr);
-            match device.read_channel_invert(addr) {
-                Ok(value) => {
-                    shadow.selector.insert(addr, u16::from(value));
-                }
-                Err(error) => source
-                    .issues
-                    .push(format!("{kind}.{index}.invert: {error}")),
+    fn verify_restore(
+        &self,
+        presets: &[PresetSnapshot],
+        wanted: &MasterSettings,
+    ) -> Result<(), UsbHidError> {
+        let mut mismatches = Vec::new();
+        let master = self.get_master_status()?;
+        if master.preset != wanted.preset {
+            mismatches.push("active preset".to_string());
+        }
+        if wanted.source.is_some_and(|source| source != master.source) {
+            mismatches.push("source".to_string());
+        }
+        if let Some(volume) = wanted.volume {
+            let volume = crate::settings::SETTINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clamp_raw(volume_to_raw(volume).unwrap_or(u8::MAX));
+            if master.volume != volume {
+                mismatches.push("volume".to_string());
             }
         }
-    }
-    source.shadow = Some(snapshot_shadow_payload(shadow.clone()));
-    Ok((shadow, source))
-}
-
-fn populate_live_fir_blocks(
-    device: &DeviceState,
-    shadow: &mut PresetShadowState,
-) -> Result<(), UsbHidError> {
-    let Some(table) = device.profile().dsp_table else {
-        return Ok(());
-    };
-
-    for input in table.inputs {
-        if let Some(fir) = input.fir {
-            if let Some(block) = read_live_fir_block(device, shadow, fir)? {
-                shadow
-                    .fir_blocks
-                    .insert(block.data_start, block.coefficients);
+        if !master.is_muted() {
+            mismatches.push("master mute".to_string());
+        }
+        if self.is_silent()? {
+            mismatches.push("the signal processor doesn't run".to_string());
+        }
+        if let Some(dirac) = wanted.dirac {
+            if self.read_dirac_state()? != dirac {
+                mismatches.push("dirac".to_string());
             }
         }
-    }
-    for output in table.outputs {
-        if let Some(fir) = output.fir {
-            if let Some(block) = read_live_fir_block(device, shadow, fir)? {
-                shadow
-                    .fir_blocks
-                    .insert(block.data_start, block.coefficients);
+        let tokens = self.read_modification_tokens()?;
+        for preset in presets {
+            let slot = preset.slot;
+            let restored = restored_token(self.profile(), preset).map_err(protocol_error)?;
+            if restored.is_some() && restored != tokens.get(&slot).copied() {
+                mismatches.push(format!("preset {slot} token"));
+            }
+            if let Some(found) = self.read_stored_preset(slot, true)? {
+                let wanted = self.shadow_after(preset)?;
+                let differences = reading::differences(self.profile(), &wanted, &found);
+                let paths = differences.iter();
+                mismatches.extend(paths.map(|path| format!("preset {slot} {path}")));
             }
         }
-    }
-    Ok(())
-}
-
-fn read_live_fir_block(
-    device: &DeviceState,
-    shadow: &PresetShadowState,
-    fir: FirFilter,
-) -> Result<Option<SnapshotFirBlock>, UsbHidError> {
-    let taps = shadow.selector.get(&fir.taps_count).copied().unwrap_or(0) as usize;
-    if taps == 0 {
-        return Ok(None);
-    }
-
-    let mut coefficients = Vec::with_capacity(taps);
-    let mut offset = 0usize;
-    while offset < taps {
-        let chunk = (taps - offset).min(14);
-        let values = device.read_dsp_floats(fir.data_start + offset as u16, chunk as u8)?;
-        if values.len() != chunk {
-            return Err(UsbHidError::Protocol(format!(
-                "short FIR read at data_start {}: expected {} floats, got {}",
-                fir.data_start + offset as u16,
-                chunk,
-                values.len()
-            )));
-        }
-        coefficients.extend(values);
-        offset += chunk;
-    }
-
-    Ok(Some(SnapshotFirBlock {
-        data_start: fir.data_start,
-        coefficients,
-    }))
-}
-
-fn apply_shadow_to_active_preset(
-    device: &DeviceState,
-    shadow: &PresetShadowState,
-) -> Result<(), UsbHidError> {
-    let profile = device.profile();
-    let table = profile
-        .dsp_table
-        .ok_or_else(|| UsbHidError::Protocol("snapshot restore unsupported".into()))?;
-    let mut handled_peq = HashSet::new();
-    let mut handled_selector = HashSet::new();
-    let mut handled_scalar = HashSet::new();
-
-    for input in table.inputs {
-        if let Some(mute_addr) = input.mute {
-            if let Some(value) = shadow.selector.get(&mute_addr).copied() {
-                device.set_channel_mute(mute_addr, value == 1)?;
-                handled_selector.insert(mute_addr);
-            }
-        }
-        if let Some(gain_addr) = input.gain {
-            if let Some(raw) = shadow.scalar.get(&gain_addr).copied() {
-                device.set_channel_gain_persisted(gain_addr, raw_scalar_to_f32(profile, raw)?)?;
-                handled_scalar.insert(gain_addr);
-            }
-        }
-        if let Some(polarity_addr) = input.polarity {
-            if let Some(value) = shadow.selector.get(&polarity_addr).copied() {
-                device.set_invert(polarity_addr, value != 0)?;
-                handled_selector.insert(polarity_addr);
-            }
-        }
-        for band in input.peq {
-            if let Some(entry) = shadow.peq.get(&band.addr) {
-                device.write_biquad(band.addr, &entry.coeffs)?;
-                device.bypass_filter(band.addr, entry.bypass)?;
-                handled_peq.insert(band.addr);
-            }
-        }
-        if let Some(fir) = input.fir {
-            apply_fir_state(device, shadow, fir, &mut handled_selector)?;
+        let reading = self.read_settings(reading::preset_settings(self.profile()), false)?;
+        self.assert_connection_current()?;
+        mismatches.extend(reading.differences());
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            Err(UsbHidError::Protocol(format!(
+                "verification failed: {}",
+                mismatches.join("; ")
+            )))
         }
     }
-
-    for output in table.outputs {
-        if let Some(value) = shadow.selector.get(&output.mute).copied() {
-            device.set_channel_mute(output.mute, value == 1)?;
-            handled_selector.insert(output.mute);
-        }
-        if let Some(raw) = shadow.scalar.get(&output.gain).copied() {
-            device.set_channel_gain_persisted(output.gain, raw_scalar_to_f32(profile, raw)?)?;
-            handled_scalar.insert(output.gain);
-        }
-        if let Some(delay_addr) = output.delay {
-            if let Some(raw) = shadow.scalar.get(&delay_addr).copied() {
-                device.set_channel_delay_samples_persisted(delay_addr, raw)?;
-                handled_scalar.insert(delay_addr);
-            }
-        }
-        if let Some(polarity_addr) = output.polarity {
-            if let Some(value) = shadow.selector.get(&polarity_addr).copied() {
-                device.set_invert(polarity_addr, value != 0)?;
-                handled_selector.insert(polarity_addr);
-            }
-        }
-        for band in output.peq {
-            if let Some(entry) = shadow.peq.get(&band.addr) {
-                device.write_biquad(band.addr, &entry.coeffs)?;
-                device.bypass_filter(band.addr, entry.bypass)?;
-                handled_peq.insert(band.addr);
-            }
-        }
-        if let Some(crossover) = output.crossover {
-            for base in [crossover.lpf_addr, crossover.hpf_addr] {
-                for idx in 0..4u16 {
-                    let addr = base + idx * 5;
-                    if let Some(entry) = shadow.peq.get(&addr) {
-                        device.write_biquad(addr, &entry.coeffs)?;
-                        handled_peq.insert(addr);
-                    }
-                }
-                if let Some(entry) = shadow.peq.get(&base) {
-                    device.bypass_filter(base, entry.bypass)?;
-                }
-            }
-        }
-        if let Some(fir) = output.fir {
-            apply_fir_state(device, shadow, fir, &mut handled_selector)?;
-        }
-        if let Some(comp) = output.compressor {
-            apply_compressor_state(
-                device,
-                shadow,
-                comp,
-                &mut handled_selector,
-                &mut handled_scalar,
-            )?;
-        }
-    }
-
-    apply_routing_state(device, shadow, &mut handled_selector, &mut handled_scalar)?;
-
-    let unhandled_peq: Vec<u16> = shadow
-        .peq
-        .keys()
-        .filter(|addr| !handled_peq.contains(addr))
-        .copied()
-        .collect();
-    let unhandled_selector: Vec<u16> = shadow
-        .selector
-        .keys()
-        .filter(|addr| !handled_selector.contains(addr))
-        .copied()
-        .collect();
-    let unhandled_scalar: Vec<u16> = shadow
-        .scalar
-        .keys()
-        .filter(|addr| !handled_scalar.contains(addr))
-        .copied()
-        .collect();
-    if !unhandled_peq.is_empty() || !unhandled_selector.is_empty() || !unhandled_scalar.is_empty() {
-        return Err(UsbHidError::Protocol(format!(
-            "snapshot restore left unhandled addresses: peq={unhandled_peq:?}, selector={unhandled_selector:?}, scalar={unhandled_scalar:?}"
-        )));
-    }
-
-    Ok(())
-}
-
-fn apply_compressor_state(
-    device: &DeviceState,
-    shadow: &PresetShadowState,
-    comp: Compressor,
-    handled_selector: &mut HashSet<u16>,
-    handled_scalar: &mut HashSet<u16>,
-) -> Result<(), UsbHidError> {
-    if let Some(value) = shadow.selector.get(&comp.bypass).copied() {
-        device.set_status_bypass(comp.bypass, matches!(value, 1 | 3))?;
-        handled_selector.insert(comp.bypass);
-    }
-    for (addr, label) in [
-        (comp.threshold, "compressor threshold"),
-        (comp.gain, "compressor gain"),
-        (comp.ratio, "compressor ratio"),
-        (comp.knee, "compressor knee"),
-        (comp.attack, "compressor attack"),
-        (comp.release, "compressor release"),
-    ] {
-        if let Some(raw) = shadow.scalar.get(&addr).copied() {
-            device.write_dsp_verified(addr, f32::from_bits(raw), true, label)?;
-            handled_scalar.insert(addr);
-        }
-    }
-    Ok(())
-}
-
-fn apply_routing_state(
-    device: &DeviceState,
-    shadow: &PresetShadowState,
-    handled_selector: &mut HashSet<u16>,
-    handled_scalar: &mut HashSet<u16>,
-) -> Result<(), UsbHidError> {
-    let table = device
-        .profile()
-        .dsp_table
-        .ok_or_else(|| UsbHidError::Protocol("routing unsupported".into()))?;
-    let routing = table.routing;
-    let span = routing.rows as u16 * routing.cols as u16;
-    for offset in 0..span {
-        let input = (offset / routing.cols as u16) as u8;
-        let output = (offset % routing.cols as u16) as u8;
-        let status_addr = routing.status_base + offset;
-        let gain_addr = routing.gain_base + offset;
-        let gain_raw = shadow.scalar.get(&gain_addr).copied().unwrap_or(0);
-        let gain_db = raw_scalar_to_f32(device.profile(), gain_raw)?;
-        let enabled = match shadow.selector.get(&status_addr).copied() {
-            Some(raw)
-                if device.profile().dialect.value_format
-                    == minidsp_protocol::dialect::ValueFormat::Float32 =>
-            {
-                raw == 2
-            }
-            Some(raw) => raw != 0,
-            None => false,
-        };
-        device.set_routing_persisted(input, output, enabled, gain_db)?;
-        handled_selector.insert(status_addr);
-        handled_scalar.insert(gain_addr);
-
-        if let Some(polarity_base) = routing.polarity_base {
-            let polarity_addr = polarity_base + offset;
-            if let Some(value) = shadow.selector.get(&polarity_addr).copied() {
-                device.set_routing_polarity(input, output, value != 0)?;
-                handled_selector.insert(polarity_addr);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn apply_fir_state(
-    device: &DeviceState,
-    shadow: &PresetShadowState,
-    fir: FirFilter,
-    handled_selector: &mut HashSet<u16>,
-) -> Result<(), UsbHidError> {
-    let taps = shadow.selector.get(&fir.taps_count).copied().unwrap_or(0);
-    let bypass_raw = shadow.selector.get(&fir.bypass).copied().unwrap_or(3);
-    let bypass = matches!(bypass_raw, 1 | 3);
-
-    if taps > 0 {
-        let coefficients = shadow.fir_blocks.get(&fir.data_start).ok_or_else(|| {
-            UsbHidError::Protocol(format!(
-                "missing FIR coefficients for data_start {}",
-                fir.data_start
-            ))
-        })?;
-        if coefficients.len() < taps as usize {
-            return Err(UsbHidError::Protocol(format!(
-                "FIR coefficient block at {} is shorter than active tap count {}",
-                fir.data_start, taps
-            )));
-        }
-        device.load_fir_coefficients(fir, &coefficients[..taps as usize])?;
-    } else {
-        device.write_dsp_int_verified(fir.taps_count, 0, "set fir tap count")?;
-    }
-    device.set_status_bypass(fir.bypass, bypass)?;
-    handled_selector.insert(fir.taps_count);
-    handled_selector.insert(fir.bypass);
-    Ok(())
-}
-
-fn collect_fir_blocks_from_shadow(
-    profile: &DeviceProfile,
-    shadow: &PresetShadowState,
-    issues: &mut Vec<String>,
-) -> Vec<SnapshotFirBlock> {
-    let mut blocks = Vec::new();
-    let Some(table) = profile.dsp_table else {
-        return blocks;
-    };
-
-    for input in table.inputs {
-        if let Some(fir) = input.fir {
-            if let Some(block) = required_fir_block(shadow, fir, issues) {
-                blocks.push(block);
-            }
-        }
-    }
-    for output in table.outputs {
-        if let Some(fir) = output.fir {
-            if let Some(block) = required_fir_block(shadow, fir, issues) {
-                blocks.push(block);
-            }
-        }
-    }
-    blocks
-}
-
-fn required_fir_block(
-    shadow: &PresetShadowState,
-    fir: FirFilter,
-    issues: &mut Vec<String>,
-) -> Option<SnapshotFirBlock> {
-    let taps = shadow.selector.get(&fir.taps_count).copied().unwrap_or(0) as usize;
-    if taps == 0 {
-        return None;
-    }
-    let Some(coefficients) = shadow.fir_blocks.get(&fir.data_start) else {
-        issues.push(format!(
-            "missing FIR coefficient block for data_start {} with {} active taps",
-            fir.data_start, taps
-        ));
-        return None;
-    };
-    if coefficients.len() < taps {
-        issues.push(format!(
-            "FIR coefficient block at data_start {} is shorter than active tap count {}",
-            fir.data_start, taps
-        ));
-        return None;
-    }
-    Some(SnapshotFirBlock {
-        data_start: fir.data_start,
-        coefficients: coefficients[..taps].to_vec(),
-    })
-}
-
-fn raw_scalar_to_f32(profile: &DeviceProfile, raw: u32) -> Result<f32, UsbHidError> {
-    use minidsp_protocol::dialect::ValueFormat;
-    match profile.dialect.value_format {
-        ValueFormat::Float32 => Ok(f32::from_bits(raw)),
-        ValueFormat::FixedPoint => Err(UsbHidError::Protocol(
-            "fixed-point snapshot restore is not supported".into(),
-        )),
-    }
-}
-
-fn snapshot_timestamp() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
-}
-
-fn shadow_from_device_config(profile: &DeviceProfile, config: &DeviceConfig) -> PresetShadowState {
-    let mut shadow = PresetShadowState::default();
-    let Some(table) = profile.dsp_table else {
-        return shadow;
-    };
-
-    for input_cfg in &config.inputs {
-        let Some(input) = table.inputs.get(input_cfg.index as usize) else {
-            continue;
-        };
-        if let Some(addr) = input.gain {
-            if let Some(gain) = input_cfg.gain {
-                shadow.scalar.insert(addr, gain.to_bits());
-            }
-        }
-        if let Some(addr) = input.mute {
-            if let Some(mute) = input_cfg.mute {
-                shadow.selector.insert(addr, if mute { 1 } else { 2 });
-            }
-        }
-        if let Some(addr) = input.polarity {
-            shadow.selector.insert(addr, 0);
-        }
-        for band in &input_cfg.peq {
-            if let Some(def) = input.peq.get(band.index as usize) {
-                shadow.peq.insert(
-                    def.addr,
-                    CachedPeqShadow {
-                        coeffs: band.coeff.to_array(),
-                        bypass: band.bypass,
-                    },
-                );
-            }
-        }
-    }
-
-    for output_cfg in &config.outputs {
-        let Some(output) = table.outputs.get(output_cfg.index as usize) else {
-            continue;
-        };
-        shadow
-            .selector
-            .insert(output.mute, if output_cfg.mute { 1 } else { 2 });
-        shadow.scalar.insert(output.gain, output_cfg.gain.to_bits());
-        if let Some(addr) = output.delay {
-            shadow
-                .scalar
-                .insert(addr, profile.delay_ms_to_samples(output_cfg.delay));
-        }
-        if let Some(addr) = output.polarity {
-            shadow.selector.insert(addr, 0);
-        }
-        for band in &output_cfg.peq {
-            if let Some(def) = output.peq.get(band.index as usize) {
-                shadow.peq.insert(
-                    def.addr,
-                    CachedPeqShadow {
-                        coeffs: band.coeff.to_array(),
-                        bypass: band.bypass,
-                    },
-                );
-            }
-        }
-        for group in &output_cfg.crossover {
-            if let Some(xover) = output.crossover {
-                let base_addr = match group.index {
-                    0 => xover.lpf_addr,
-                    1 => xover.hpf_addr,
-                    _ => continue,
-                };
-                for filter in &group.filters {
-                    let addr = base_addr + filter.index as u16 * 5;
-                    shadow.peq.insert(
-                        addr,
-                        CachedPeqShadow {
-                            coeffs: filter.coeff.to_array(),
-                            bypass: group.bypass,
-                        },
-                    );
-                }
-            }
-        }
-        if let Some(fir) = output.fir {
-            if let Some(state) = &output_cfg.fir {
-                shadow
-                    .selector
-                    .insert(fir.bypass, if state.bypass { 3 } else { 2 });
-                shadow.selector.insert(fir.taps_count, state.active_taps);
-            }
-        }
-        if let Some(comp) = output.compressor {
-            if let Some(state) = &output_cfg.compressor {
-                shadow
-                    .selector
-                    .insert(comp.bypass, if state.bypass { 3 } else { 2 });
-                shadow
-                    .scalar
-                    .insert(comp.threshold, state.threshold.to_bits());
-                shadow.scalar.insert(comp.gain, state.gain.to_bits());
-                shadow.scalar.insert(comp.ratio, state.ratio.to_bits());
-                shadow.scalar.insert(comp.knee, state.knee.to_bits());
-                shadow.scalar.insert(comp.attack, state.attack.to_bits());
-                shadow.scalar.insert(comp.release, state.release.to_bits());
-            }
-        }
-    }
-
-    for input_cfg in &config.inputs {
-        for route in &input_cfg.routing {
-            let flat_idx = input_cfg.index as u16 * table.routing.cols as u16 + route.output as u16;
-            shadow.selector.insert(
-                table.routing.status_base + flat_idx,
-                if profile.dialect.value_format == minidsp_protocol::dialect::ValueFormat::Float32 {
-                    if route.enabled {
-                        2
-                    } else {
-                        1
-                    }
-                } else if route.enabled {
-                    1
-                } else {
-                    0
-                },
-            );
-            shadow
-                .scalar
-                .insert(table.routing.gain_base + flat_idx, route.gain_db.to_bits());
-            if let Some(polarity_base) = table.routing.polarity_base {
-                if let Some(inverted) = route.polarity_inverted {
-                    shadow
-                        .selector
-                        .insert(polarity_base + flat_idx, if inverted { 1 } else { 0 });
-                }
-            }
-        }
-    }
-
-    shadow
-}
-
-fn hex_token(token: [u8; 4]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        token[0], token[1], token[2], token[3]
-    )
-}
-
-fn parse_hex_token(token: &str) -> Result<[u8; 4], UsbHidError> {
-    if token.len() != 8 {
-        return Err(UsbHidError::Protocol(format!(
-            "invalid token '{token}': expected 8 hex chars"
-        )));
-    }
-    let mut parsed = [0u8; 4];
-    for (idx, chunk) in token.as_bytes().chunks(2).enumerate() {
-        let text = std::str::from_utf8(chunk)
-            .map_err(|_| UsbHidError::Protocol(format!("invalid token '{token}'")))?;
-        parsed[idx] = u8::from_str_radix(text, 16).map_err(|_| {
-            UsbHidError::Protocol(format!("invalid token '{token}': non-hex byte '{text}'"))
-        })?;
-    }
-    Ok(parsed)
-}
-
-fn approx_equal(left: f32, right: f32, tolerance: f32) -> bool {
-    (left - right).abs() <= tolerance
 }

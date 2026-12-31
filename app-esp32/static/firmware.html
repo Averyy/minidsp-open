@@ -1,145 +1,269 @@
-<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>miniDSP-Open Firmware</title>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Firmware · miniDSP-Open</title>
 <style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",system-ui,sans-serif;
-background:#0B0B10;color:#E8E8ED;display:flex;justify-content:center;padding:1.5rem;min-height:100vh}
-.card{background:rgba(28,20,40,0.35);border:1px solid rgba(180,180,255,0.07);border-radius:16px;
-padding:2rem;width:100%;max-width:420px;align-self:flex-start}
-h1{font-size:1.25rem;font-weight:600;margin-bottom:0.25rem}
-.subtitle{font-size:0.8rem;color:#A1A1A6;margin-bottom:1.5rem}
-h2{font-size:0.8rem;font-weight:600;color:#A1A1A6;text-transform:uppercase;letter-spacing:0.04em;margin:1.5rem 0 0.5rem}
-dl{display:grid;grid-template-columns:auto 1fr;gap:0.35rem 1rem;font-size:0.9rem}
-dt{color:#A1A1A6}dd{overflow-wrap:anywhere}
-p{font-size:0.9rem;line-height:1.4;margin-bottom:0.75rem}
-input[type=file]{width:100%;font-size:0.85rem;color:#A1A1A6;margin-bottom:0.75rem}
-button{width:100%;height:44px;background:rgba(59,138,255,0.15);color:#6BA7FF;
-border:1px solid rgba(59,138,255,0.2);border-radius:10px;font-size:0.95rem;font-weight:500;
-cursor:pointer;margin-bottom:0.5rem}
-button:hover{background:rgba(59,138,255,0.25)}
-button:disabled{opacity:0.4;cursor:default}
-progress{width:100%;height:8px;margin:0.5rem 0}
-.err{color:#FF6B6B}.ok{color:#5FD38D}
-a{color:#6BA7FF}
-</style></head><body>
-<div class="card">
-<h1>miniDSP-Open Firmware</h1>
-<p><a href="/status">Device status &amp; rattle finder</a></p>
-<p class="subtitle">Install a release from GitHub, or upload a build.</p>
-<dl>
-<dt>Running</dt><dd id="version">…</dd>
-<dt>Build</dt><dd id="build">…</dd>
-<dt>Slot</dt><dd id="slot">…</dd>
-</dl>
-
-<h2>GitHub release</h2>
-<p id="latest">Not checked yet.</p>
-<button id="check">Check for update</button>
-<button id="install" disabled>Install update</button>
-
-<h2>Upload</h2>
-<p>Choose the app image (<code>minidsp-open-esp32-*.bin</code>, not the <code>-full</code> image).</p>
-<input type="file" id="file" accept=".bin">
+:root{color-scheme:light;--bg:#f7f6f1;--ink:#20211e;--dim:#565952;--rule:#d2d3cb;--edge:#878980;--field:#fff;--hot:#ae3e10;--on:#fff;--ok:#176a50;--err:#aa3026}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#141513;--ink:#efeee7;--dim:#adb0a6;--rule:#363832;--edge:#70746b;--field:#1e201c;--hot:#ff9160;--on:#221710;--ok:#7ad5ac;--err:#ff998e}}
+*{box-sizing:border-box}
+body{margin:auto;padding:0 clamp(1rem,5vw,3rem) 3rem;background:var(--bg);color:var(--ink);font:1rem/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;border-bottom:1px solid var(--rule)}
+.brand{display:flex;align-items:center;gap:.6rem;font-size:1.16rem;font-weight:670;letter-spacing:-.04em;padding:1.35rem 0}
+.brand svg{width:1.7rem;flex:none;fill:var(--hot)}
+h1,h2,p,dl,dd{margin:0}
+h1{font-size:clamp(1.75rem,5vw,2.25rem);line-height:1.15;letter-spacing:-.045em;font-weight:600}
+a{color:var(--hot);text-underline-offset:.2em}
+:focus-visible{outline:3px solid var(--hot);outline-offset:3px}
+nav{display:flex;flex-wrap:wrap;gap:0 1.6rem}
+nav a{display:flex;align-items:center;min-height:4.45rem;text-decoration:none;color:var(--dim);font-weight:550;font-size:.94rem;border-bottom:2px solid transparent}
+nav a:hover,nav [aria-current]{color:var(--ink);border-color:var(--hot)}
+@media(max-width:36rem){.brand{padding-bottom:0}nav{width:100%;gap:0 .8rem;justify-content:space-between}nav a{min-height:3.35rem}}
+input,button{width:100%;min-width:0;min-height:3.15rem;border-radius:.45rem;border:1px solid var(--edge);font:inherit;color:inherit;padding:.65rem .8rem;background:var(--field)}
+input{margin-top:.4rem;accent-color:var(--hot)}
+button{cursor:pointer;border-color:transparent;color:var(--on);background:var(--hot);font-weight:650}
+button:disabled{background:var(--rule);color:var(--dim);cursor:default}
+button:enabled:hover{filter:brightness(1.06)}
+label{font-size:.94rem;font-weight:550}
+label input{font-size:1rem;font-weight:400}
+summary{display:flex;align-items:center;justify-content:space-between;gap:.5rem;cursor:pointer;list-style:none;font-weight:560;min-height:3.6rem;border-top:1px solid var(--rule)}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"";width:.5rem;height:.5rem;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);margin:0 .4rem .25rem;flex:none}
+details[open]>summary:after{transform:rotate(225deg);margin-top:.45rem}
+body{max-width:68rem}
+main{max-width:31rem;margin:clamp(2rem,8vh,6rem) auto 0}
+h1{margin-bottom:2rem}
+p,label{color:var(--dim)}
+#version{font-size:clamp(2.8rem,15vw,5.5rem);letter-spacing:-.06em;font-weight:490;line-height:1.2}
+#msg,#latest{color:inherit;font-size:1.1rem;font-weight:550}
+#msg{margin-top:2rem}
+#msg.ok{color:var(--ok)}
+#msg.error{color:var(--err)}
+#notes{display:inline-block;min-height:2.75rem;padding:.55rem 0}
+[hidden]{display:none!important}
+button{margin-top:1rem}
+details{margin-top:1.7rem}
+#upload{color:var(--ink);background:none;border-color:var(--edge)}
+#upload:disabled{color:var(--dim)}
+details p{margin:.35rem 0 1rem}
+#build,#slot{font-size:.92rem}
+progress{appearance:none;border:none;width:100%;height:.5rem;background:var(--rule);accent-color:var(--hot);margin:.5rem 0 1rem;display:block}
+progress::-webkit-progress-bar{background:var(--rule)}
+progress::-webkit-progress-value{background:var(--hot)}
+#meter{margin-top:1rem}
+#file{font-size:.94rem}
+#file::file-selector-button{font:inherit;color:var(--hot);background:none;border:0;padding:0 .6rem 0 0;font-weight:600}
+</style></head>
+<body><header><div class="brand"><svg viewBox="0 0 28 26" aria-hidden="true"><path d="M0 9h4v8H0zm6-5h4v18H6zm6-4h4v26h-4zm6 6h4v14h-4zm6 4h4v6h-4z"/></svg>miniDSP-Open</div><nav aria-label="Main"><a href="/">ezBEQ</a><a href="/status">Status</a><a href="/update" aria-current="page">Firmware</a></nav></header>
+<main><h1>Firmware</h1>
+<p>Installed version</p>
+<div id="version">—</div>
+<p id="build"></p>
+<div role="status"><p id="msg">Connecting to the board…</p>
+<p id="latest"></p></div>
+<a id="notes" hidden target="_blank" rel="noopener noreferrer">Release notes</a>
+<div id="meter" hidden><span id="amount"></span><progress id="bar" max="100" value="0" aria-label="Update progress"></progress></div>
+<p id="hint"></p>
+<button id="check" disabled>Check for updates</button>
+<button id="install" hidden>Install update</button>
+<details id="files"><summary>Install from a file</summary>
+<p>Choose the <b>minidsp-open-esp32-*.bin</b> app file. Avoid the <b>-full.bin</b> image.</p>
+<label for="file">Firmware file</label>
+<input type="file" id="file" accept=".bin" disabled>
 <button id="upload" disabled>Upload and install</button>
-
-<progress id="bar" max="1" value="0" hidden></progress>
-<p id="msg"></p>
-</div>
+<p id="slot"></p>
+</details></main>
 <script>
 const $ = id => document.getElementById(id);
-const originalFetch = window.fetch.bind(window);
-async function authenticatedFetch(...args) {
-  const response = await originalFetch(...args);
-  if (response.status === 401) { location.assign('/login?next=/update'); throw new Error('Login required'); }
+let board, checking, before, queued, restarting, refreshing, sending, error, installed, action = 0;
+function text(id, value) {
+  if ($(id).textContent !== value) $(id).textContent = value;
+}
+function message(value, cls = '') {
+  text('msg',value);
+  $('msg').className = cls;
+}
+function auth(status) {
+  if (status !== 401) return;
+  location.assign('/login?next=/update');
+  throw Error('Log in to continue.');
+}
+async function authenticatedFetch(path, options) {
+  const response = await fetch(path, options);
+  auth(response.status);
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw Error(data.error || 'The board didn’t respond. Try again.');
+  }
   return response;
 }
-let waitingForReboot = null;
-let lastCheck = null;
-
-function message(text, cls) { $('msg').textContent = text; $('msg').className = cls || ''; }
-
-async function refresh() {
-  let s;
-  try { s = await (await authenticatedFetch('/firmware', {cache: 'no-store'})).json(); }
-  catch (e) { if (waitingForReboot) message('Rebooting…'); return; }
-  $('version').textContent = s.version;
-  $('build').textContent = s.build;
-  $('slot').textContent = s.runningSlot + (s.slotState === 'pendingVerify' ? ' (verifying)' : '');
-  if (waitingForReboot && (s.build !== waitingForReboot || s.version !== $('version').dataset.before)) {
-    waitingForReboot = null;
-    message('Updated to ' + s.version + ' (' + s.build + ').', 'ok');
-  }
-  const l = s.latest;
-  if (l) {
-    if (l.error) $('latest').textContent = 'Check failed: ' + l.error;
-    else if (l.updateAvailable) {
-      $('latest').innerHTML = 'Version <b></b> is available. ';
-      $('latest').querySelector('b').textContent = l.version;
-      if (l.releaseNotesUrl) {
-        const a = document.createElement('a');
-        a.href = l.releaseNotesUrl; a.target = '_blank'; a.textContent = 'Release notes';
-        $('latest').appendChild(a);
-      }
-    } else $('latest').textContent = 'Up to date (latest release ' + (l.version || '?') + ').';
-    $('install').disabled = !l.updateAvailable;
-    if (lastCheck !== null && l.checkedAtUptimeSec !== lastCheck) $('check').disabled = false;
-    lastCheck = l.checkedAtUptimeSec;
-  }
-  const p = s.progress;
-  if (p && p.state === 'writing') {
-    $('bar').hidden = false; $('bar').max = p.totalBytes; $('bar').value = p.bytesWritten;
-    message('Writing ' + Math.round(100 * p.bytesWritten / p.totalBytes) + '%…');
-  } else if (p && p.state === 'failed' && !waitingForReboot) {
-    $('bar').hidden = true; message('Update failed: ' + p.error, 'err');
-  } else if (p && p.state === 'rebooting') {
-    $('bar').hidden = true;
-    if (!waitingForReboot) { waitingForReboot = s.build; $('version').dataset.before = s.version; }
-    message('Rebooting into the new firmware…');
+function lock(busy) {
+  $('check').disabled = $('install').disabled = $('file').disabled = busy;
+  $('upload').disabled = busy || !$('file').files.length;
+}
+function working(title, hint = 'Keep the board powered on.') {
+  lock(true);
+  $('meter').hidden = $('notes').hidden = $('check').hidden = $('install').hidden = $('files').hidden = true;
+  message(title);
+  text('latest','');
+  text('hint',hint);
+}
+function failure(what, reason) {
+  return what + (reason ? ' failed: ' + reason : ' failed. Try again.');
+}
+function progress(done, total) {
+  if (!total) return;
+  $('meter').hidden = false;
+  const n = Math.round(100 * done / total);
+  $('bar').value = n;
+  text('amount',n + '%');
+}
+function restart() {
+  restarting ||= Date.now();
+  const waited = Date.now() - restarting;
+  if (waited < 65000) {
+    working('Restarting the board…','It can take a minute to reconnect. This page will update automatically.');
+  } else if (waited < 300000) {
+    working('Still waiting for the board. Keep it powered on.','If it can’t reconnect to WiFi, it returns to the previous firmware about four minutes after the restart. This page will show the result.');
+  } else {
+    working('Still waiting for the board…','Check your WiFi and the board’s power. We’ll keep trying.');
   }
 }
-
-$('check').onclick = async () => {
-  $('check').disabled = true;
-  await authenticatedFetch('/firmware/check', {method: 'POST'});
-  setTimeout(() => { $('check').disabled = false; }, 20000);
-};
-
-$('install').onclick = async () => {
-  $('install').disabled = true;
-  const r = await authenticatedFetch('/firmware/update', {method: 'POST'});
-  if (!r.ok) message((await r.json()).error || 'Install failed', 'err');
-};
-
-$('file').onchange = () => { $('upload').disabled = !$('file').files.length; };
-
+function ready() {
+  const l = board.latest;
+  const available = l?.updateAvailable && !l.error;
+  $('meter').hidden = true;
+  $('files').hidden = false;
+  text('hint','');
+  lock(false);
+  $('check').hidden = !!available;
+  $('install').hidden = !available;
+  if (board.lastInvalidSlot) message('The update didn’t work. The board went back to version ' + board.version + '.','error');
+  else if (error) message(error,'error');
+  else if (board.progress?.state === 'failed') message(failure('Update',board.progress.error),'error');
+  else if (installed) message('Updated to ' + board.version + '.','ok');
+  else if (l?.error) message('Couldn’t check for updates: ' + l.error,'error');
+  else if (available) message('Version ' + l.version + ' is available.');
+  else if (l?.version) message('Your firmware is up to date.','ok');
+  else message('Check for a new release.');
+  text('latest',board.lastInvalidSlot && error ? error : '');
+  $('notes').hidden = !(available && l.releaseNotesUrl?.startsWith('https://'));
+  if (available) {
+    text('install','Install ' + l.version);
+    if (!$('notes').hidden) $('notes').href = l.releaseNotesUrl;
+  }
+}
+function render(s) {
+  board = s;
+  text('version',s.version);
+  text('build','Build ' + s.build);
+  text('slot','Active slot ' + s.runningSlot);
+  const p = s.progress || {};
+  if (p.state === 'writing' || p.state === 'rebooting') {
+    checking = queued = null;
+    before ||= s;
+    error = installed = false;
+    if (p.state === 'rebooting') return restart();
+    working('Writing firmware…');
+    progress(p.bytesWritten,p.totalBytes);
+    return;
+  }
+  if (s.slotState === 'pendingVerify') {
+    before ||= s;
+    restarting ||= Date.now();
+    working('Checking the installed firmware…');
+    return;
+  }
+  if (checking) {
+    if (s.latest?.checkedAtUptimeSec !== checking.last || s.latest?.error) checking = null;
+    else if (Date.now() - checking.time > 20000) {
+      checking = null;
+      error = 'The check took too long. Try again.';
+    } else return working('Checking for updates…','');
+  }
+  if (before) {
+    if (s.lastInvalidSlot || p.state === 'failed') installed = false;
+    else if (before.slotState === 'pendingVerify' || before.runningSlot !== s.runningSlot || before.build !== s.build || before.version !== s.version || s.uptimeSec < before.uptimeSec) installed = true;
+    else if (queued && !restarting) {
+      if (Date.now() - queued < 20000) return;
+      error = 'The update didn’t start. Try again.';
+    }
+    else if (restarting && Date.now() - restarting > 65000) error = 'The board is back, still running ' + s.version + '.';
+    else return restart();
+    queued = restarting = before = null;
+  }
+  ready();
+}
+async function refresh() {
+  if (refreshing || sending) return;
+  refreshing = true;
+  const id = action;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(),6000);
+  try {
+    const res = await authenticatedFetch('/firmware',{cache:'no-store',signal:controller.signal});
+    const s = await res.json();
+    if (id === action) render(s);
+  } catch (e) {
+    if (id !== action) return;
+    if (before) restart();
+    else working('Can’t reach the board.','Check power and WiFi. We’ll keep trying.');
+  } finally {
+    clearTimeout(timer);
+    refreshing = false;
+  }
+}
+async function post(install) {
+  action++;
+  sending = true;
+  error = installed = false;
+  working(install ? 'Starting the update…' : 'Checking for updates…',install ? 'Keep the board powered on.' : '');
+  try {
+    await authenticatedFetch(install ? '/firmware/update' : '/firmware/check',{method:'POST'});
+    if (install) { before = board; queued = Date.now(); }
+    else checking = {last:board.latest?.checkedAtUptimeSec,time:Date.now()};
+  } catch (e) {
+    error = (install ? 'Couldn’t start the update. ' : 'Couldn’t check for updates. ') + e.message;
+    ready();
+  } finally { sending = false; }
+}
+$('check').onclick = () => post(false);
+$('install').onclick = () => post(true);
+$('file').onchange = () => lock(!board || sending || !!before || !!checking);
 $('upload').onclick = () => {
   const file = $('file').files[0];
   if (!file) return;
-  $('upload').disabled = true;
+  error = installed = false;
+  if (!/\.bin$/i.test(file.name) || /-full\.bin$/i.test(file.name)) {
+    error = 'Choose the app .bin file. The full image can’t be installed here.';
+    ready();
+    return;
+  }
+  sending = true;
+  action++;
+  working('Uploading firmware…');
   const xhr = new XMLHttpRequest();
-  xhr.open('POST', '/firmware');
-  xhr.upload.onprogress = e => {
-    $('bar').hidden = false; $('bar').max = e.total; $('bar').value = e.loaded;
-    message('Uploading ' + Math.round(100 * e.loaded / e.total) + '%…');
-  };
+  xhr.open('POST','/firmware');
+  xhr.upload.onprogress = e => progress(e.loaded,e.total);
   xhr.onload = () => {
-    if (xhr.status === 401) { location.assign('/login?next=/update'); return; }
-    $('bar').hidden = true;
+    sending = false;
+    if (xhr.status === 401) return location.assign('/login?next=/update');
     if (xhr.status === 200) {
-      waitingForReboot = $('build').textContent; $('version').dataset.before = $('version').textContent;
-      message('Installed. Rebooting…');
+      before = board;
+      $('file').value = '';
+      restart();
     } else {
-      let err = xhr.responseText;
-      try { err = JSON.parse(err).error; } catch (e) {}
-      message('Upload failed: ' + err, 'err'); $('upload').disabled = false;
+      let detail = xhr.responseText;
+      try { detail = JSON.parse(detail).error; } catch {}
+      error = failure('Upload',detail);
+      ready();
     }
   };
-  xhr.onerror = () => { message('Upload failed: connection lost', 'err'); $('upload').disabled = false; };
+  xhr.onerror = () => {
+    sending = false;
+    error = 'Upload interrupted. Check WiFi and try again.';
+    ready();
+  };
   xhr.send(file);
 };
-
 refresh();
-setInterval(refresh, 2000);
-</script>
-</body></html>
+setInterval(refresh,2000);
+</script></body></html>

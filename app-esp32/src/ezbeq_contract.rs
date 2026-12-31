@@ -1,47 +1,32 @@
 //! Pure ezBEQ mutation planning and coefficient parsing shared with host tests.
 
+use minidsp_protocol::biquad;
+use minidsp_protocol::device::dsp::DspTable;
+
+/// The most filters an entry or an upload has.
+pub const MAX_FILTERS: usize = 10;
+
 pub fn parse_biquads(text: &str) -> Result<Vec<[f32; 5]>, String> {
-    let mut result = Vec::new();
-    let mut values = [None; 5];
-    fn finish(values: &mut [Option<f32>; 5], result: &mut Vec<[f32; 5]>) -> Result<(), String> {
-        if values.iter().any(Option::is_some) {
-            if values.iter().any(Option::is_none) {
-                return Err("each biquad needs b0, b1, b2, a1 and a2".into());
-            }
-            result.push(values.map(Option::unwrap));
-            *values = [None; 5];
-        }
-        Ok(())
-    }
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if line.starts_with("biquad") {
-            finish(&mut values, &mut result)?;
-        } else {
-            let (key, raw) = line.split_once('=').ok_or("expected coefficient=value")?;
-            let index = ["b0", "b1", "b2", "a1", "a2"]
-                .iter()
-                .position(|k| *k == key.trim())
-                .ok_or_else(|| format!("unsupported coefficient {}", key.trim()))?;
-            if values[index].is_some() {
-                return Err(format!("duplicate coefficient {}", key.trim()));
-            }
-            let value = raw
-                .trim()
-                .trim_end_matches(',')
-                .trim()
-                .parse::<f32>()
-                .map_err(|_| "invalid coefficient")?;
-            if !value.is_finite() {
-                return Err("coefficients must be finite".into());
-            }
-            values[index] = Some(value);
-        }
-    }
-    finish(&mut values, &mut result)?;
-    if result.len() > 10 {
+    let filters = biquad::parse(text)?;
+    if filters.len() > MAX_FILTERS {
         return Err("provide at most 10 biquads".into());
     }
-    Ok(result)
+    Ok(filters)
+}
+
+/// The bands an entry's filters go to, first filter first, each with the address
+/// on every channel that gets it. As in the original ezBEQ the inputs come
+/// first. `outputs` are the ones chosen for models whose inputs don't hold a
+/// whole entry.
+pub fn beq_bands(table: &DspTable, outputs: &[usize]) -> Vec<Vec<u16>> {
+    let inputs = table.inputs.iter().map(|input| input.peq).collect();
+    let outputs = outputs.iter().filter_map(|&index| table.outputs.get(index));
+    let stages: [Vec<_>; 2] = [inputs, outputs.map(|output| output.peq).collect()];
+    let bands = stages.iter().flat_map(|channels| {
+        let count = channels.iter().map(|peq| peq.len()).min().unwrap_or(0);
+        (0..count).map(|band| channels.iter().map(|peq| peq[band].addr).collect())
+    });
+    bands.take(MAX_FILTERS).collect()
 }
 
 /// Upstream __update_slot applies controls before loading/clearing an entry,
@@ -96,7 +81,7 @@ pub enum BandAction {
 /// Applied only to selected channels. Empty uploads bypass every selected
 /// band when overwriting, and leave all bands untouched otherwise.
 pub fn band_actions(biquads: &[[f32; 5]], overwrite: bool, bands: usize) -> Vec<BandAction> {
-    (0..bands.min(10))
+    (0..bands.min(MAX_FILTERS))
         .filter_map(|index| {
             if let Some(coefficients) = biquads.get(index) {
                 Some(BandAction::Write {
@@ -144,12 +129,13 @@ pub struct CatalogueEntry {
 }
 
 /// BEQ v3 stores one coefficient representation and a pointer to its feed row.
-/// v2 is accepted for installed bundles during the transition. Check the rate
-/// before looking up an entry, and before any caller changes the DSP/preset.
+/// v2 is accepted for installed bundles during the transition. The filters are
+/// converted to `device_rate`. A DSP that runs faster than the catalogue is
+/// refused: its 32-bit filters are too coarse for low bass.
 pub fn read_entry<R: std::io::Read + std::io::Seek>(
     file: &mut R,
     target: &[u8; 8],
-    expected_rate: Option<u32>,
+    device_rate: Option<u32>,
 ) -> Result<CatalogueEntry, String> {
     use std::io::SeekFrom;
     fn read<const N: usize>(file: &mut impl std::io::Read) -> Result<[u8; N], String> {
@@ -164,9 +150,10 @@ pub fn read_entry<R: std::io::Read + std::io::Seek>(
         return Err("unsupported catalogue.bin format".into());
     }
     let rate = u32::from_le_bytes(header[8..12].try_into().unwrap());
-    if let Some(expected) = expected_rate.filter(|&expected| rate != expected) {
+    let device_rate = device_rate.unwrap_or(rate);
+    if device_rate > rate {
         return Err(format!(
-            "catalogue sample rate {rate} Hz differs from device {expected} Hz"
+            "BEQ filters aren't accurate enough on a DSP that runs at {device_rate} Hz"
         ));
     }
     let count = u32::from_le_bytes(header[4..8].try_into().unwrap()) as u64;
@@ -191,7 +178,7 @@ pub fn read_entry<R: std::io::Read + std::io::Seek>(
                 let header = read::<5>(file)?;
                 let optimised = !legacy && header[0] & 0x80 != 0;
                 let bands = if legacy { header[0] } else { header[0] & 0x7f };
-                if bands > 10 {
+                if usize::from(bands) > MAX_FILTERS {
                     return Err("invalid biquad count".into());
                 }
                 let mv = f32::from_le_bytes(header[1..5].try_into().unwrap());
@@ -203,9 +190,10 @@ pub fn read_entry<R: std::io::Read + std::io::Seek>(
                     let mut values = [0.0; 5];
                     for value in &mut values {
                         *value = f32::from_le_bytes(read::<4>(file)?);
-                        if !value.is_finite() {
-                            return Err("non-finite biquad coefficient".into());
-                        }
+                    }
+                    let values = biquad::at_rate(&values, rate, device_rate);
+                    if let Some(reason) = biquad::refusal(&values) {
+                        return Err(format!("the catalogue has a bad entry: {reason}"));
                     }
                     coefficients.push(values);
                 }
@@ -256,12 +244,15 @@ mod catalogue_tests {
     }
 
     #[test]
-    fn refuses_rate_mismatch_missing_entry_and_corrupt_records() {
-        assert!(
-            read_entry(&mut Cursor::new(catalogue()), &[7; 8], Some(48000))
-                .unwrap_err()
-                .contains("sample rate")
-        );
+    fn converts_the_filters_for_a_dsp_at_48_khz_and_refuses_192_khz() {
+        let read = |rate| read_entry(&mut Cursor::new(catalogue()), &[7; 8], Some(rate));
+        let converted = biquad::at_rate(&[1.0, 0.0, 0.0, 1.9, -0.95], 96000, 48000);
+        assert_eq!(read(48000).unwrap().coefficients, vec![converted]);
+        assert!(read(192000).unwrap_err().contains("192000 Hz"));
+    }
+
+    #[test]
+    fn refuses_missing_entry_and_corrupt_records() {
         for key in [[0; 8], [8; 8]] {
             assert!(read_entry(&mut Cursor::new(catalogue()), &key, Some(96000)).is_err());
         }
@@ -281,7 +272,7 @@ mod catalogue_tests {
     }
 
     #[test]
-    fn accepts_authored_legacy_bundles_but_still_checks_rate() {
+    fn accepts_authored_legacy_bundles() {
         let mut bytes = b"BEQ\x02".to_vec();
         bytes.extend(1u32.to_le_bytes());
         bytes.extend(96000u32.to_le_bytes());
@@ -295,6 +286,5 @@ mod catalogue_tests {
         let entry = read_entry(&mut Cursor::new(&bytes), &[7; 8], Some(96000)).unwrap();
         assert!(!entry.optimised);
         assert_eq!(entry.metadata_offset, None);
-        assert!(read_entry(&mut Cursor::new(bytes), &[7; 8], Some(48000)).is_err());
     }
 }

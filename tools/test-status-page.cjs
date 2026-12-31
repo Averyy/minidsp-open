@@ -8,7 +8,9 @@ function page() {
   const elements = new Map();
   class Element {
     constructor(fragment = false) { this.children = []; this.fragment = fragment; this.textContent = ''; this.classes = new Set(); this.classList = {add: value => this.classes.add(value)}; this.replacements = 0; }
-    replaceChildren() { this.children = []; this.replacements++; }
+    replaceChildren(...children) { this.children = children; this.replacements++; }
+    append(...children) { this.children.push(...children); }
+    querySelectorAll() { return this.children.flatMap(label => label.children).filter(box => box.checked); }
     appendChild(child) { this.children.push(...(child.fragment ? child.children : [child])); }
   }
   const document = {
@@ -86,4 +88,24 @@ test('fractional volume is rejected before submitting or confirming playback', a
     assert.deepEqual(paths, ['GET /settings']);
     assert.deepEqual(confirms, []);
   }
+});
+
+test('outputs for BEQ filters are offered only when the inputs hold too few', async () => {
+  const p = page();
+  let stored = {inputBands:10, outputCount:4, outputs:[], serial:1}, saved;
+  p.context.fetch = async (path, options = {}) => {
+    assert.equal(path, '/settings/beq-outputs');
+    if (options.method === 'POST') stored = {...stored, ...(saved = JSON.parse(options.body))};
+    return {ok:true, status:200, json:async () => stored};
+  };
+  await p.evaluate('readBeq(1)');
+  assert.equal(p.element('beq').hidden, true);
+  stored = {inputBands:0, outputCount:4, outputs:[1], serial:2};
+  await p.evaluate('readBeq(2)');
+  assert.equal(p.element('beq').hidden, false);
+  const boxes = p.element('beq-outputs').children.map(label => label.children[0]);
+  assert.deepEqual(boxes.map(box => box.checked), [false, true, false, false]);
+  boxes[3].checked = true;
+  await p.element('beq-form').onsubmit({preventDefault() {}});
+  assert.deepEqual(saved, {outputs:[1, 3], serial:2});
 });

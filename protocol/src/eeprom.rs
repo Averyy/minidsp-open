@@ -10,16 +10,14 @@
 //! | 0xFFA3  | 1-9  | Verify-program status + destroy-protect byte|
 //! | 0xFFA9  | 1    | AudioSrcChanged unsolicited notification    |
 //! | 0xFFC8  | 16   | Modification tokens (4 preset slots × 4 B)  |
-//! | 0xFFCA  | 6    | Per-source volume offset base               |
 //! | 0xFFD8  | 4    | [active_preset, source, volume, mute]       |
 //! | 0xFFD9  | 1    | Current source (also covered by 0xFFD8[+1]) |
 //! | 0xFFDA  | 2    | Master volume + mute (also via 0xFFD8[+2])  |
 //! | 0xFFE0  | 1    | Master FIR bypass                           |
-//! | 0xFFE8  | 5    | Display idle / brightness settings          |
+//! | 0xFFE8  | 2    | Display idle time, brightness               |
 //! | 0xFFEA  | 1–4  | Selectable audio source bitmap (LE, 1 bit/ID)|
 //! | 0xFFED  | 1    | DRE (Dynamic Range Enhancement) status      |
 //! | 0xFFFE  | 2    | Serial number (big-endian u16, + 900000)    |
-//! | 0xFE00  | var  | Per-source volume offset values (legacy)    |
 
 use crate::source::{Source, SourceMap};
 
@@ -179,9 +177,6 @@ pub const fn token_addr_for_slot(slot: u8) -> (u8, u8) {
     (hi, lo + slot * TOKEN_SIZE_BYTES)
 }
 
-/// Volume offset per source EEPROM base address (0xFFCA).
-pub const VOLUME_OFFSETS_ADDR: (u8, u8) = (0xFF, 0xCA);
-
 /// Master status EEPROM address (0xFFD8). 4 bytes: preset, source, vol, mute.
 pub const MASTER_STATUS_ADDR: (u8, u8) = (0xFF, 0xD8);
 
@@ -201,7 +196,7 @@ pub const MASTER_VOL_MUTE_ADDR: (u8, u8) = (0xFF, 0xDA);
 /// Master FIR bypass state (0xFFE0, 1 byte).
 pub const MASTER_FIR_BYPASS_ADDR: (u8, u8) = (0xFF, 0xE0);
 
-/// Display idle / brightness settings (0xFFE8, 5 bytes).
+/// Display idle / brightness settings (0xFFE8, 2 bytes).
 pub const DISPLAY_IDLE_ADDR: (u8, u8) = (0xFF, 0xE8);
 
 /// DRE (Dynamic Range Enhancement) status byte (0xFFED).
@@ -259,14 +254,6 @@ impl MasterStatusRaw {
     pub fn is_muted(&self) -> bool {
         self.mute != 0
     }
-}
-
-/// Extended status includes Dirac state and other fields from additional EEPROM reads.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ExtendedStatus {
-    pub master: MasterStatusRaw,
-    /// Dirac bypass state: Some(false) = Dirac active, Some(true) = bypassed, None = not supported.
-    pub dirac: Option<bool>,
 }
 
 /// Parse DSP version from EEPROM read at 0xFFA1.

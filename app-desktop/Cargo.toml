@@ -22,6 +22,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 axum = { workspace = true }
 urlencoding = "2"
+hound = "3.5"
 toml = "0.8"
 shlex = "1"
 socket2 = { version = "0.5", features = ["all"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,24 +1,28 @@
-# ESP32-S3 Hardware Reference
+# ESP32 Board Hardware
 
-## Dev Board
+Which ESP32-S3 board the firmware needs, how to prepare it and how to connect it.
 
-ESP32-S3 N16R8 (16 MB flash, 8 MB PSRAM): https://www.aliexpress.com/item/1005008752956562.html
+## Board
 
-Select the **N16R8** variant. The N8R2 (2 MB PSRAM) is too constrained for USB audio + WiFi + HID simultaneously.
+ESP32-S3 **N16R8**. The project uses this one: https://www.aliexpress.com/item/1005008752956562.html. Select the N16R8 variant.
 
-## Enable USB OTG Mode
+| Part | Needed for |
+|---|---|
+| 16 MB flash | two 3 MB firmware slots, and the ezBEQ page and catalogue ([partitions](ref-esp32-boot.md#partitions)) |
+| 8 MB PSRAM | WiFi, HTTP server, USB control and USB audio at the same time. The N8R2 variant with 2 MB is too small |
+| Native USB OTG port | the MiniDSP: the board is the USB host for control and audio |
+| Second USB port with a serial chip | power, flashing, serial console |
 
-On most dev boards (this one included) there's 2 solder pads on the back of the ESP32 that need to be bridged together so that the device will supply 5v on the OTG (left) USB port. In order for the device to connect to the ESP32 this must be done.
+## Connecting it
 
-## Why N16R8
+1. Bridge the two OTG solder pads on the back of the board. Without that the OTG port supplies no 5 V, and the MiniDSP doesn't connect. Most boards of this type have these pads.
+2. Connect the OTG port, the left one, to the MiniDSP.
+3. Power the board through its other USB port.
 
-- 8 MB PSRAM: room for USB audio ring buffers, WiFi stack, HID control, HTTP server
-- 16 MB flash: room for firmware + any future features
-- Native USB OTG: USB host mode for miniDSP HID control + audio output
-- Full Speed USB (12 Mbps): enough bandwidth for 48kHz/24-bit/stereo (2.3 Mbps)
+What the LED shows is in [status LED](ref-rgb-led.md). The BOOT button clears the password and WiFi ([recovery](ref-esp32-boot.md#password-and-wifi-recovery)).
 
-## Key Findings
+## USB
 
-- **XMOS AUDIO_CLASS_FALLBACK is disabled by default** in the XMOS reference firmware. miniDSP almost certainly did not enable it (no PS4/PS5 support, Windows driver named "UAC2", no changelog mentions). The miniDSP will likely present UAC2-only descriptors at Full Speed.
-- **USB audio output uses `averyy/usb_host_uac2` from the ESP Component Registry**, pinned in `app-esp32/Cargo.toml`. A local esp-uac2-host checkout is only needed for driver or simulator development; see [CONTRIBUTING.md](../CONTRIBUTING.md#usb-audio-driver-development).
-- If by some chance UAC1 fallback IS present, Espressif's existing `usb_host_uac` v1.3.3 handles everything.
+- The port runs at Full Speed (12 Mbps). Stereo at 48 kHz and 24 bit takes 2.3 Mbps of that.
+- Audio needs USB Audio Class 2 (UAC2) on the MiniDSP. The driver is `averyy/usb_host_uac2` from the ESP Component Registry, pinned in `app-esp32/Cargo.toml`. A 2x4 HD plays through it ([measurements](../PROGRESS.md#checked-on-a-2x4-hd)); no other model has been tried.
+- Only work on the driver or its MiniDSP simulator needs a copy of esp-uac2-host ([how](../CONTRIBUTING.md#usb-audio-driver-development)).

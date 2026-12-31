@@ -11,7 +11,7 @@ members = [
 exclude = ["app-esp32"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Averyy/minidsp-open"
@@ -28,9 +28,11 @@ axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive"] }
 bytes = "1"
 tokio-tungstenite = { version = "0.24", features = ["connect"] }
-time = { version = "0.3", features = ["formatting"] }
 
 # Internal crates
 minidsp-protocol = { path = "protocol" }
 minidsp = { path = "minidsp" }
 minidsp-daemon = { path = "daemon" }
+
+[profile.dev.package.minidsp-protocol]
+opt-level = 2

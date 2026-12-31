@@ -1,5 +1,5 @@
 # Name,   Type, SubType,  Offset,   Size, Flags
-# Two 3 MB app slots for OTA (release firmware is ~2.5 MB) and a ~9.9 MB
+# Two 3 MB app slots for OTA (release firmware is ~2.8 MB) and a ~9.9 MB
 # LittleFS data partition for the ezBEQ UI and catalogue. nvs and phy_init
 # keep their original offsets so WiFi credentials survive the layout change.
 nvs,      data, nvs,      0x9000,   0x6000,

@@ -26,6 +26,8 @@ const LINEAR_LOG_CROSSOVER_HZ: f32 = 10.0;
 const DEFAULT_SAMPLE_RATE_HZ: u32 = 48_000;
 const DEFAULT_PREAMBLE_LEVEL_DBFS: f32 = -60.0;
 pub(crate) const CHANNELS: usize = 2;
+/// How long a stopped `/play` signal takes to fade to silence.
+const STOP_FADE_SEC: f32 = 0.03;
 const FAST_SIN_TABLE_SIZE: usize = 512;
 const SWEEP_DELTA_REANCHOR_SAMPLES: usize = 1024;
 /// Upper bounds that keep every sample count and offset representable in a
@@ -134,6 +136,10 @@ pub struct PlayRequest {
     pub sample_rate: u32,
     #[cfg_attr(feature = "std", serde(default))]
     pub bit_depth: BitDepth,
+    /// Peak level of the sweep and its markers. The preamble keeps its own
+    /// fixed level.
+    #[cfg_attr(feature = "std", serde(default, alias = "level_dbfs"))]
+    pub level_dbfs: f32,
     #[cfg_attr(feature = "std", serde(skip))]
     pub resolved_sweep: SweepParams,
     #[cfg_attr(feature = "std", serde(skip))]
@@ -161,6 +167,7 @@ impl Default for PlayRequest {
             decay_sec: DEFAULT_DECAY_SEC,
             sample_rate: DEFAULT_SAMPLE_RATE_HZ,
             bit_depth: BitDepth::default(),
+            level_dbfs: 0.0,
             resolved_sweep: SweepParams::default(),
             resolved_tone_burst: ToneBurstParams::default(),
             resolved_tail_tone_burst: None,
@@ -239,6 +246,7 @@ pub struct PlaybackRunStatus {
 pub enum PlaybackRunState {
     Playing,
     Completed,
+    Stopped,
     Failed,
 }
 
@@ -254,10 +262,12 @@ impl PlaybackRunStatus {
         }
     }
 
-    /// Settle a run: completed, or failed with `error`.
-    pub fn finish(&mut self, error: Option<String>) {
+    /// Settle a run: completed, stopped early, or failed with `error`.
+    pub fn finish(&mut self, error: Option<String>, stopped: bool) {
         self.state = if error.is_some() {
             PlaybackRunState::Failed
+        } else if stopped {
+            PlaybackRunState::Stopped
         } else {
             PlaybackRunState::Completed
         };
@@ -412,13 +422,19 @@ impl PlaybackPlan {
         })
     }
 
-    pub fn diagnostic_tail_marker(
-        tone: ToneBurstParams,
-        sample_rate: u32,
-        bit_depth: BitDepth,
-        decay_sec: f32,
-    ) -> Result<Self, PlaybackError> {
-        validate_sample_rate(sample_rate)?;
+    /// Only the marker and the decay of `request`, at its level.
+    pub fn diagnostic_tail_marker(request: PlayRequest) -> Result<Self, PlaybackError> {
+        validate_sample_rate(request.sample_rate)?;
+        validate_level(request.level_dbfs)?;
+        let PlayRequest {
+            sample_rate,
+            decay_sec,
+            ..
+        } = request;
+        let tone = ToneBurstParams {
+            frequency: request.marker_frequency_hz,
+            cycles: request.marker_cycles,
+        };
         if !decay_sec.is_finite() || decay_sec > MAX_SEGMENT_SEC {
             return Err(PlaybackError::InvalidRequest(
                 "segment durations must be finite and at most 600 s",
@@ -442,8 +458,9 @@ impl PlaybackPlan {
 
         let request = PlayRequest {
             sample_rate,
-            bit_depth,
+            bit_depth: request.bit_depth,
             decay_sec,
+            level_dbfs: request.level_dbfs,
             resolved_tail_tone_burst: Some(tone),
             ..PlayRequest::default()
         };
@@ -528,7 +545,13 @@ impl PlaybackPlan {
             cursor: 0,
             sweep_phase: 0.0,
             sweep_phase_delta: self.sweep_phase_delta_at(0),
+            level: self.level(),
+            stop: None,
         }
+    }
+
+    fn level(&self) -> f32 {
+        db_to_linear(self.request.level_dbfs)
     }
 
     /// Phase advance from log-section sample `log_index` to the next one,
@@ -550,29 +573,31 @@ impl PlaybackPlan {
         }
         if index < self.preamble_samples + self.tone_burst_samples {
             let local = index - self.preamble_samples;
-            return tone_burst_sample(
-                local,
-                self.request.sample_rate,
-                self.request.resolved_tone_burst,
-            );
+            return self.level()
+                * tone_burst_sample(
+                    local,
+                    self.request.sample_rate,
+                    self.request.resolved_tone_burst,
+                );
         }
         if index < offsets.sweep_offset_samples {
             return 0.0;
         }
         if index < offsets.sweep_offset_samples + self.sweep_samples {
             let local = index - offsets.sweep_offset_samples;
-            return sweep_sample(local, self);
+            return self.level() * sweep_sample(local, self);
         }
         if let Some(tail_offset) = offsets.tail_tone_burst_offset_samples
             && index >= tail_offset
             && index < tail_start + self.tail_tone_burst_samples
         {
             let local = index - tail_offset;
-            return tone_burst_sample(
-                local,
-                self.request.sample_rate,
-                self.request.resolved_tail_tone_burst.unwrap_or_default(),
-            );
+            return self.level()
+                * tone_burst_sample(
+                    local,
+                    self.request.sample_rate,
+                    self.request.resolved_tail_tone_burst.unwrap_or_default(),
+                );
         }
         // Decay section: silence (post-sweep quiet period).
         0.0
@@ -631,17 +656,31 @@ pub struct PlaybackGenerator {
     cursor: usize,
     sweep_phase: f32,
     sweep_phase_delta: f32,
+    level: f32,
+    stop: Option<StopFade>,
+}
+
+/// The fade that ends a signal early, in samples from the signal's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StopFade {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Segment {
+    Preamble,
+    Tone(ToneBurstParams),
+    Sweep,
+    Silence,
 }
 
 impl PlaybackGenerator {
-    pub fn fill_pcm_bytes(&mut self, out: &mut [u8]) -> usize {
-        let frame_bytes = self.plan.layout().frame_bytes();
-        let available_frames = out.len() / frame_bytes;
-        let remaining_frames = self.remaining_samples();
-        let frames = available_frames.min(remaining_frames);
-        let bytes_to_write = frames * frame_bytes;
-        let preamble_end = self.plan.preamble_samples;
-        let tone_end = preamble_end + self.plan.tone_burst_samples;
+    /// The segment holding sample `index`, with its first sample and its end.
+    fn segment_at(&self, index: usize) -> (Segment, usize, usize) {
+        let request = &self.plan.request;
+        let tone_start = self.plan.preamble_samples;
+        let tone_end = tone_start + self.plan.tone_burst_samples;
         let sweep_start = self.offsets.sweep_offset_samples;
         let sweep_end = sweep_start + self.plan.sweep_samples;
         let tail_start = self
@@ -649,132 +688,87 @@ impl PlaybackGenerator {
             .tail_tone_burst_offset_samples
             .unwrap_or(sweep_end);
         let tail_end = tail_start + self.plan.tail_tone_burst_samples;
-        let sample_rate = self.plan.request.sample_rate;
-        let tone = self.plan.request.resolved_tone_burst;
-        let tail_tone = self
-            .plan
-            .request
-            .resolved_tail_tone_burst
-            .unwrap_or_default();
-        let mut frame_cursor = 0usize;
+        if index < tone_start {
+            (Segment::Preamble, 0, tone_start)
+        } else if index < tone_end {
+            (
+                Segment::Tone(request.resolved_tone_burst),
+                tone_start,
+                tone_end,
+            )
+        } else if index < sweep_start {
+            (Segment::Silence, tone_end, sweep_start)
+        } else if index < sweep_end {
+            (Segment::Sweep, sweep_start, sweep_end)
+        } else if index < tail_start {
+            (Segment::Silence, sweep_end, tail_start)
+        } else if index < tail_end {
+            (
+                Segment::Tone(request.resolved_tail_tone_burst.unwrap_or_default()),
+                tail_start,
+                tail_end,
+            )
+        } else {
+            (Segment::Silence, tail_end, usize::MAX)
+        }
+    }
 
-        match self.plan.layout().bit_depth {
-            BitDepth::Pcm16 => {
-                while frame_cursor < frames {
-                    let index = self.cursor + frame_cursor;
-                    let frame_offset = frame_cursor * frame_bytes;
-                    if index < preamble_end {
-                        let segment_frames = (preamble_end - index).min(frames - frame_cursor);
-                        fill_preamble_pcm16(
-                            index,
-                            &mut out[frame_offset..frame_offset + segment_frames * frame_bytes],
-                        );
-                        frame_cursor += segment_frames;
-                    } else if index < tone_end {
-                        let segment_frames = (tone_end - index).min(frames - frame_cursor);
-                        fill_tone_pcm16(
-                            index - preamble_end,
-                            segment_frames,
-                            sample_rate,
-                            tone,
-                            &mut out[frame_offset..frame_offset + segment_frames * frame_bytes],
-                        );
-                        frame_cursor += segment_frames;
-                    } else if index < sweep_start {
-                        let segment_frames = (sweep_start - index).min(frames - frame_cursor);
-                        out[frame_offset..frame_offset + segment_frames * frame_bytes].fill(0);
-                        frame_cursor += segment_frames;
-                    } else if index < sweep_end {
-                        let segment_frames = (sweep_end - index).min(frames - frame_cursor);
-                        fill_sweep_pcm16(
-                            self,
-                            index - sweep_start,
-                            &mut out[frame_offset..frame_offset + segment_frames * frame_bytes],
-                        );
-                        frame_cursor += segment_frames;
-                    } else if index < tail_start {
-                        let segment_frames = (tail_start - index).min(frames - frame_cursor);
-                        out[frame_offset..frame_offset + segment_frames * frame_bytes].fill(0);
-                        frame_cursor += segment_frames;
-                    } else if index < tail_end {
-                        let segment_frames = (tail_end - index).min(frames - frame_cursor);
-                        fill_tone_pcm16(
-                            index - tail_start,
-                            segment_frames,
-                            sample_rate,
-                            tail_tone,
-                            &mut out[frame_offset..frame_offset + segment_frames * frame_bytes],
-                        );
-                        frame_cursor += segment_frames;
-                    } else {
-                        out[frame_offset..bytes_to_write].fill(0);
-                        break;
-                    }
+    pub fn fill_pcm_bytes(&mut self, out: &mut [u8]) -> usize {
+        let layout = self.plan.layout();
+        let frame_bytes = layout.frame_bytes();
+        let frames = (out.len() / frame_bytes).min(self.remaining_samples());
+        let out = &mut out[..frames * frame_bytes];
+        let first = self.cursor;
+
+        let mut done = 0;
+        while done < frames {
+            let index = first + done;
+            let (segment, start, end) = self.segment_at(index);
+            let count = (end - index).min(frames - done);
+            let local = index - start;
+            let chunk = &mut out[done * frame_bytes..(done + count) * frame_bytes];
+            match (segment, layout.bit_depth) {
+                (Segment::Preamble, BitDepth::Pcm16) => fill_preamble_pcm16(local, chunk),
+                (Segment::Preamble, BitDepth::Pcm24) => fill_preamble_pcm24(local, chunk),
+                (Segment::Tone(tone), BitDepth::Pcm16) => {
+                    fill_tone_pcm16(local, count, layout.sample_rate, tone, self.level, chunk)
                 }
-            }
-            BitDepth::Pcm24 => {
-                while frame_cursor < frames {
-                    let index = self.cursor + frame_cursor;
-                    let frame_offset = frame_cursor * frame_bytes;
-                    if index < preamble_end {
-                        let segment_frames = (preamble_end - index).min(frames - frame_cursor);
-                        fill_preamble_pcm24(
-                            index,
-                            &mut out[frame_offset..frame_offset + segment_frames * frame_bytes],
-                        );
-                        frame_cursor += segment_frames;
-                    } else if index < tone_end {
-                        let segment_frames = (tone_end - index).min(frames - frame_cursor);
-                        fill_tone_pcm24(
-                            index - preamble_end,
-                            segment_frames,
-                            sample_rate,
-                            tone,
-                            &mut out[frame_offset..frame_offset + segment_frames * frame_bytes],
-                        );
-                        frame_cursor += segment_frames;
-                    } else if index < sweep_start {
-                        let segment_frames = (sweep_start - index).min(frames - frame_cursor);
-                        out[frame_offset..frame_offset + segment_frames * frame_bytes].fill(0);
-                        frame_cursor += segment_frames;
-                    } else if index < sweep_end {
-                        let segment_frames = (sweep_end - index).min(frames - frame_cursor);
-                        fill_sweep_pcm24(
-                            self,
-                            index - sweep_start,
-                            &mut out[frame_offset..frame_offset + segment_frames * frame_bytes],
-                        );
-                        frame_cursor += segment_frames;
-                    } else if index < tail_start {
-                        let segment_frames = (tail_start - index).min(frames - frame_cursor);
-                        out[frame_offset..frame_offset + segment_frames * frame_bytes].fill(0);
-                        frame_cursor += segment_frames;
-                    } else if index < tail_end {
-                        let segment_frames = (tail_end - index).min(frames - frame_cursor);
-                        fill_tone_pcm24(
-                            index - tail_start,
-                            segment_frames,
-                            sample_rate,
-                            tail_tone,
-                            &mut out[frame_offset..frame_offset + segment_frames * frame_bytes],
-                        );
-                        frame_cursor += segment_frames;
-                    } else {
-                        out[frame_offset..bytes_to_write].fill(0);
-                        break;
-                    }
+                (Segment::Tone(tone), BitDepth::Pcm24) => {
+                    fill_tone_pcm24(local, count, layout.sample_rate, tone, self.level, chunk)
                 }
+                (Segment::Sweep, BitDepth::Pcm16) => fill_sweep_pcm16(self, local, chunk),
+                (Segment::Sweep, BitDepth::Pcm24) => fill_sweep_pcm24(self, local, chunk),
+                (Segment::Silence, _) => chunk.fill(0),
             }
+            done += count;
         }
 
+        if let Some(stop) = self.stop {
+            stop.apply(first, layout, out);
+        }
         self.cursor += frames;
-        bytes_to_write
+        out.len()
+    }
+
+    /// Fade to silence over about 30 ms from the next sample, then end.
+    /// Idempotent, and without effect once the signal has finished.
+    pub fn request_stop(&mut self) {
+        if self.stop.is_none() && !self.is_finished() {
+            self.stop = Some(StopFade::new(
+                self.cursor,
+                self.offsets.total_samples,
+                self.plan.request.sample_rate,
+            ));
+        }
+    }
+
+    pub const fn was_stopped(&self) -> bool {
+        self.stop.is_some()
     }
 
     pub fn remaining_samples(&self) -> usize {
-        self.plan
-            .offsets()
-            .total_samples
+        self.stop
+            .map_or(self.offsets.total_samples, |stop| stop.end)
             .saturating_sub(self.cursor)
     }
 
@@ -829,12 +823,43 @@ impl PlaybackGenerator {
             s
         };
         sample
+            * self.level
             * sweep_gain(
                 index,
                 self.plan.sweep_samples,
                 self.fade_in_samples,
                 self.fade_out_samples,
             )
+    }
+}
+
+impl StopFade {
+    /// Fade over about 30 ms from sample `start` of a signal of
+    /// `total_samples`.
+    fn new(start: usize, total_samples: usize, sample_rate: u32) -> Self {
+        let length = seconds_to_samples(STOP_FADE_SEC, sample_rate);
+        Self {
+            start,
+            end: (start + length).min(total_samples),
+        }
+    }
+
+    /// Scale already encoded frames, the first of which is `first_sample`.
+    fn apply(self, first_sample: usize, layout: SampleLayout, pcm: &mut [u8]) {
+        let length = self.end - self.start;
+        for (index, frame) in pcm.chunks_exact_mut(layout.frame_bytes()).enumerate() {
+            let gain = raised_cosine_fade_out_gain(first_sample + index - self.start, length);
+            match layout.bit_depth {
+                BitDepth::Pcm16 => {
+                    let sample = i16::from_le_bytes([frame[0], frame[1]]);
+                    write_pcm16_stereo((f32::from(sample) * gain) as i16, frame);
+                }
+                BitDepth::Pcm24 => {
+                    let sample = i32::from_le_bytes([0, frame[0], frame[1], frame[2]]) >> 8;
+                    write_pcm24_stereo((sample as f32 * gain) as i32, frame);
+                }
+            }
+        }
     }
 }
 
@@ -855,14 +880,12 @@ fn fill_tone_pcm16(
     frames: usize,
     sample_rate: u32,
     tone: ToneBurstParams,
+    level: f32,
     out: &mut [u8],
 ) {
     for frame_idx in 0..frames {
-        let sample = quantize_pcm16(tone_burst_sample(
-            start_index + frame_idx,
-            sample_rate,
-            tone,
-        ));
+        let sample =
+            quantize_pcm16(level * tone_burst_sample(start_index + frame_idx, sample_rate, tone));
         let frame_offset = frame_idx * 4;
         write_pcm16_stereo(sample, &mut out[frame_offset..frame_offset + 4]);
     }
@@ -873,14 +896,12 @@ fn fill_tone_pcm24(
     frames: usize,
     sample_rate: u32,
     tone: ToneBurstParams,
+    level: f32,
     out: &mut [u8],
 ) {
     for frame_idx in 0..frames {
-        let sample = quantize_pcm24(tone_burst_sample(
-            start_index + frame_idx,
-            sample_rate,
-            tone,
-        ));
+        let sample =
+            quantize_pcm24(level * tone_burst_sample(start_index + frame_idx, sample_rate, tone));
         let frame_offset = frame_idx * 6;
         write_pcm24_stereo(sample, &mut out[frame_offset..frame_offset + 6]);
     }
@@ -966,6 +987,7 @@ pub(crate) fn default_sample_rate_hz() -> u32 {
 
 fn validate_request(request: &PlayRequest) -> Result<(), PlaybackError> {
     validate_sample_rate(request.sample_rate)?;
+    validate_level(request.level_dbfs)?;
     if !request.resolved_sweep.f1.is_finite() || !request.resolved_sweep.f2.is_finite() {
         return Err(PlaybackError::InvalidRequest(
             "frequencies and cycle counts must be finite",
@@ -1046,6 +1068,15 @@ pub(crate) fn validate_sample_rate(sample_rate: u32) -> Result<(), PlaybackError
     if sample_rate > MAX_SAMPLE_RATE_HZ {
         return Err(PlaybackError::InvalidRequest(
             "sampleRate must be at most 384000",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_level(level_dbfs: f32) -> Result<(), PlaybackError> {
+    if !level_dbfs.is_finite() || level_dbfs > 0.0 {
+        return Err(PlaybackError::InvalidRequest(
+            "levelDbfs must be a number at or below 0",
         ));
     }
     Ok(())
@@ -1759,15 +1790,10 @@ mod tests {
 
     #[test]
     fn diagnostic_tail_marker_starts_at_zero_without_sweep() {
-        let plan = PlaybackPlan::diagnostic_tail_marker(
-            ToneBurstParams {
-                frequency: 80.0,
-                cycles: 3.0,
-            },
-            48_000,
-            BitDepth::Pcm16,
-            2.0,
-        )
+        let plan = PlaybackPlan::diagnostic_tail_marker(PlayRequest {
+            marker_cycles: 3.0,
+            ..PlayRequest::default()
+        })
         .unwrap();
         let offsets = plan.offsets();
         assert_eq!(offsets.sweep_offset_samples, 0);
@@ -1865,14 +1891,112 @@ mod tests {
             );
         }
         assert!(
-            PlaybackPlan::diagnostic_tail_marker(
-                ToneBurstParams::default(),
-                48_000,
-                BitDepth::Pcm16,
-                1e20,
-            )
+            PlaybackPlan::diagnostic_tail_marker(PlayRequest {
+                decay_sec: 1e20,
+                ..PlayRequest::default()
+            })
             .is_err()
         );
+    }
+
+    fn render(plan: &PlaybackPlan) -> Vec<i16> {
+        let mut pcm = vec![0u8; plan.offsets().total_samples * 4];
+        assert_eq!(plan.generator().fill_pcm_bytes(&mut pcm), pcm.len());
+        pcm.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
+            .collect()
+    }
+
+    fn peak(samples: &[i16]) -> f32 {
+        samples
+            .iter()
+            .map(|sample| f32::from(sample.unsigned_abs()))
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn level_lowers_the_sweep_and_its_markers_without_moving_them() {
+        let quiet: PlayRequest = serde_json::from_value(json!({"level_dbfs": -20})).unwrap();
+        assert_eq!(
+            quiet,
+            serde_json::from_value(json!({"levelDbfs": -20})).unwrap()
+        );
+        let loud = PlaybackPlan::build(PlayRequest::default()).unwrap();
+        for (loud, quiet) in [
+            (loud, PlaybackPlan::build(quiet.clone()).unwrap()),
+            (
+                PlaybackPlan::diagnostic_tail_marker(PlayRequest::default()).unwrap(),
+                PlaybackPlan::diagnostic_tail_marker(quiet).unwrap(),
+            ),
+        ] {
+            let offsets = loud.offsets();
+            assert_eq!(quiet.offsets(), offsets);
+            let (loud_pcm, quiet_pcm) = (render(&loud), render(&quiet));
+            let sweep = offsets.sweep_offset_samples;
+            let tail = offsets.tail_tone_burst_offset_samples.unwrap();
+            for range in [
+                offsets.tone_burst_offset_samples..sweep,
+                sweep..tail,
+                tail..offsets.total_samples,
+            ] {
+                let expected = peak(&loud_pcm[range.clone()]) / 10.0;
+                assert!((peak(&quiet_pcm[range]) - expected).abs() <= 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn level_above_full_scale_or_not_a_number_is_refused() {
+        for level_dbfs in [0.1, f32::NAN, f32::NEG_INFINITY] {
+            let request = PlayRequest {
+                level_dbfs,
+                ..PlayRequest::default()
+            };
+            assert!(PlaybackPlan::build(request.clone()).is_err());
+            assert!(PlaybackPlan::diagnostic_tail_marker(request).is_err());
+        }
+    }
+
+    #[test]
+    fn stopping_fades_to_silence_within_30_ms_and_ends_the_signal() {
+        for bit_depth in [BitDepth::Pcm16, BitDepth::Pcm24] {
+            let plan = PlaybackPlan::build(PlayRequest {
+                bit_depth,
+                ..PlayRequest::default()
+            })
+            .unwrap();
+            let frame_bytes = plan.layout().frame_bytes();
+            let mut generator = plan.generator();
+            let played = plan.offsets().sweep_offset_samples + 100_000;
+            generator.fill_pcm_bytes(&mut vec![0; played * frame_bytes]);
+            generator.request_stop();
+            generator.request_stop();
+            let mut pcm = Vec::new();
+            while !generator.is_finished() {
+                let mut chunk = vec![0; 96 * frame_bytes];
+                let written = generator.fill_pcm_bytes(&mut chunk);
+                pcm.extend_from_slice(&chunk[..written]);
+            }
+            assert!(generator.was_stopped());
+            assert_eq!(pcm.len() / frame_bytes, 1440);
+            let sample = |index: usize| {
+                let at = index * frame_bytes + frame_bytes / 2;
+                f32::from(i16::from_le_bytes([pcm[at - 2], pcm[at - 1]])) / 32767.0
+            };
+            for index in 0..1440 {
+                let gain = raised_cosine_fade_out_gain(index, 1440);
+                assert!((sample(index) - gain * plan.sample_at(played + index)).abs() < 0.05);
+            }
+            assert_eq!(sample(1439), 0.0);
+        }
+
+        let plan = PlaybackPlan::build(PlayRequest::default()).unwrap();
+        let mut generator = plan.generator();
+        generator.fill_pcm_bytes(&mut vec![0; plan.offsets().total_samples * 4]);
+        generator.request_stop();
+        assert!(!generator.was_stopped());
     }
 
     #[test]
@@ -1905,7 +2029,7 @@ mod tests {
             })
         );
 
-        run.finish(Some("unplugged".into()));
+        run.finish(Some("unplugged".into()), true);
         run.source_restore_error = Some("restore failed".into());
         assert_eq!(
             serde_json::to_value(&run).unwrap(),
@@ -1918,6 +2042,8 @@ mod tests {
                 "sourceRestoreError": "restore failed"
             })
         );
+        run.finish(None, true);
+        assert_eq!(serde_json::to_value(&run).unwrap()["state"], "stopped");
         assert_eq!(
             serde_json::to_value(PlaybackStatus::default()).unwrap(),
             serde_json::json!({ "playing": false })

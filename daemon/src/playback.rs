@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 
 const START_TIMEOUT: Duration = Duration::from_secs(2);
+const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlaybackError {
@@ -39,6 +40,7 @@ pub enum PlaybackError {
 pub fn run_playback(
     device: cpal::Device,
     plan: PlaybackPlan,
+    generator: Arc<Mutex<PlaybackGenerator>>,
     source_changed: bool,
     previous_source: Option<String>,
     on_started: impl FnOnce(&PlayResponse),
@@ -60,7 +62,7 @@ pub fn run_playback(
     let result = run_pcm(
         device,
         layout,
-        Arc::new(Mutex::new(plan.generator())),
+        generator,
         Arc::new(AtomicI64::new(0)),
         |started_at_us| {
             let response = PlayResponse {
@@ -156,6 +158,16 @@ fn run_pcm<G: PcmSource>(
         if let Some(err) = lifecycle.take_error() {
             return Err(PlaybackError::StreamError(err));
         }
+        let idle = lifecycle
+            .last_callback
+            .lock()
+            .expect("callback mutex poisoned")
+            .is_some_and(|at| at.elapsed() > STALL_TIMEOUT);
+        if idle {
+            return Err(PlaybackError::StreamError(
+                "the audio output stopped asking for samples".into(),
+            ));
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
     if let Some(err) = lifecycle.take_error() {
@@ -189,6 +201,7 @@ struct PlaybackLifecycle {
     started_at_us: Mutex<Option<i64>>,
     error: Mutex<Option<String>>,
     drain_deadline: Mutex<Option<Instant>>,
+    last_callback: Mutex<Option<Instant>>,
     cv: Condvar,
 }
 
@@ -298,7 +311,11 @@ fn matching_output_index(
     let outputs: Vec<_> = names
         .iter()
         .enumerate()
-        .filter(|(_, name)| name.to_lowercase().contains("minidsp"))
+        .filter(|(_, name)| {
+            let name = name.to_lowercase();
+            name.contains("minidsp")
+                && hint.is_none_or(|hint| !hint.is_empty() && name.contains(&hint.to_lowercase()))
+        })
         .collect();
     if outputs.len() != 1 {
         return Err(fail());
@@ -313,12 +330,7 @@ fn matching_output_index(
     };
     let product = normalize(product);
     let product = product.strip_prefix("minidsp").unwrap_or(&product);
-    if product.is_empty()
-        || !normalize(name).contains(product)
-        || hint.is_some_and(|hint| {
-            hint.is_empty() || !name.to_lowercase().contains(&hint.to_lowercase())
-        })
-    {
+    if product.is_empty() || !normalize(name).contains(product) {
         return Err(fail());
     }
     Ok(index)
@@ -373,67 +385,76 @@ fn build_stream<G: PcmSource>(
         err_lifecycle.mark_error(err.to_string());
         err_finished.store(true, Ordering::SeqCst);
     };
+    let stream = Stream {
+        device,
+        config: config.config(),
+        bit_depth,
+        sample_rate,
+        generator,
+        lifecycle,
+        finished,
+    };
     match config.sample_format() {
-        cpal::SampleFormat::F32 => device
-            .build_output_stream(
-                &config.config(),
-                move |data: &mut [f32], info| {
-                    write_output_data(
-                        data,
-                        bit_depth,
-                        &generator,
-                        &lifecycle,
-                        &finished,
-                        info,
-                        sample_rate,
-                    )
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| PlaybackError::BuildStream(e.to_string())),
-        cpal::SampleFormat::I16 => device
-            .build_output_stream(
-                &config.config(),
-                move |data: &mut [i16], info| {
-                    write_output_data(
-                        data,
-                        bit_depth,
-                        &generator,
-                        &lifecycle,
-                        &finished,
-                        info,
-                        sample_rate,
-                    )
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| PlaybackError::BuildStream(e.to_string())),
-        cpal::SampleFormat::U16 => device
-            .build_output_stream(
-                &config.config(),
-                move |data: &mut [u16], info| {
-                    write_output_data(
-                        data,
-                        bit_depth,
-                        &generator,
-                        &lifecycle,
-                        &finished,
-                        info,
-                        sample_rate,
-                    )
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| PlaybackError::BuildStream(e.to_string())),
+        cpal::SampleFormat::F32 => stream.build::<f32>(err_fn),
+        cpal::SampleFormat::I16 => stream.build::<i16>(err_fn),
+        cpal::SampleFormat::U16 => stream.build::<u16>(err_fn),
         _ => Err(PlaybackError::UnsupportedSampleFormat),
     }
 }
 
+struct Stream<'a, G: PcmSource> {
+    device: &'a cpal::Device,
+    config: cpal::StreamConfig,
+    bit_depth: BitDepth,
+    sample_rate: u32,
+    generator: Arc<Mutex<G>>,
+    lifecycle: Arc<PlaybackLifecycle>,
+    finished: Arc<AtomicBool>,
+}
+
+impl<G: PcmSource> Stream<'_, G> {
+    fn build<T>(
+        self,
+        err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+    ) -> Result<cpal::Stream, PlaybackError>
+    where
+        T: cpal::SizedSample + cpal::FromSample<f32>,
+    {
+        let Self {
+            bit_depth,
+            sample_rate,
+            generator,
+            lifecycle,
+            finished,
+            ..
+        } = self;
+        let mut pcm = Vec::new();
+        self.device
+            .build_output_stream(
+                &self.config,
+                move |data: &mut [T], info| {
+                    write_output_data(
+                        data,
+                        &mut pcm,
+                        bit_depth,
+                        &generator,
+                        &lifecycle,
+                        &finished,
+                        info,
+                        sample_rate,
+                    )
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| PlaybackError::BuildStream(e.to_string()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_output_data<T, G: PcmSource>(
     data: &mut [T],
+    pcm: &mut Vec<u8>,
     bit_depth: BitDepth,
     generator: &Arc<Mutex<G>>,
     lifecycle: &Arc<PlaybackLifecycle>,
@@ -444,6 +465,10 @@ fn write_output_data<T, G: PcmSource>(
     T: cpal::Sample + cpal::FromSample<f32>,
 {
     let callback_at = Instant::now();
+    *lifecycle
+        .last_callback
+        .lock()
+        .expect("callback mutex poisoned") = Some(callback_at);
     let timestamp = info.timestamp();
     let latency = timestamp
         .playback
@@ -458,11 +483,12 @@ fn write_output_data<T, G: PcmSource>(
     let channels = 2usize;
     let frame_count = data.len() / channels;
     let bytes_per_frame = channels * bit_depth.bytes_per_sample();
-    let mut pcm = vec![0u8; frame_count * bytes_per_frame];
+    pcm.clear();
+    pcm.resize(frame_count * bytes_per_frame, 0);
 
     let (written, source_finished) = {
         let mut guard = generator.lock().expect("generator mutex poisoned");
-        let written = guard.fill_pcm_bytes(&mut pcm);
+        let written = guard.fill_pcm_bytes(pcm);
         (written, guard.is_finished())
     };
 
@@ -470,7 +496,7 @@ fn write_output_data<T, G: PcmSource>(
     for frame in 0..frame_count {
         for ch in 0..channels {
             let sample = if frame < frames_written {
-                decode_sample(&pcm, frame, ch, bit_depth)
+                decode_sample(pcm, frame, ch, bit_depth)
             } else {
                 0.0
             };
@@ -542,6 +568,11 @@ mod tests {
         assert!(select(&names, true, 1, Some("Built-in")).is_err());
         assert!(select(&names, true, 2, Some("2x4")).is_err());
         assert_eq!(select(&names, true, 1, Some("2x4")).unwrap(), 1);
+        let two = [
+            "miniDSP 2x4 HD: hw".to_string(),
+            "miniDSP 2x4 HD: plughw".to_string(),
+        ];
+        assert_eq!(select(&two, true, 1, Some("plughw")).unwrap(), 1);
     }
 
     #[test]

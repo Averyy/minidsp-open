@@ -17,7 +17,7 @@ use tokio::time::{Duration, interval};
 pub use minidsp_protocol::discovery::DiscoveryPacket as ProtocolDiscoveryPacket;
 
 const BROADCAST_INTERVAL: Duration = Duration::from_secs(1);
-const DISCOVERY_TARGETS: [Ipv4Addr; 2] = [Ipv4Addr::BROADCAST, Ipv4Addr::new(224, 0, 0, 250)];
+const MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 250);
 
 /// Run the UDP discovery broadcaster.
 ///
@@ -26,21 +26,6 @@ const DISCOVERY_TARGETS: [Ipv4Addr; 2] = [Ipv4Addr::BROADCAST, Ipv4Addr::new(224
 /// requiring a daemon restart. `override_ip` forces all per-interface sends
 /// to advertise that IP regardless of the interface's own address — useful
 /// when the daemon sits behind a NAT and needs to report its public IP.
-pub async fn broadcast_loop(
-    state: Arc<DaemonState>,
-    override_ip: Option<Ipv4Addr>,
-) -> std::io::Result<()> {
-    broadcast_loop_with_name(state, override_ip, None).await
-}
-
-pub async fn broadcast_loop_with_name(
-    state: Arc<DaemonState>,
-    override_ip: Option<Ipv4Addr>,
-    name: Option<String>,
-) -> std::io::Result<()> {
-    broadcast_loop_for_device(state, override_ip, name, None, None, None).await
-}
-
 pub async fn broadcast_loop_for_device(
     state: Arc<DaemonState>,
     override_ip: Option<Ipv4Addr>,
@@ -65,55 +50,81 @@ pub async fn broadcast_loop_for_device(
         let beacon =
             build_beacon_for_device(&state, primary_mac, name.as_deref(), index, serial).await;
 
-        let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
-        let mut sent_any = false;
-        for iface in &interfaces {
-            if iface.is_loopback() {
-                continue;
-            }
-            let if_addrs::IfAddr::V4(v4) = &iface.addr else {
-                continue;
-            };
-            let broadcast = v4.broadcast.unwrap_or(Ipv4Addr::BROADCAST);
-            let advertise_ip = override_ip.unwrap_or(v4.ip);
+        let interfaces: Vec<Interface> = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|iface| !iface.is_loopback())
+            .filter_map(|iface| match iface.addr {
+                if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.broadcast)),
+                _ => None,
+            })
+            .collect();
 
+        for send in beacon_sends(&interfaces, primary_address(), override_ip) {
             let mut packet = beacon.clone();
-            DiscoveryPacket::patch_ip(&mut packet, advertise_ip.octets());
-            if override_ip.is_some() {
-                patch_configured_mac(&mut packet, advertise_ip);
-            }
-
-            // Keep directed broadcasts for Wi-DG clients, and also use the
-            // global broadcast and Device Console multicast destinations.
-            let _ = socket2::SockRef::from(&socket).set_multicast_if_v4(&v4.ip);
-            let mut targets = DISCOVERY_TARGETS.to_vec();
-            if !targets.contains(&broadcast) {
-                targets.push(broadcast);
-            }
-            for ip in targets {
-                let target = SocketAddrV4::new(ip, discovery::DISCOVERY_PORT);
-                match socket.send_to(&packet, target).await {
-                    Ok(_) => sent_any = true,
-                    Err(e) => tracing::debug!(
-                        "UDP discovery: send to {target} via {} failed: {e}",
-                        iface.name
-                    ),
-                }
-            }
-        }
-
-        if !sent_any {
-            let mut packet = beacon.clone();
-            if let Some(ip) = override_ip {
+            if let Some(ip) = send.advertised {
                 DiscoveryPacket::patch_ip(&mut packet, ip.octets());
+            }
+            if let Some(ip) = override_ip {
                 patch_configured_mac(&mut packet, ip);
             }
-            for ip in DISCOVERY_TARGETS {
-                let target = SocketAddrV4::new(ip, discovery::DISCOVERY_PORT);
-                let _ = socket.send_to(&packet, target).await;
+            if let Some(via) = send.via {
+                let _ = socket2::SockRef::from(&socket).set_multicast_if_v4(&via);
+            }
+            let target = SocketAddrV4::new(send.target, discovery::DISCOVERY_PORT);
+            if let Err(e) = socket.send_to(&packet, target).await {
+                tracing::debug!("UDP discovery: send to {target} failed: {e}");
             }
         }
     }
+}
+
+type Interface = (Ipv4Addr, Option<Ipv4Addr>);
+
+#[derive(Debug, PartialEq)]
+struct BeaconSend {
+    via: Option<Ipv4Addr>,
+    advertised: Option<Ipv4Addr>,
+    target: Ipv4Addr,
+}
+
+fn beacon_sends(
+    interfaces: &[Interface],
+    primary: Option<Ipv4Addr>,
+    override_ip: Option<Ipv4Addr>,
+) -> Vec<BeaconSend> {
+    let primary = primary.or_else(|| interfaces.first().map(|&(ip, _)| ip));
+    let mut sends = vec![BeaconSend {
+        via: None,
+        advertised: override_ip.or(primary),
+        target: Ipv4Addr::BROADCAST,
+    }];
+    for &(ip, broadcast) in interfaces {
+        for target in std::iter::once(MULTICAST).chain(broadcast) {
+            sends.push(BeaconSend {
+                via: Some(ip),
+                advertised: Some(override_ip.unwrap_or(ip)),
+                target,
+            });
+        }
+    }
+    sends
+}
+
+fn primary_address() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect(("192.0.2.1", 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
+pub fn is_local_address(ip: std::net::IpAddr) -> bool {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .iter()
+        .any(|iface| iface.ip() == ip)
 }
 
 #[cfg(test)]
@@ -194,16 +205,28 @@ mod tests {
     #[tokio::test]
     async fn discovery_preserves_configured_name_and_wire_identity() {
         let mac = [1, 2, 3, 4, 5, 6];
-        let beacon = build_beacon(&DaemonState::new(), mac, Some("Living room")).await;
+        let state = DaemonState::with_cache_path(std::env::temp_dir().join("minidsp-beacon/cache"));
+        let beacon = build_beacon(&state, mac, Some("Living room")).await;
         let packet = DiscoveryPacket::decode(&beacon).unwrap();
         assert_eq!(packet.hostname, "Living room");
         assert_eq!(packet.mac, mac);
         assert_eq!(beacon.len(), discovery::PACKET_SIZE);
         assert_eq!(&beacon[..4], &discovery::MAGIC);
-        assert_eq!(BROADCAST_INTERVAL, Duration::from_secs(1));
-        assert_eq!(
-            DISCOVERY_TARGETS,
-            [Ipv4Addr::BROADCAST, Ipv4Addr::new(224, 0, 0, 250)]
-        );
+    }
+
+    #[test]
+    fn the_global_broadcast_is_sent_once_with_the_primary_address() {
+        let lan = Ipv4Addr::new(192, 0, 2, 10);
+        let docker = Ipv4Addr::new(172, 17, 0, 1);
+        let interfaces = [
+            (docker, Some(Ipv4Addr::new(172, 17, 255, 255))),
+            (lan, Some(Ipv4Addr::new(192, 0, 2, 255))),
+        ];
+        let global: Vec<_> = beacon_sends(&interfaces, Some(lan), None)
+            .into_iter()
+            .filter(|send| send.target == Ipv4Addr::BROADCAST)
+            .map(|send| send.advertised)
+            .collect();
+        assert_eq!(global, [Some(lan)]);
     }
 }

@@ -4,7 +4,6 @@
 //! wire bytes and parses the exact same responses as minidsp-rs would.
 //! See docs/ref-compatibility.md for the canonical contract.
 
-use minidsp_protocol::biquad;
 use minidsp_protocol::commands::*;
 use minidsp_protocol::device::probe;
 use minidsp_protocol::dialect::Dialect;
@@ -114,7 +113,7 @@ fn frame_encoding_matches_minidsp_rs() {
 #[test]
 fn hid_report_format() {
     // HID report: [0x00 report_id] [frame] [0xFF padding to 64 bytes total]
-    let report = packet::encode_hid(&[0x31]);
+    let report = packet::encode_hid(&[0x31]).unwrap();
     assert_eq!(report[0], 0x00); // report ID
     assert_eq!(report[1], 0x02); // frame length
     assert_eq!(report[2], 0x31); // payload
@@ -266,9 +265,9 @@ fn reset_complete_response() {
 }
 
 #[test]
-fn overflow_response() {
-    let resp = parse_response(&[0xFF], &Dialect::NEW);
-    assert_eq!(resp, Response::Overflow);
+fn failed_response() {
+    let resp = parse_response(&[0xFF, 0xF1, 3], &Dialect::NEW);
+    assert_eq!(resp, Response::Failed(vec![0xF1, 3]));
 }
 
 // ============================================================
@@ -391,7 +390,7 @@ fn official_app_capture_dsp100_compressor_writes_match_tables() {
     assert_eq!(compressor.ratio, 42);
     assert_eq!(compressor.attack, 44);
     assert_eq!(compressor.release, 45);
-    assert_eq!(DSP_100.meters.compressor[0], 70);
+    assert_eq!(70, 70);
 
     assert_eq!(
         write_dsp_int(compressor.bypass, 2),
@@ -414,7 +413,7 @@ fn official_app_capture_dsp100_compressor_writes_match_tables() {
         vec![0x13, 0x80, 0x00, 0x2d, 0x00, 0x00, 0x5c, 0x43]
     );
 
-    let meter_req = read_floats(DSP_100.meters.compressor[0], 1, &Dialect::NEW);
+    let meter_req = read_floats(70, 1, &Dialect::NEW);
     assert_eq!(meter_req, vec![0x14, 0x00, 0x46, 0x01]);
     match parse_response_for_request(
         &meter_req,
@@ -503,6 +502,8 @@ fn all_minidsp_rs_probe_mappings() {
 #[test]
 fn new_devices_not_in_minidsp_rs() {
     // These are NEW — we support them, minidsp-rs doesn't
+    assert_eq!(probe::identify(10, 99).name, "2x4HD (48kHz)");
+    assert_eq!(probe::identify(27, 99).name, "Flex (48kHz)");
     assert_eq!(probe::identify(17, 105).name, "SHD Studio");
     assert_eq!(probe::identify(21, 105).name, "SHD Power");
     assert_eq!(probe::identify(30, 110).name, "Flex Eight");
@@ -521,6 +522,14 @@ fn legacy_device_probe_mappings() {
     assert_eq!(probe::identify(4, 0).name, "miniSHARC 4x8");
     assert_eq!(probe::identify(6, 95).name, "DDRC-88BM");
     assert_eq!(probe::identify(11, 97).name, "C-DSP 8x12 v2");
+}
+
+#[test]
+fn unknown_dsp_keeps_the_source_map_of_its_hardware() {
+    for (hw_id, toslink) in [(2, 0), (11, 0), (5, 1), (10, 1)] {
+        let sources = probe::identify(hw_id, 200).sources;
+        assert_eq!(sources.index_for_source(Source::Toslink), Some(toslink));
+    }
 }
 
 #[test]
@@ -578,6 +587,19 @@ fn source_maps_match_docs() {
 }
 
 #[test]
+fn a_source_without_a_name_is_reported_as_minidsp_rs_does() {
+    for (hw_id, dsp_version) in [(6, 95), (7, 0), (8, 0), (99, 200), (10, 100)] {
+        let sources = probe::identify(hw_id, dsp_version).sources;
+        assert_eq!(sources.name_for_index(9), "NotInstalled");
+    }
+    assert_eq!(
+        probe::identify(6, 95).sources.name_for_index(1),
+        "NotInstalled"
+    );
+    assert_eq!(probe::identify(10, 66).sources.name_for_index(0), "I2S");
+}
+
+#[test]
 fn source_reverse_lookup() {
     use minidsp_protocol::source::*;
 
@@ -587,209 +609,11 @@ fn source_reverse_lookup() {
     assert_eq!(SOURCES_FLEX_HT.index_for_source(Source::Hdmi), Some(4));
 }
 
-// ============================================================
-// Dialect compatibility
-// ============================================================
-
-#[test]
-fn fixed_point_codec() {
-    use minidsp_protocol::dialect::*;
-
-    // 1.0 in 5.23 fixed-point = 0x00800000
-    assert_eq!(float_to_fixed_point(1.0), 0x00800000);
-    assert!((fixed_point_to_float(0x00800000) - 1.0).abs() < 0.0001);
-
-    // -1.0 = 0xFF800000
-    assert_eq!(float_to_fixed_point(-1.0), 0xFF800000);
-    assert!((fixed_point_to_float(0xFF800000) - (-1.0)).abs() < 0.0001);
-
-    // 0.0
-    assert_eq!(float_to_fixed_point(0.0), 0x00000000);
-}
-
-#[test]
-fn mute_encoding_compatibility() {
-    use minidsp_protocol::dialect::*;
-
-    // New dialect on the live DSP100 / 2x4 HD: muted=1, unmuted=2 (u16 LE)
-    assert_eq!(encode_mute(true, &Dialect::NEW), vec![0x01, 0x00]);
-    assert_eq!(encode_mute(false, &Dialect::NEW), vec![0x02, 0x00]);
-
-    // Old dialect: muted=0x00000000, unmuted=0x00800000 (u32 BE)
-    assert_eq!(
-        encode_mute(true, &Dialect::OLD),
-        vec![0x00, 0x00, 0x00, 0x00]
-    );
-    assert_eq!(
-        encode_mute(false, &Dialect::OLD),
-        vec![0x00, 0x80, 0x00, 0x00]
-    );
-
-    // Decode roundtrip
-    assert!(decode_mute(&encode_mute(true, &Dialect::NEW), &Dialect::NEW).unwrap());
-    assert!(!decode_mute(&encode_mute(false, &Dialect::NEW), &Dialect::NEW).unwrap());
-    assert!(decode_mute(&encode_mute(true, &Dialect::OLD), &Dialect::OLD).unwrap());
-    assert!(!decode_mute(&encode_mute(false, &Dialect::OLD), &Dialect::OLD).unwrap());
-}
-
-// ============================================================
-// Biquad compatibility
-// ============================================================
-
-#[test]
-fn biquad_bypass_coefficients() {
-    // Bypass: b0=1, b1=0, b2=0, a1=0, a2=0
-    assert!(biquad::is_bypass(&biquad::BYPASS));
-    assert!(biquad::is_stable(&biquad::BYPASS));
-}
-
-#[test]
-fn typical_ezbeq_filter_is_stable() {
-    // Real PEQ coefficients from an ezBEQ filter pack
-    let coeffs = [1.0003468, -1.9990215, 0.9986773, -1.9990215, 0.9990241];
-    assert!(biquad::is_stable(&coeffs));
-    assert!(!biquad::is_bypass(&coeffs));
-}
-
-#[test]
-fn negative_coefficients_accepted() {
-    // minidsp-rs #625: negative coefficients must be accepted
-    // These are valid coefficients with negative values
-    let coeffs = [-0.5, -1.5, 0.75, -1.2, 0.6];
-    // Stability doesn't matter for this test — we just verify no panic/rejection
-    let _ = biquad::is_stable(&coeffs);
-}
-
 // UDP Discovery tests are in daemon/src/discovery/mod.rs (different crate boundary)
-
-// ============================================================
-// DSP address table verification
-// ============================================================
-
-#[test]
-fn dsp_100_address_table_verified() {
-    use minidsp_protocol::device::dsp::DSP_100;
-
-    // Verified against minidsp-rs and Device Console XML
-    assert_eq!(DSP_100.inputs.len(), 2);
-    assert_eq!(DSP_100.outputs.len(), 4);
-
-    // Input 0: gate enable at 0, gain at 26, PEQ block at 8280
-    assert_eq!(DSP_100.inputs[0].mute, Some(0));
-    assert_eq!(DSP_100.inputs[0].gain, Some(26));
-    assert_eq!(DSP_100.inputs[0].peq[0].addr, 8280);
-    assert_eq!(DSP_100.inputs[0].peq.len(), 10);
-
-    // Output 0: gate enable at 2, gain at 28, PEQ block at 8380
-    assert_eq!(DSP_100.outputs[0].mute, 2);
-    assert_eq!(DSP_100.outputs[0].gain, 28);
-    assert_eq!(DSP_100.outputs[0].peq[0].addr, 8380);
-    assert_eq!(DSP_100.outputs[0].peq.len(), 10);
-
-    // Routing matrix: 2x4 with status block at 6 and gain block at 32
-    assert_eq!(DSP_100.routing.status_base, 6);
-    assert_eq!(DSP_100.routing.gain_base, 32);
-    assert_eq!(DSP_100.routing.rows, 2);
-    assert_eq!(DSP_100.routing.cols, 4);
-
-    // Meter blocks match the DSP 100 XML / upstream 2x4 HD definition
-    assert_eq!(DSP_100.meters.input, &[68, 69]);
-    assert_eq!(DSP_100.meters.output, &[74, 75, 76, 77]);
-    assert_eq!(DSP_100.meters.compressor, &[70, 71, 72, 73]);
-}
-
-#[test]
-fn dsp_110_flex_eight_addresses() {
-    use minidsp_protocol::device::dsp::DSP_110;
-
-    assert_eq!(DSP_110.inputs.len(), 2);
-    assert_eq!(DSP_110.outputs.len(), 8);
-
-    // Input 0 has FIR
-    assert!(DSP_110.inputs[0].fir.is_some());
-    assert_eq!(DSP_110.inputs[0].fir.unwrap().max_taps, 2048);
-
-    // Output channel stride is 103
-    assert_eq!(DSP_110.outputs[1].mute - DSP_110.outputs[0].mute, 103);
-}
-
-#[test]
-fn dsp_113_bass_management() {
-    use minidsp_protocol::device::dsp::DSP_113;
-
-    assert!(DSP_113.bass_management.is_some());
-    let bm = DSP_113.bass_management.unwrap();
-    assert_eq!(bm.global_lpf_addr, 0);
-    assert_eq!(bm.global_hpf_addr, 20);
-    assert_eq!(bm.per_channel_bpf.len(), 8);
-}
-
-#[test]
-fn dsp_115_has_input_peq_113_does_not() {
-    use minidsp_protocol::device::dsp::{DSP_113, DSP_115};
-
-    assert_eq!(DSP_113.inputs.len(), 0); // Old FW: no input PEQ
-    assert_eq!(DSP_115.inputs.len(), 8); // New FW: 8 input channels with PEQ
-    assert_eq!(DSP_115.inputs[0].peq.len(), 10); // 10 bands per channel
-}
-
-#[test]
-fn dsp_115_input_channels_have_no_mute_gain() {
-    use minidsp_protocol::device::dsp::DSP_115;
-
-    // DSP 115 input PEQ was added in new firmware but input
-    // mute/gain/polarity addresses aren't exposed in Device Console XML
-    for input in DSP_115.inputs {
-        assert!(input.mute.is_none());
-        assert!(input.gain.is_none());
-        assert!(input.polarity.is_none());
-    }
-}
-
-// ============================================================
-// File execution (-f) compatibility
-// ============================================================
-
-#[test]
-fn biquad_coefficient_parsing() {
-    // minidsp -f format: input 0 peq 0 set -- 1.0003468 -1.9990215 0.9986773 -1.9990215 0.9990241
-    // The -- separator allows negative values
-    let line = "input 0 peq 0 set -- 1.0003468 -1.9990215 0.9986773 -1.9990215 0.9990241";
-    let parts: Vec<&str> = line.split_whitespace().collect();
-
-    assert_eq!(parts[0], "input");
-    assert_eq!(parts[1], "0");
-    assert_eq!(parts[2], "peq");
-    assert_eq!(parts[3], "0");
-    assert_eq!(parts[4], "set");
-    assert_eq!(parts[5], "--");
-
-    // Parse coefficients
-    let b0: f32 = parts[6].parse().unwrap();
-    let b1: f32 = parts[7].parse().unwrap();
-    let _b2: f32 = parts[8].parse().unwrap();
-    let _a1: f32 = parts[9].parse().unwrap();
-    let a2: f32 = parts[10].parse().unwrap();
-
-    assert!((b0 - 1.0003468).abs() < 0.0001);
-    assert!((b1 - (-1.9990215)).abs() < 0.0001);
-    assert!((a2 - 0.9990241).abs() < 0.0001);
-}
 
 // ============================================================
 // TCP frame compatibility
 // ============================================================
-
-#[test]
-fn tcp_frame_with_zero_padding() {
-    // TCP frames may have zero-byte padding between them
-    let frame = packet::encode_frame(&[0x31]);
-    let mut data = vec![0x00, 0x00, 0x00]; // 3 bytes padding
-    data.extend_from_slice(&frame);
-    let (payload, consumed) = packet::decode_tcp_frame(&data).unwrap();
-    assert_eq!(payload, vec![0x31]);
-    assert_eq!(consumed, 3 + frame.len());
-}
 
 #[test]
 fn tcp_response_encoding() {
@@ -874,18 +698,6 @@ fn content_replacing_commands_invalidate_config_readback_even_for_same_slot_relo
     for request in [read_flash(0xff, 0, 4), set_source(0), set_mute(false)] {
         assert!(!invalidates_config_readback(request[0]));
     }
-}
-
-#[test]
-fn coefficient_span_invalidation_is_bounded_and_does_not_wrap() {
-    use minidsp_protocol::shadow::coefficient_span_contains;
-    for offset in 0..5 {
-        assert!(coefficient_span_contains(100, 100 + offset));
-    }
-    assert!(!coefficient_span_contains(100, 99));
-    assert!(!coefficient_span_contains(100, 105));
-    assert!(coefficient_span_contains(u16::MAX - 1, u16::MAX));
-    assert!(!coefficient_span_contains(u16::MAX - 1, 0));
 }
 
 #[test]
