@@ -132,10 +132,12 @@ In the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A rel
 - Board: a MiniDSP that couldn't be read when it was plugged in or started stayed unusable until the board was restarted. The board now switches its USB port off and on, and keeps trying.
 - Board: USB transfers got lost, about once in 25 to 60 restores, and the MiniDSP seemed to stop answering ([details](docs/bug-usb-hid-write-stall.md)).
 - Board: very rare restarts, from locks and counters in external memory ([details](docs/bug-psram-atomics.md)).
+- Board: rare restarts when `/play` or the rattle finder started, from a compiler bug ([details](docs/bug-stack-realignment.md)).
 - Board: a command that the MiniDSP doesn't know cost a USB reset.
 - Board: its bridge, discovery and search for a MiniDSP could stop until a restart.
 - Board: could run out of memory for USB when page loads, update checks and playback came together.
 - Board: stayed busy for good when closing USB audio hung.
+- Board: after about 1 in 500 sweeps it switched the USB port off and on for nothing, and the MiniDSP was gone for 2 s.
 - Board: requests in the first second after a start got 404 or 405, or crashed it.
 - Board: while it downloaded films, other requests could wait for seconds, and one with a body, such as a backup, could fail with `failed to read request body`.
 - Board: deeply nested JSON crashed it. More than 16 levels get 400.

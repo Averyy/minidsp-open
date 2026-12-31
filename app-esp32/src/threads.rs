@@ -4,7 +4,7 @@
 use esp_idf_hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use log::warn;
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 fn copy_thread_spawn_configuration(conf: &ThreadSpawnConfiguration) -> ThreadSpawnConfiguration {
     ThreadSpawnConfiguration {
@@ -130,6 +130,73 @@ impl<T> Queue<T> {
                 .wait(waiting)
                 .unwrap_or_else(|e| e.into_inner());
         }
+    }
+}
+
+struct ReplySlot<T> {
+    state: Mutex<ReplyState<T>>,
+    changed: Condvar,
+}
+
+struct ReplyState<T> {
+    answer: Option<T>,
+    senders: usize,
+}
+
+pub struct ReplySender<T>(Arc<ReplySlot<T>>);
+pub struct ReplyReceiver<T>(Arc<ReplySlot<T>>);
+
+/// For one answer from another thread. `std::sync::mpsc` can crash its caller
+/// here (docs/bug-stack-realignment.md).
+pub fn reply<T>() -> (ReplySender<T>, ReplyReceiver<T>) {
+    let slot = Arc::new(ReplySlot {
+        state: Mutex::new(ReplyState {
+            answer: None,
+            senders: 1,
+        }),
+        changed: Condvar::new(),
+    });
+    (ReplySender(slot.clone()), ReplyReceiver(slot))
+}
+
+impl<T> ReplySlot<T> {
+    fn change(&self, change: impl FnOnce(&mut ReplyState<T>)) {
+        change(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        self.changed.notify_all();
+    }
+}
+
+impl<T> ReplySender<T> {
+    pub fn send(&self, answer: T) {
+        self.0.change(|state| {
+            state.answer.get_or_insert(answer);
+        });
+    }
+}
+
+impl<T> Clone for ReplySender<T> {
+    fn clone(&self) -> Self {
+        self.0.change(|state| state.senders += 1);
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Drop for ReplySender<T> {
+    fn drop(&mut self) {
+        self.0.change(|state| state.senders -= 1);
+    }
+}
+
+impl<T> ReplyReceiver<T> {
+    /// `None` when every sender is gone without an answer.
+    pub fn wait(self) -> Option<T> {
+        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.0
+            .changed
+            .wait_while(state, |state| state.answer.is_none() && state.senders > 0)
+            .unwrap_or_else(|e| e.into_inner())
+            .answer
+            .take()
     }
 }
 

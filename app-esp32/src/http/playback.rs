@@ -112,7 +112,7 @@ pub(super) fn register_play_routes(
                     }
                 };
 
-            let (tx, rx) = mpsc::sync_channel(1);
+            let (tx, rx) = crate::threads::reply();
             let audio_for_thread = audio.clone();
             let restore_source_for_error = restore_source;
             if let Err(err) = spawn_playback_thread(PlaybackThreadParams {
@@ -141,12 +141,12 @@ pub(super) fn register_play_routes(
             // From here the playback thread owns the busy flag: it clears it
             // after restoring the source, even on a start failure.
             busy.1 = false;
-            match rx.recv() {
-                Ok(Ok(response)) => match serde_json::to_string(&response) {
+            match rx.wait() {
+                Some(Ok(response)) => match serde_json::to_string(&response) {
                     Ok(json) => send_json(req, 200, &json),
                     Err(_) => send_error(req, 500, "failed to serialize response"),
                 },
-                Ok(Err(message)) => {
+                Some(Err(message)) => {
                     let status = if message == STOPPED_BEFORE_START {
                         409
                     } else {
@@ -154,7 +154,7 @@ pub(super) fn register_play_routes(
                     };
                     send_error(req, status, &message)
                 }
-                Err(_) => send_error(req, 500, "playback thread ended unexpectedly"),
+                None => send_error(req, 500, "playback thread ended unexpectedly"),
             }
         })?;
     }
@@ -292,7 +292,7 @@ pub(super) fn register_rattle_routes(
             return send_error(req, 400, &err.to_string());
         }
         let dev = get_device(&state).unwrap_or(dev);
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = crate::threads::reply();
         let st = state.clone();
         let audio = audio_state.clone();
         if let Err(err) = PLAYBACK_WORKER.run(move || {
@@ -304,16 +304,16 @@ pub(super) fn register_rattle_routes(
         // guard releases it after volume and source restoration.
         busy.1 = false;
         drop(busy);
-        match rx.recv() {
-            Ok(Ok(response)) => match serde_json::to_string(&response) {
+        match rx.wait() {
+            Some(Ok(response)) => match serde_json::to_string(&response) {
                 Ok(json) => send_json(req, 200, &json),
                 Err(_) => send_error(req, 500, "failed to serialize response"),
             },
-            Ok(Err(err)) => match serde_json::to_string(&err) {
+            Some(Err(err)) => match serde_json::to_string(&err) {
                 Ok(json) => send_json(req, 500, &json),
                 Err(_) => send_error(req, 500, "failed to serialize start error"),
             },
-            Err(_) => send_error(req, 500, "rattle worker ended unexpectedly"),
+            None => send_error(req, 500, "rattle worker ended unexpectedly"),
         }
     })?;
     Ok(())
@@ -378,7 +378,7 @@ pub(super) struct RattleCleanup {
     pub(super) stream_stopped: bool,
     pub(super) recorded: Arc<std::sync::atomic::AtomicBool>,
     pub(super) start_error: Option<String>,
-    pub(super) started_tx: mpsc::SyncSender<Result<RattleResponse, RattleStartError>>,
+    pub(super) started_tx: crate::threads::ReplySender<Result<RattleResponse, RattleStartError>>,
 }
 
 impl playback_cleanup::Cleanup for RattleCleanup {
@@ -448,7 +448,7 @@ impl playback_cleanup::Cleanup for RattleCleanup {
             }
             self.audio_state.set_rattle_restore_errors(volume, source);
         } else if let Some(error) = error {
-            let _ = self.started_tx.send(Err(RattleStartError {
+            self.started_tx.send(Err(RattleStartError {
                 error,
                 volume_restore_error: volume,
                 source_restore_error: source,
@@ -463,7 +463,7 @@ pub(super) fn run_rattle_thread(
     audio_state: usb_audio::SharedAudioState,
     device: Arc<usb_audio::Uac2Device>,
     plan: RattlePlan,
-    started_tx: mpsc::SyncSender<Result<RattleResponse, RattleStartError>>,
+    started_tx: crate::threads::ReplySender<Result<RattleResponse, RattleStartError>>,
 ) {
     let _busy = PlaybackBusyGuard(audio_state.clone(), true);
     let mut cleanup = playback_cleanup::CleanupGuard::new(RattleCleanup {
@@ -578,7 +578,7 @@ pub(super) fn run_rattle_thread(
         context
             .recorded
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = started_tx.send(Ok(response));
+        started_tx.send(Ok(response));
         info!("rattle streaming started: {} samples", plan.total_samples());
         let mut last_tone = None;
         let outcome = stream_playback(
@@ -634,7 +634,7 @@ pub(super) struct PlaybackThreadParams {
     pub(super) source_changed: bool,
     pub(super) previous_source: Option<String>,
     pub(super) restore_source: Option<Source>,
-    pub(super) started_tx: mpsc::SyncSender<Result<PlayResponse, String>>,
+    pub(super) started_tx: crate::threads::ReplySender<Result<PlayResponse, String>>,
 }
 
 pub(super) fn spawn_playback_thread(params: PlaybackThreadParams) -> Result<(), String> {
@@ -737,7 +737,7 @@ pub(super) fn run_playback_thread(params: PlaybackThreadParams) {
             // the 200 already sees it.
             audio_state.record_run_started(&response);
             run_recorded = true;
-            let _ = started_tx.send(Ok(response));
+            started_tx.send(Ok(response));
             let run_error = stream_playback(
                 &state,
                 &dev,
@@ -759,7 +759,7 @@ pub(super) fn run_playback_thread(params: PlaybackThreadParams) {
             audio_state.finish_last_run(run_error.error, generator.was_stopped());
         }
         Err(err) => {
-            let _ = started_tx.send(Err(err));
+            started_tx.send(Err(err));
         }
     }
 

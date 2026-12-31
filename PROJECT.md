@@ -214,6 +214,7 @@ needs its own power cable beside the cable to the MiniDSP
 - **Toolchain:** ESP-IDF v6.0.3 through `esp-idf-sys`, `esp-idf-svc` and `esp-idf-hal`, built with `tools/esp-cargo`. Newlib, not PicolibC.
 - **Internal RAM is scarce.** Task stacks, USB DMA and FreeRTOS objects need it. Allocations of 16 KB or less go there first, so the HTTP server, its worker and the TCP bridge are told to allocate in PSRAM. Static WiFi buffers are kept small.
 - **Atomics in PSRAM** need a compiler flag to be atomic ([why](docs/bug-psram-atomics.md)).
+- **No `std::sync::mpsc`:** creating a channel can corrupt the caller's registers. The firmware build checks for it ([why](docs/bug-stack-realignment.md)).
 - **Flash writes need a task with a stack in internal RAM**, and they hold up the USB interrupt, so background jobs that write flash wait until no audio plays.
 - **HTTP:** 13 open sockets and a server task with a 12 KB stack. A route above the limit of 128 handlers keeps the server from starting. Requests that need the MiniDSP run on one worker with a 20 KB stack ([what waits and what gets 409](docs/ref-compatibility.md#errors)).
 - **USB:** HID and audio share one bus, and HID control answers 409 during playback. A HID write that isn't completed resets the bus ([why](docs/bug-usb-hid-write-stall.md)).

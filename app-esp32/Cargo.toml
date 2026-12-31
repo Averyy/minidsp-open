@@ -1,6 +1,6 @@
 [package]
 name = "minidsp-esp32"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -47,7 +47,7 @@ component_dirs = ["components/mdns"]
 remote_component = { name = "joltwallet/littlefs", version = "1.20" }
 
 [[package.metadata.esp-idf-sys.extra_components]]
-remote_component = { name = "averyy/usb_host_uac2", version = "0.3.0" }
+remote_component = { name = "averyy/usb_host_uac2", version = "0.3.1" }
 
 # Unoptimised builds (~4.7 MB) overflow the 3 MB OTA app slots, and so does a
 # size-optimised one with checks in all dependencies (3.2 MB). Dev builds keep

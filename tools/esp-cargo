@@ -87,8 +87,12 @@ if [[ -n "${ESP_UAC2_HOST_PATH:-}" ]]; then
     lock_backup="$(mktemp)"
     cp components_esp32s3.lock "$lock_backup"
     trap 'cp "$lock_backup" components_esp32s3.lock; rm -f "$lock_backup"' EXIT
-    cargo "$@"
-    exit
 fi
 
-exec cargo "$@"
+cargo "$@"
+
+if [[ "${1:-}" == build && " $* " != *" --bin "* ]]; then
+    profile=debug
+    [[ " $* " != *" --release "* ]] || profile=release
+    python3 "$ROOT_DIR/tools/check-stack-pointer.py" "target/xtensa-esp32s3-espidf/$profile/minidsp-esp32"
+fi

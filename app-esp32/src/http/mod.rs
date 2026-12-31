@@ -46,7 +46,6 @@ use minidsp_protocol::status::{
 use serde_json::json;
 use std::collections::VecDeque;
 use std::io::{Read as _, Seek as _};
-use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
