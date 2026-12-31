@@ -86,6 +86,7 @@ In the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A rel
 
 - Loading a film over another one, or resetting filters, could be up to 35 dB too loud in the bass for 0.2 s (calculated).
 - A command that the MiniDSP refused counted as done, and a refused read gave invented values. Both are errors now.
+- About 1 in 50 changes in the original ezBEQ failed with error 500, because the status stream made it save its file twice a second. The stream now repeats the state only when it has changed, as in minidsp-rs.
 - `/preset/copy` always copied preset 0, so with another preset active it overwrote that one.
 - A FIR filter came out wrong when any other request, such as a level reading, reached the MiniDSP while it loaded.
 - A preset reset or copy that broke off, or a bridge program that quit while writing a preset, left the MiniDSP silent after its next start, and a half-written preset could be deafening. Both builds now finish the reset or copy by themselves. What a program left half-written doesn't play until it is saved again, restored or reset ([details](docs/ref-device-state-recovery.md#when-the-write-of-a-preset-breaks-off)).

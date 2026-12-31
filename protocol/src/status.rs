@@ -425,6 +425,44 @@ pub struct MasterStatusView {
     pub dirac: Option<bool>,
 }
 
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Default)]
+pub struct StatusUpdates {
+    sent: Option<MasterStatusView>,
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug, serde::Serialize)]
+pub struct StatusUpdate<'a> {
+    master: MasterUpdate<'a>,
+    #[serde(skip_serializing_if = "<[f32]>::is_empty")]
+    input_levels: &'a [f32],
+    #[serde(skip_serializing_if = "<[f32]>::is_empty")]
+    output_levels: &'a [f32],
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug, serde::Serialize)]
+struct MasterUpdate<'a> {
+    #[serde(flatten)]
+    changed: Option<&'a MasterStatusView>,
+}
+
+#[cfg(feature = "std")]
+impl StatusUpdates {
+    pub fn next<'a>(&mut self, status: &'a StatusSummary) -> StatusUpdate<'a> {
+        let changed = (self.sent.as_ref() != Some(&status.master)).then_some(&status.master);
+        if let Some(master) = changed {
+            self.sent = Some(master.clone());
+        }
+        StatusUpdate {
+            master: MasterUpdate { changed },
+            input_levels: &status.input_levels,
+            output_levels: &status.output_levels,
+        }
+    }
+}
+
 /// Device info for the /devices list endpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceInfo {

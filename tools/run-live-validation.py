@@ -1898,12 +1898,19 @@ def run_transport_suite(harness: Harness, target: Target) -> None:
     harness.run_step(section, "WS /devices/{id}?poll=true", compat_poll_step)
 
     def compat_levels_step() -> str:
-        msg = asyncio.run(
-            ws_receive_one(target.compat_ws_url("levels=true&poll=true"), timeout=harness.args.timeout)
+        messages = asyncio.run(
+            ws_receive_many(target.compat_ws_url("levels=true&poll=true"), timeout=harness.args.timeout, count=4)
         )
-        assert_true(isinstance(msg, str), f"{target.label}: compat levels WS did not return text")
-        data = json.loads(msg)
+        assert_true(
+            all(isinstance(msg, str) for msg in messages), f"{target.label}: compat levels WS did not return text"
+        )
+        data, *later = [json.loads(msg) for msg in messages]
         assert_true("input_levels" in data and "output_levels" in data, f"{target.label}: compat levels WS missing level arrays")
+        assert_true(bool(data["master"]), f"{target.label}: compat levels WS starts without the state")
+        assert_true(
+            any(msg.get("master") == {} for msg in later),
+            f"{target.label}: compat levels WS repeats an unchanged state, which makes ezBEQ save its file each time",
+        )
         return f"inputs={len(data['input_levels'])} outputs={len(data['output_levels'])}"
 
     harness.run_step(section, "WS /devices/{id}?levels=true&poll=true", compat_levels_step)

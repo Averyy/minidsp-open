@@ -96,6 +96,7 @@ pub(super) fn register_ws_routes(
                         sender,
                         interval: Duration::from_millis(interval_ms),
                         due: Instant::now(),
+                        updates: levels.then(StatusUpdates::default),
                     });
                     if !running.swap(true, Ordering::Relaxed) {
                         let dev_state = st.clone();
@@ -596,25 +597,24 @@ pub(super) struct CompatClient {
     pub(super) sender: esp_idf_svc::http::server::ws::EspHttpWsDetachedSender,
     pub(super) interval: Duration,
     pub(super) due: Instant,
+    pub(super) updates: Option<StatusUpdates>,
 }
 
 #[cfg(esp_idf_httpd_ws_support)]
-pub(super) fn compat_status_message(
+fn compat_status(
     state: &SharedDeviceState,
     audio_state: &usb_audio::SharedAudioState,
-) -> Option<String> {
+) -> Option<Result<StatusSummary, String>> {
     if audio_state.is_playing() {
-        return Some(playback_busy_json());
+        return Some(Err(playback_busy_json()));
     }
     let Some(dev) = get_device(state) else {
-        return Some(r#"{"error":"no device"}"#.to_string());
+        return Some(Err(r#"{"error":"no device"}"#.to_string()));
     };
     let Some(_op) = dev.begin_operation_with_wait(OPERATION_WAIT) else {
-        return Some(device_busy_json());
+        return Some(Err(device_busy_json()));
     };
-    dev.get_status_summary()
-        .ok()
-        .map(|status| status_json(&status))
+    dev.get_status_summary().ok().map(Ok)
 }
 
 #[cfg(esp_idf_httpd_ws_support)]
@@ -625,6 +625,13 @@ pub(super) fn ws_poll_loop(
     running: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
+
+    let update = |session, change: &mut dyn FnMut(&mut CompatClient)| {
+        let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = clients.iter_mut().find(|c| c.sender.session() == session) {
+            change(client);
+        }
+    };
 
     loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -648,11 +655,27 @@ pub(super) fn ws_poll_loop(
         if due.is_empty() {
             continue;
         }
-        let Some(message) = compat_status_message(&state, &audio_state) else {
+        let Some(status) = compat_status(&state, &audio_state) else {
             continue;
         };
         for (server, sender) in due {
-            ws_push(server, &sender, &message);
+            let mut message = None;
+            match &status {
+                Ok(status) => update(sender.session(), &mut |client| {
+                    message = Some(match &mut client.updates {
+                        Some(updates) => {
+                            serde_json::to_string(&updates.next(status)).unwrap_or_default()
+                        }
+                        None => status_json(status),
+                    });
+                }),
+                Err(error) => message = Some(error.clone()),
+            }
+            if message.is_some_and(|message| !ws_push(server, &sender, &message)) {
+                update(sender.session(), &mut |client| {
+                    client.updates = client.updates.take().map(|_| StatusUpdates::default());
+                });
+            }
         }
     }
 }

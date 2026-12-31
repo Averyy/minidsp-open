@@ -82,6 +82,11 @@ When `wsDeviceId` is set, ezBEQ opens
 port and defaults to `127.0.0.1:5380`. `wsDeviceId` is the zero-based device
 index.
 
+A message with a filled `master` makes ezBEQ save `<device>.json` and send its
+state to every open page. It does so from another thread than its own changes, so
+both can write the file at once and the change fails with status 500. The server
+fills `master` only when it has changed.
+
 ## Device layout in ezbeq.yml
 
 This is how ezBEQ knows where each device's PEQ is:

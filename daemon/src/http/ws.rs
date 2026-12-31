@@ -8,7 +8,7 @@ use axum::response::IntoResponse;
 use minidsp::client::{ClientError, MiniDspClient};
 use minidsp_protocol::commands;
 use minidsp_protocol::programs::BridgeProgram;
-use minidsp_protocol::status::DeviceStatus;
+use minidsp_protocol::status::{DeviceStatus, StatusSummary, StatusUpdates};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -82,12 +82,16 @@ async fn ws_state_levels(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
 
+    let mut updates = levels.then(StatusUpdates::default);
+
     // Send initial status immediately so clients don't wait for first tick
     match status_unless_closed(&mut socket, &client).await {
         None => return,
         Some(Ok(status)) => {
-            let json = serde_json::to_string(&status).unwrap_or_default();
-            if socket.send(Message::Text(json.into())).await.is_err() {
+            if send_status(&mut socket, &mut updates, &status)
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -103,9 +107,7 @@ async fn ws_state_levels(
                 }
                 match status_unless_closed(&mut socket, &client).await {
                     Some(Ok(status)) => {
-                        // Use serde_json::to_string for correct f32 precision and dirac skip_serializing_if
-                        let json = serde_json::to_string(&status).unwrap_or_default();
-                        if socket.send(Message::Text(json.into())).await.is_err() {
+                        if send_status(&mut socket, &mut updates, &status).await.is_err() {
                             return;
                         }
                     }
@@ -122,6 +124,20 @@ async fn ws_state_levels(
     }
 }
 
+async fn send_status(
+    socket: &mut WebSocket,
+    updates: &mut Option<StatusUpdates>,
+    status: &StatusSummary,
+) -> Result<(), axum::Error> {
+    let json = match updates {
+        Some(updates) => serde_json::to_string(&updates.next(status)),
+        None => serde_json::to_string(status),
+    };
+    socket
+        .send(Message::Text(json.unwrap_or_default().into()))
+        .await
+}
+
 fn closed(message: &Option<Result<Message, axum::Error>>) -> bool {
     matches!(message, None | Some(Err(_)) | Some(Ok(Message::Close(_))))
 }
@@ -129,7 +145,7 @@ fn closed(message: &Option<Result<Message, axum::Error>>) -> bool {
 async fn status_unless_closed(
     socket: &mut WebSocket,
     client: &MiniDspClient,
-) -> Option<Result<minidsp_protocol::status::StatusSummary, ClientError>> {
+) -> Option<Result<StatusSummary, ClientError>> {
     let status = client.get_status_summary_polled();
     tokio::pin!(status);
     loop {

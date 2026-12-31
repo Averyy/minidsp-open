@@ -41,7 +41,7 @@ use minidsp_protocol::settings::Settings;
 use minidsp_protocol::source::Source;
 use minidsp_protocol::status::{
     BmChannelPatch, BmMixerCellPatch, ConfigReadback, ConfigReadbackSource, DeviceConfig,
-    DeviceStatus, StatusSummary,
+    DeviceStatus, StatusSummary, StatusUpdates,
 };
 use serde_json::json;
 use std::collections::VecDeque;

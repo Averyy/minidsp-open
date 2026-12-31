@@ -104,7 +104,7 @@ Other routes: `POST /devices/{id}/volume/up` (`down`, `toggle_mute`), `/source/u
 
 ## WebSocket
 
-- `ws://HOST:5380/devices/0?levels=true&poll=true`: the status JSON, every 500 ms on desktop and 250 ms on the board. With only `poll=true` every second.
+- `ws://HOST:5380/devices/0?levels=true&poll=true`: the status JSON, every 500 ms on desktop and 250 ms on the board. `master` is `{}` unless it changed since the last message. With only `poll=true` every second.
 - `ws://HOST:5380/devices/0/ws`: one raw MiniDSP frame per binary message, answered in order.
 
 ## Errors

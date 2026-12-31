@@ -210,6 +210,17 @@ async fn configured_multi_device_binding_prefers_serial() {
     assert!(state.bridge_device(None, Some(999999)).await.is_none());
 }
 
+async fn next_status(
+    ws: &mut tokio_tungstenite::WebSocketStream<DuplexStream>,
+) -> serde_json::Value {
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(message.to_text().unwrap()).unwrap()
+}
+
 // Upstream 8e987f9: daemon/src/http/mod.rs:131-250, minidsp/src/model.rs:12-20.
 // ezBEQ bd981bf: ezbeq/minidsp.py:1068-1090 requires complete nonempty master state.
 #[tokio::test]
@@ -242,17 +253,20 @@ async fn http_and_state_websocket_keep_ezbeq_shapes_and_json_errors() {
     )
     .await
     .unwrap();
-    for _ in 0..2 {
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let status: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-        assert_eq!(status["master"]["preset"], 0);
-        assert_eq!(status["master"]["volume"], -21.0);
-        assert!(status["input_levels"].is_array());
+    let first = next_status(&mut ws).await;
+    let mut expected = serde_json::json!({"preset": 0, "source": get["master"]["source"], "volume": -21.0, "mute": false});
+    assert_eq!(first["master"], expected);
+    assert!(first["input_levels"].is_array());
+    let unchanged = next_status(&mut ws).await;
+    assert_eq!(unchanged["master"], serde_json::json!({}));
+    assert_eq!(unchanged["output_levels"].as_array().unwrap().len(), 4);
+    http(&sender, "POST", "/devices/0", r#"{"volume":-22}"#).await;
+    let mut update = next_status(&mut ws).await;
+    while update["master"] == serde_json::json!({}) {
+        update = next_status(&mut ws).await;
     }
+    expected["volume"] = (-22.0).into();
+    assert_eq!(update["master"], expected);
     ws.close(None).await.unwrap();
     state.remove_device(0).await;
     for method in ["GET", "POST"] {

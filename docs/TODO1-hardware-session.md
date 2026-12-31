@@ -1,8 +1,8 @@
 # Hardware checks that are left
 
-The first hardware session ran from 28 to 30 December 2026 with a 2x4 HD (DSP firmware
-2.0, XMOS firmware 1.85 and at the end 1.86) on the ESP32 board, two speakers and a
-measurement microphone. [PROGRESS.md](../PROGRESS.md#checked-on-a-2x4-hd) lists what
+The first hardware session ran from 28 to 31 December 2026 with a 2x4 HD (DSP firmware
+2.0, XMOS firmware 1.85 and at the end 1.86) on the ESP32 board and then on a Mac, two
+speakers and a measurement microphone. [PROGRESS.md](../PROGRESS.md#checked-on-a-2x4-hd) lists what
 passed. What is left needs a cable moved, a phone, the remote, a second MiniDSP or
 Device Console.
 
@@ -21,16 +21,15 @@ Rules:
 
 ## 1. MiniDSP on a computer's USB
 
-The desktop program was tested against the MiniDSP through the board's TCP bridge, so
-its commands are proven. Its own USB connection isn't.
+Passed on a Mac on 31 December 2026: the CLI with and without a server, ten backup round
+trips, the validation suite with the original ezBEQ, playback, and the
+[deep bass](../PROGRESS.md#checked-on-a-2x4-hd) during changes. The 2x4 HD has no USB
+serial number, so its own serial is checked after a reconnect.
 
-- [ ] `minidsp probe`, `minidsp debug id` and `minidsp` show the right model, serial, firmware, source, volume and preset. A 2x4 HD is `hw_id=10` and `dsp=100`.
-- [ ] The [direct USB round trip](ref-live-validation.md#direct-usb-separate-required), ten times.
-- [ ] The validation suite against the daemon with `--destructive-profile full`, so that playback runs too.
 - [ ] Unplug and replug with `minidsp server` running. The device comes back under the same number within a few seconds.
 - [ ] Ten minutes with `RUST_LOG=debug` and the ezBEQ levels open, without touching anything. `readback.snapshot_token` in `GET /config` stays the same and the log shows no "meter read failed".
-- [ ] `ioreg -p IOUSB -l -w0` on macOS: does the 2x4 HD list a USB serial number? We assume it doesn't and check the device's own serial after a reconnect.
 - [ ] With two 2x4 HDs: unplug one during use, then the other. Each comes back as itself, by serial.
+- [ ] The same on Linux and Windows.
 
 ## 2. The board, with someone next to it
 

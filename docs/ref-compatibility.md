@@ -297,6 +297,7 @@ Both builds share the parser and the write plan (`protocol/src/config_api.rs`). 
 
 - **Check first.** The whole request is checked before anything is written: channel, filter and group indexes, numbers that aren't finite, gains beyond 120 dB, delays beyond the model's limit, FIR length, [values that would hang the device](#values-a-minidsp-cant-take) and features the model lacks. A request that fails gets 400, or 501 for a missing feature.
 - **One at a time.** The writes run to the end even if the client disconnects. A second `/config` write for the device gets 409 until the first is done.
+- **Bass boosts that are switched on while bass plays** overshoot for about 50 ms, by up to 6 dB above the filtered signal, because a filter starts empty. The MiniDSP does this with any program.
 - **Fixed order**, whatever the order in the request, against loud moments on the way: mute, a lower volume, preset, source, Dirac Live; channel mutes; FIR filters; routes that are switched off; all other values; routes that are switched on; channel unmutes; volume and unmute. Gains and filters change one after the other, a few milliseconds each, so new ones play together with old ones for a moment. A client that has to rule that out mutes the device first and unmutes it with a second request.
 - **One preset.** All of it goes to the preset the request names, or to the active one. If another preset is selected meanwhile, by remote or another program, the request stops with an error that says so. The last change before that may have reached the other preset, so backups treat both as unknown. Loading a FIR filter, resetting filters and measurement mode stop in the same way. A preset reset is finished, and the selected preset plays afterwards.
 - **Errors name the field** by its path, as in `readback`: `{"error":"outputs.2.peq.4.coeff: device busy"}`. What comes before it in the order above has been written, the rest hasn't.
@@ -411,7 +412,9 @@ When the knowledge about a value ends:
 
 `ws://HOST:5380/devices/{id}?levels=true&poll=true` streams the status, as ezBEQ uses it. [Raw frames](#raw-frames) have their own address.
 
-minidsp-open sends the whole status each time, in the form of `GET /devices/{id}` without `dsp`. Upstream mixes whole states with changes, and clients accept both:
+The first message is the whole status, in the form of `GET /devices/{id}` without `dsp`. With `levels`, later messages have the levels and an empty `master`, which is filled again, with every field, when something in it has changed. Without `levels`, every message is the whole status.
+
+minidsp-rs also leaves `master` empty in level messages, and can send single changed fields, as in the second message. ezBEQ depends on the empty `master`: it saves its state file and updates its pages for every message with a filled one, and a change it makes at that moment can fail with status 500.
 
 ```json
 {"master":{"preset":0,"source":"Toslink","volume":-19.5,"mute":false},"input_levels":[-44.400307,-42.08899],"output_levels":[-54.93488,-56.41222,-120.0,-120.0]}

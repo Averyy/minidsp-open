@@ -11,7 +11,7 @@ describes the newer code in this repository. Changes are in
 | Area | Tested on a 2x4 HD | Not tested |
 |---|---|---|
 | ESP32 board | WiFi, USB control and audio, hotplug, the [validation suite](docs/ref-live-validation.md) (its steps with sound on an earlier build), updates, both rollback paths, recovery of a MiniDSP that stops answering | WiFi setup from phones, a router outage, cutting the MiniDSP's power |
-| Desktop CLI and server | v0.2.1 over USB: status, all DSP controls, batch files, snapshots, presets, playback. The current code only through a board, with the validation suite | The current code with the MiniDSP on the computer's USB |
+| Desktop CLI and server | On a Mac with the MiniDSP on its USB port: the validation suite, the CLI with and without a server, snapshots, and the deep bass table below. Through a board: the validation suite | Linux and Windows with a MiniDSP |
 | Bridges and discovery | TCP 5333, UDP 3999, both WebSockets, mDNS, Device Console's `Initialize to Default Settings` | The rest of Device Console |
 | Models | 2x4 HD at 96 kHz | The 48 kHz mode and the 17 other models with full tables. Their tables come from MiniDSP's files and match the current Device Console. The write format for the seven older SigmaStudio models was wrong up to v0.2.1 |
 | ezBEQ | On the board: loads, clears, uploads, Levels, two clients, offline reload. The original ezBEQ server with `minidsp` in place of minidsp-rs | Films for models at 48 kHz or without input filters: simulated devices only |
@@ -43,7 +43,22 @@ Settings, measured with the microphone:
 | Saved and temporary gain | The saved one survives a preset change and a restart of the MiniDSP, the temporary one is gone |
 | Measurement mode | Filters off, and back within 0.1 dB |
 
-Playback with USB driver 0.3.0, most of it measured with the microphone:
+Deep bass during changes, with the MiniDSP on a Mac's USB port on 31 December. A 30 Hz
+tone went in, and the four outputs were recorded over USB as they leave the signal
+processor, after filters, volume and mute:
+
+| Change while the tone plays | Highest bass above the louder of before and after |
+|---|---|
+| Film on, or a stronger film over another, over HTTP or the CLI | 5 dB for 50 ms, which is the calculated overshoot of the new filters |
+| Film off, or a weaker film over another | 0.1 dB |
+| Preset change with and without a film, restored backup | 0.4 dB |
+| Input and output gain, output PEQ, low pass, polarity, mute, FIR filter on and off | 0.8 dB |
+| Delay | 1.1 dB |
+| Source away and back | 0.3 dB, silent for 3 s |
+
+Without a tone, film changes, preset changes and mutes left the outputs digitally silent.
+
+Playback, most of it with USB driver 0.3.0 and the microphone:
 
 | Check | Result |
 |---|---|

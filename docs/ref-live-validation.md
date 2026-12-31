@@ -232,11 +232,19 @@ A `fail` or malformed answer fails the run. A skip is not approval.
 
 ## Hardware status
 
-Passed on a 2x4 HD on 2026-12-30, with `--allow-destructive` and without the
-steps that play sound: the ESP32 lane, and the desktop lane with the server
-connected through the board's bridge. The steps that play sound last passed on
-2026-12-28 with an earlier build. Never run: the desktop lane with the MiniDSP
-on the computer's USB.
+Passed on a 2x4 HD on 2026-12-31, with `--allow-destructive` and without the
+steps that play sound: the ESP32 lane, and the desktop lane with the MiniDSP on
+a Mac's USB port and `--run-upstream-ezbeq`. The steps that play sound last
+passed on 2026-12-28 with an earlier build.
+
+### Recording the outputs without a microphone
+
+A 2x4 HD on a computer's USB port is also a recording device with four channels
+at 48 kHz: outputs 1 to 4 after all filters, volume and mute. A test signal can
+go to outputs with nothing connected and is measured exactly, down to 0 Hz.
+After a preset reset only outputs 1 and 2 have a route, so switch on the ones
+you need. The MiniDSP's volume steps are up to 0.2 dB off, the same at every
+frequency, so compare with a recording at the same volume.
 
 ## Manual hardware checks
 
@@ -247,9 +255,7 @@ order; these come on top. Audio and playback checks are listed in
 Suite runs that need the bench:
 
 - [ ] ESP32 lane with `--manual-audio`, `--manual-reconnect` (note the recovery time) and `--manual-device-console`.
-- [ ] Desktop daemon lane with the MiniDSP on the computer's USB, so playback runs.
-- [ ] The direct-USB round trip above.
-- [ ] `--run-upstream-ezbeq`, for the desktop binary swap (`-o jsonline` and the levels WebSocket).
+- [ ] Desktop daemon lane with `--destructive-profile full` and the MiniDSP on the computer's USB.
 
 Device Console, through the desktop bridge and then the ESP32 bridge (set
 `MINIDSP_DC_HID_LOG` to record, see
