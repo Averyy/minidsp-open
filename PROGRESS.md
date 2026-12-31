@@ -23,9 +23,11 @@ What a MiniDSP can report, and how `GET /config` marks what isn't known, is in t
 
 ## Checked on a 2x4 HD
 
-From 28 to 30 December 2026, with the MiniDSP (DSP firmware 2.0; XMOS firmware 1.85, and
+From 28 to 31 December 2026, with the MiniDSP (DSP firmware 2.0; XMOS firmware 1.85, and
 at the end 1.86) on the board's USB port and a measurement microphone in front of two
-speakers. Everything measured with the microphone was measured with 1.85.
+speakers. The tables were measured with 1.85. With 1.86, output and route gain, input
+PEQ, FIR filter, inverted and muted output, and a restored backup were measured again:
+all within 0.03 dB.
 
 Settings, measured with the microphone:
 
@@ -73,6 +75,7 @@ Everything else on the board:
 | minidsp-rs 0.1.12 | Its command line and server run through the board's bridge. What both send to a MiniDSP was compared for twelve models ([differences](docs/ref-compatibility.md#deliberate-differences-from-minidsp-rs)) |
 | Original ezBEQ | Loads and clears through `minidsp` and the board |
 | MiniDSP's USB firmware | Updated from 1.85 to 1.86 through the board's bridge with the packets Device Console sends. Presets, tokens and settings stayed as they were, and a backup made with 1.85 restores exactly. It needed [its power cut](docs/ref-device-state-recovery.md#after-an-update-of-its-usb-firmware) afterwards |
+| A MiniDSP whose signal processor stands still | Runs again without a thump, recorded with the microphone, with XMOS firmware 1.85 and 1.86 ([details](docs/ref-device-state-recovery.md#when-the-write-of-a-preset-breaks-off)) |
 | Values that hang a MiniDSP | Refused by every route ([list](docs/ref-compatibility.md#values-a-minidsp-cant-take)) |
 
 ## Open work
@@ -80,7 +83,6 @@ Everything else on the board:
 ### Playback
 
 - [ ] The open checks in [TODO1-esp32-usb-audio.md](docs/TODO1-esp32-usb-audio.md), among them changing the volume during a rattle session.
-- [ ] With XMOS firmware 1.86 and a microphone: a short sound check, and that a MiniDSP whose signal processor stood still [starts without a thump](docs/ref-device-state-recovery.md#when-the-write-of-a-preset-breaks-off). Both passed with 1.85.
 - [ ] Desktop playback with other models and sources, and the rattle finder on desktop audio.
 
 ### Device control and compatibility
