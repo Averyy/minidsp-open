@@ -1,8 +1,7 @@
 # Current status
 
 What is tested, what isn't, and every open item. The latest release is
-[v0.2.1](https://github.com/Averyy/minidsp-open/releases/tag/v0.2.1); this file
-describes the newer code in this repository. Changes are in
+[v0.3.0](https://github.com/Averyy/minidsp-open/releases/tag/v0.3.0). Changes are in
 [CHANGELOG.md](CHANGELOG.md), the order of the open work is in
 [next steps](docs/TODO1-next-steps.md).
 
@@ -88,7 +87,7 @@ Everything else on the board:
 | Updates | Over WiFi, over the cable and from GitHub. A firmware that can't reach the network is replaced by the old one after about 3.5 minutes |
 | Several clients | Two people loading and clearing films, two TCP bridge clients with a preset copy beside them, pages and Levels during a restore |
 | minidsp-rs 0.1.12 | Its command line and server run through the board's bridge. What both send to a MiniDSP was compared for twelve models ([differences](docs/ref-compatibility.md#deliberate-differences-from-minidsp-rs)) |
-| Original ezBEQ | Loads and clears through `minidsp` and the board |
+| Original ezBEQ | Loads and clears through `minidsp`, with the board and with the desktop server. 90 of 90 changes in a row worked |
 | MiniDSP's USB firmware | Updated from 1.85 to 1.86 through the board's bridge with the packets Device Console sends. Presets, tokens and settings stayed as they were, and a backup made with 1.85 restores exactly. It needed [its power cut](docs/ref-device-state-recovery.md#after-an-update-of-its-usb-firmware) afterwards |
 | A MiniDSP whose signal processor stands still | Runs again without a thump, recorded with the microphone, with XMOS firmware 1.85 and 1.86 ([details](docs/ref-device-state-recovery.md#when-the-write-of-a-preset-breaks-off)) |
 | Values that hang a MiniDSP | Refused by every route ([list](docs/ref-compatibility.md#values-a-minidsp-cant-take)) |

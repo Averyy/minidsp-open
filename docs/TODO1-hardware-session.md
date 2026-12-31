@@ -22,12 +22,11 @@ Rules:
 ## 1. MiniDSP on a computer's USB
 
 Passed on a Mac on 31 December 2026: the CLI with and without a server, ten backup round
-trips, the validation suite with the original ezBEQ, playback, and the
-[deep bass](../PROGRESS.md#checked-on-a-2x4-hd) during changes. The 2x4 HD has no USB
+trips, the validation suite with the original ezBEQ, playback, ten minutes of levels with
+nothing touched, and the [deep bass](../PROGRESS.md#checked-on-a-2x4-hd) during changes. The 2x4 HD has no USB
 serial number, so its own serial is checked after a reconnect.
 
 - [ ] Unplug and replug with `minidsp server` running. The device comes back under the same number within a few seconds.
-- [ ] Ten minutes with `RUST_LOG=debug` and the ezBEQ levels open, without touching anything. `readback.snapshot_token` in `GET /config` stays the same and the log shows no "meter read failed".
 - [ ] With two 2x4 HDs: unplug one during use, then the other. Each comes back as itself, by serial.
 - [ ] The same on Linux and Windows.
 

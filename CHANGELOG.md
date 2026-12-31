@@ -4,6 +4,8 @@ In the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A rel
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-31
+
 "Board" is the ESP32 firmware, "desktop" the CLI and daemon; other entries apply to both. Only a 2x4 HD has been tried. Support for other models comes from MiniDSP's own files.
 
 ### Before you update
@@ -222,5 +224,6 @@ Development milestones, not released.
 - 2026-04-14: sweeps and `/sync`, discovery beacons, bass management routes, the board's status light.
 - 2026-04-07: protocol and device tables, CLI, HTTP and WebSocket API, TCP bridge, the board's firmware with WiFi setup and ezBEQ.
 
+[0.3.0]: https://github.com/Averyy/minidsp-open/releases/tag/v0.3.0
 [0.2.1]: https://github.com/Averyy/minidsp-open/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Averyy/minidsp-open/releases/tag/v0.2.0

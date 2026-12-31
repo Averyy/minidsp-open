@@ -243,8 +243,10 @@ A 2x4 HD on a computer's USB port is also a recording device with four channels
 at 48 kHz: outputs 1 to 4 after all filters, volume and mute. A test signal can
 go to outputs with nothing connected and is measured exactly, down to 0 Hz.
 After a preset reset only outputs 1 and 2 have a route, so switch on the ones
-you need. The MiniDSP's volume steps are up to 0.2 dB off, the same at every
-frequency, so compare with a recording at the same volume.
+you need. The MiniDSP plays volumes and output gains in steps of about 0.19 dB, rounded to
+the quieter side and the same at every frequency (-1 dB plays as -1.13 dB, -6 dB
+as -6.02 dB). For anything finer, compare recordings with the same volume and
+gains.
 
 ## Manual hardware checks
 
