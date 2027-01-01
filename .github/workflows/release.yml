@@ -164,10 +164,6 @@ jobs:
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-          - target: aarch64-apple-darwin
-            runner: macos-15
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
     runs-on: ${{ matrix.runner }}
@@ -211,18 +207,16 @@ jobs:
           need=$(objdump -T "target/$TARGET/release/minidsp" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
           echo "minidsp needs $need; the README promises GLIBC_2.34"
           [ "$(printf '%s\n' GLIBC_2.34 "$need" | sort -V | tail -1)" = GLIBC_2.34 ]
-      - name: Package Unix binary
-        if: runner.os != 'Windows'
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
         env:
           VERSION: ${{ needs.version.outputs.version }}
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          files=(-C "$PWD/target/$TARGET/release" minidsp)
-          if [ "$RUNNER_OS" = Linux ]; then
-            files+=(-C "$PWD/packaging/linux" 70-minidsp.rules)
-          fi
-          tar -czf "dist/minidsp-$VERSION-$TARGET.tar.gz" "${files[@]}"
+          tar -czf "dist/minidsp-$VERSION-$TARGET.tar.gz" \
+            -C "$PWD/target/$TARGET/release" minidsp \
+            -C "$PWD/packaging/linux" 70-minidsp.rules
       - name: Package Windows binary
         if: runner.os == 'Windows'
         shell: pwsh

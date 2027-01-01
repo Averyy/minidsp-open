@@ -100,7 +100,7 @@ More about the board: [boot and WiFi](docs/ref-esp32-boot.md), [logs and debug r
 
 One topic per pull request. Say what changed, how you tested it (tests, which hardware, which client) and what you couldn't check on hardware. Record user-visible changes under Unreleased in [CHANGELOG.md](CHANGELOG.md), and keep [PROGRESS.md](PROGRESS.md) to the current status and open items.
 
-CI runs these on Linux, `cargo test` on Windows too:
+Run these before a pull request:
 
 ```bash
 cargo fmt --all -- --check
@@ -111,12 +111,12 @@ uv run --no-project python tools/test-build-catalogue.py
 uv run --offline --no-project python tools/test-live-validation.py
 node --test tools/test-status-page.cjs tools/test-ezbeq-shim.cjs
 tools/esp-cargo build --release --locked
-tools/esp-cargo clippy --release --locked     # warnings don't fail the job
+tools/esp-cargo clippy --release --locked
 tools/esp-cargo build --release --locked --features dev-updater-override
 ```
 
-CI doesn't test macOS. Before a merge or a release, the maintainer runs `cargo test --workspace --locked --no-fail-fast` on a Mac.
+CI runs all but the `tools/esp-cargo` commands on Linux, and `cargo test` on Windows too. It skips changes that touch only documents. The firmware job runs only when the CI workflow is started by hand (`gh workflow run ci.yml --ref BRANCH`), and in a release. CI never uses a Mac: before a merge or a release, the maintainer runs `cargo test --workspace --locked --no-fail-fast` on one.
 
 ## Releases
 
-A maintainer sets the version in both `Cargo.toml` files, moves the changelog's Unreleased section under it and tags `vX.Y.Z`. CI builds the firmware and the desktop programs and publishes them on the [releases page](https://github.com/Averyy/minidsp-open/releases) with that section as the notes. Boards update from the latest release. The steps are in [firmware updates](docs/ref-firmware-updates.md#cutting-a-release).
+A maintainer sets the version in both `Cargo.toml` files, moves the changelog's Unreleased section under it and tags `vX.Y.Z`. CI builds the firmware and the Linux and Windows programs and publishes them on the [releases page](https://github.com/Averyy/minidsp-open/releases) with that section as the notes. `tools/release-macos.sh X.Y.Z` then adds the macOS programs from a Mac. Boards update from the latest release. The steps are in [firmware updates](docs/ref-firmware-updates.md#cutting-a-release).

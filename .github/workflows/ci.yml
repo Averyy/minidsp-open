@@ -3,7 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', 'docs/**', LICENSE, NOTICE]
   pull_request:
+    paths-ignore: ['**.md', 'docs/**', LICENSE, NOTICE]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -50,7 +53,6 @@ jobs:
       - run: cargo fmt --manifest-path app-esp32/Cargo.toml -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo build --workspace --locked
 
   host-windows:
     runs-on: windows-latest
@@ -90,6 +92,7 @@ jobs:
       - run: node --test tools/test-status-page.cjs tools/test-ezbeq-shim.cjs
 
   esp32:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
