@@ -57,15 +57,17 @@ if not output.exists():
 print(output.resolve())
 ')"
 
-# esp-idf-sys does not watch component_dirs: track the vendored mdns sources
-# so editing them rebuilds (see the UAC2 globs below for how globs work).
-export ESP_IDF_GLOB_MDNS_BASE="$PWD/components"
-export ESP_IDF_GLOB_MDNS_1="mdns/CMakeLists.txt"
-export ESP_IDF_GLOB_MDNS_2="mdns/Kconfig"
-export ESP_IDF_GLOB_MDNS_3="mdns/idf_component.yml"
-export ESP_IDF_GLOB_MDNS_4="mdns/*.c"
-export ESP_IDF_GLOB_MDNS_5="mdns/include/*.h"
-export ESP_IDF_GLOB_MDNS_6="mdns/private_include/*.h"
+# esp-idf-sys does not watch component_dirs: track the sources of the local
+# components so editing them rebuilds (see the UAC2 globs below for how globs work).
+export ESP_IDF_GLOB_LOCAL_BASE="$PWD/components"
+export ESP_IDF_GLOB_LOCAL_1="mdns/CMakeLists.txt"
+export ESP_IDF_GLOB_LOCAL_2="mdns/Kconfig"
+export ESP_IDF_GLOB_LOCAL_3="mdns/idf_component.yml"
+export ESP_IDF_GLOB_LOCAL_4="mdns/*.c"
+export ESP_IDF_GLOB_LOCAL_5="mdns/include/*.h"
+export ESP_IDF_GLOB_LOCAL_6="mdns/private_include/*.h"
+export ESP_IDF_GLOB_LOCAL_7="usb_clock_guard/CMakeLists.txt"
+export ESP_IDF_GLOB_LOCAL_8="usb_clock_guard/*.c"
 
 if [[ -n "${ESP_UAC2_HOST_PATH:-}" ]]; then
     # esp-idf-sys does not watch component_dirs. Globs both track and copy

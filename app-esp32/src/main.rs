@@ -573,6 +573,7 @@ fn main() {
                         usb_backoff = (usb_backoff * 2).min(Duration::from_secs(60));
                         let found_nothing = matches!(err, usb_hid::UsbHidError::DeviceNotFound);
                         if matches!(err, usb_hid::UsbHidError::Init(_))
+                            || bus.root_port_is_off()
                             || found_nothing && bus.has_present_device().unwrap_or(false)
                         {
                             usb_open_failures += 1;
@@ -674,7 +675,7 @@ fn discover_and_activate_device(
     match open_and_probe(bus, timeout) {
         Err(usb_hid::UsbHidError::Unreadable) => {
             bus.expect_device_start();
-            bus.recycle_root_port("unreadable device")?;
+            bus.recycle_unreadable_device()?;
             open_and_probe(bus, timeout)
         }
         Err(err)

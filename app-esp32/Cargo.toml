@@ -42,6 +42,11 @@ bindings_header = "usb_host_bindings.h"
 [[package.metadata.esp-idf-sys.extra_components]]
 component_dirs = ["components/mdns"]
 
+# Sets a new MiniDSP's USB clock to 48 kHz before the host library resets it
+# (docs/bug-usb-clock-freeze.md).
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["components/usb_clock_guard"]
+
 # LittleFS for data partition (ezBEQ catalogue, UI assets, config)
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "joltwallet/littlefs", version = "1.20" }

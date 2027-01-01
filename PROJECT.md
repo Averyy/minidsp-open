@@ -218,6 +218,7 @@ needs its own power cable beside the cable to the MiniDSP
 - **Flash writes need a task with a stack in internal RAM**, and they hold up the USB interrupt, so background jobs that write flash wait until no audio plays.
 - **HTTP:** 13 open sockets and a server task with a 12 KB stack. A route above the limit of 128 handlers keeps the server from starting. Requests that need the MiniDSP run on one worker with a 20 KB stack ([what waits and what gets 409](docs/ref-compatibility.md#errors)).
 - **USB:** HID and audio share one bus, and HID control answers 409 during playback. A HID write that isn't completed resets the bus ([why](docs/bug-usb-hid-write-stall.md)).
+- **New devices:** the first request sets their USB clock to 48 kHz, because a 2x4 HD that was used at a higher rate freezes otherwise ([why](docs/bug-usb-clock-freeze.md)).
 - **Playback:** the signal is generated while it plays, so its length doesn't matter for memory. The audio driver's task has the highest priority ([why](docs/bug-usb-audio-stall.md#gaps-of-3-to-6-ms)).
 - **Network:** IPv4 only. mDNS is a patched local copy of `espressif/mdns` ([why](app-esp32/components/mdns/README-minidsp-open.md)).
 

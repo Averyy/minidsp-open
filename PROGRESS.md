@@ -80,6 +80,7 @@ Everything else on the board:
 |---|---|
 | A MiniDSP that stops answering | Freed without help in every state we found or could force, also in the middle of a restore, a film or a `/config` write ([details](docs/ref-device-state-recovery.md)) |
 | A MiniDSP that can't be read when it appears on USB | Usable 14 s later, 21 s if it fails twice (forced with a test build) |
+| A MiniDSP that just played at 192 kHz on another USB host, moved over by its cable, twice | Set to 48 kHz and usable after ten seconds, where it [froze](docs/bug-usb-clock-freeze.md) with 0.3.0. If it doesn't confirm in time (forced with a test build), the third try reads it normally after about 20 s |
 | WiFi lost | Restart after 10 minutes, then the setup AP and a new try every 5 minutes. The cause was the board's own signal at full power, which it [no longer uses](docs/ref-esp32-boot.md#transmit-power). A signal garbled on purpose: back after 9 s when connected, web server up after 23 to 30 s at a start |
 | Resets of the board in the middle of a play, a save or an update | MiniDSP, volume and source are back after the start |
 | A preset reset or preset write that breaks off | Put in order without help when the board was reset in the middle, the connection was lost, the program that was writing quit, or the MiniDSP restarted with half a preset written ([details](docs/ref-device-state-recovery.md#when-the-write-of-a-preset-breaks-off)) |

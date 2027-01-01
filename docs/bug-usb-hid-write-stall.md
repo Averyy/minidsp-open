@@ -57,6 +57,12 @@ whose own command side is stuck isn't cured by it and gets
 1. A write that gets no completion within its timeout (5 s by default) powers
    the root port off, cleans up and powers it on. Power-on is retried every
    250 ms for up to 10 s. The board stays on WiFi and keeps serving HTTP.
+   - If a device is just being connected, the board first waits until the host library
+     has read it, 3 s at most. A port that goes off in the 0.4 s before that can't be
+     switched on again, because the library never recovers it (3 of 5 tries on purpose;
+     0 of 12 with the wait).
+   - If the port can't be switched on, the board restarts after four tries, which take
+     about a minute, provided a MiniDSP has worked since its start.
 2. A response that never arrives (the IN side) resets the bus the same way. The
    exception is a preset or source change, where the session is kept and the
    caller checks what happened.

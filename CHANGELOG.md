@@ -4,6 +4,11 @@ In the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A rel
 
 ## Unreleased
 
+### Fixed
+
+- Board: a 2x4 HD that a computer had used at 192 kHz froze when it was plugged into the board, until its power was cut ([details](docs/bug-usb-clock-freeze.md)).
+- Board: its USB port stayed off if an error switched it off while a MiniDSP was being connected. The board now waits for the connection first. If the port stays off for another reason, the board restarts by itself after about a minute.
+
 ## [0.3.0] - 2026-12-31
 
 "Board" is the ESP32 firmware, "desktop" the CLI and daemon; other entries apply to both. Only a 2x4 HD has been tried. Support for other models comes from MiniDSP's own files.

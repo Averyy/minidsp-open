@@ -51,6 +51,7 @@ const SETTLE_AFTER_PORT_RESET: Duration = Duration::from_secs(1);
 const LONGEST_REATTACH: Duration = Duration::from_secs(5);
 /// It took 7 s at most after a start of the board.
 const LONGEST_FIRST_ATTACH: Duration = Duration::from_secs(30);
+const LONGEST_ENUMERATION: Duration = Duration::from_secs(3);
 const FIRMWARE_INTERFACE_CLASS: [u8; 3] = [0xFE, 1, 1];
 const CLASS_REQUEST_TO_INTERFACE: u8 = 0x21;
 const XMOS_DFU_RESETDEVICE: u8 = 0xF0;
@@ -796,6 +797,10 @@ impl UsbHidBus {
         self.install_open_device(device)
     }
 
+    pub fn root_port_is_off(&self) -> bool {
+        cb_state().root_port_off.load(Ordering::SeqCst)
+    }
+
     pub fn has_present_device(&self) -> Result<bool, UsbHidError> {
         Ok(!list_present_device_addrs()?.is_empty())
     }
@@ -810,11 +815,21 @@ impl UsbHidBus {
     }
 
     pub fn recycle_root_port(&self, reason: &str) -> Result<(), UsbHidError> {
+        self.recycle(reason, LONGEST_ENUMERATION)
+    }
+
+    /// For a device that `wait_for_device` has given up on.
+    pub fn recycle_unreadable_device(&self) -> Result<(), UsbHidError> {
+        self.recycle("unreadable device", Duration::ZERO)
+    }
+
+    fn recycle(&self, reason: &str, read_timeout: Duration) -> Result<(), UsbHidError> {
         let _lock = self.lock.lock().unwrap();
 
         if let Err(err) = self.cleanup_device() {
             warn!("USB cleanup before root-port recycle failed ({reason}): {err}");
         }
+        wait_until_read(read_timeout);
         self.power_cycle_root_port(reason)
     }
 
@@ -912,6 +927,7 @@ impl UsbHidBus {
     fn reset_bus_after_stall(&self, reason: &str) -> Result<(), UsbHidError> {
         warn!("USB: resetting the bus after {reason}");
         self.session_ready.store(false, Ordering::SeqCst);
+        wait_until_read(LONGEST_ENUMERATION);
         self.power_off_root_port(reason)?;
         if let Err(err) = self.cleanup_device() {
             warn!("USB cleanup during bus reset ({reason}) failed: {err}");
@@ -1457,7 +1473,6 @@ fn wait_and_open_device(
     attach_generation_at_start: u32,
 ) -> Result<(usb_device_handle_t, u16, u16, u8, u8, u8), UsbHidError> {
     const ADDR_SCAN_INTERVAL: Duration = Duration::from_millis(500);
-    const LONGEST_ENUMERATION: Duration = Duration::from_secs(3);
 
     info!("waiting for official MiniDSP USB HID device...");
 
@@ -1474,7 +1489,7 @@ fn wait_and_open_device(
             return Err(UsbHidError::DeviceNotFound);
         }
 
-        if !crate::usb_dwc::is_port_connected() || !list_present_device_addrs()?.is_empty() {
+        if !has_unread_device()? {
             unread_since = None;
         } else if unread_since.get_or_insert_with(Instant::now).elapsed() >= LONGEST_ENUMERATION {
             return Err(UsbHidError::Unreadable);
@@ -1597,6 +1612,20 @@ fn list_present_device_addrs() -> Result<Vec<u8>, UsbHidError> {
         }
     }
     Ok(addrs)
+}
+
+/// True while a device is being read, and after that failed.
+fn has_unread_device() -> Result<bool, UsbHidError> {
+    Ok(crate::usb_dwc::is_port_connected() && list_present_device_addrs()?.is_empty())
+}
+
+/// If the root port goes off while a device is being read, the host library
+/// can't switch it on again.
+fn wait_until_read(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while has_unread_device().unwrap_or(false) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn open_device_at_addr(

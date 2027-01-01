@@ -369,6 +369,10 @@ serial log says `ENUM: CHECK_SHORT_DEV_DESC FAILED`. The board switches its USB 
 off and on after 3 s and tries again, then every 5 to 60 s. If the log keeps saying
 `what is connected doesn't say what it is`, cut the MiniDSP's power for ten seconds.
 
+Two causes are known: the [update](#after-an-update-of-its-usb-firmware) above, and a
+computer that used it above 48 kHz before it was plugged into a board with firmware 0.3.0
+or older. Later firmware [prevents that](bug-usb-clock-freeze.md).
+
 ### Telling it from a transfer the board lost
 
 `GET /debug/usb` shows `hptxsts` while a command is waiting. A value ending in
