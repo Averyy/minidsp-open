@@ -31,6 +31,8 @@ CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT=y
 # The interrupt has 0.7 ms to start the next audio transfer
 # (docs/bug-usb-audio-stall.md).
 CONFIG_USB_HOST_ISR_HANDLER_IN_IRAM=y
+# usb_dwc.rs has its own, which also handles late audio
+CONFIG_UAC2_USB_START_GUARD=n
 
 # WiFi
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y

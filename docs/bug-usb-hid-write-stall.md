@@ -45,6 +45,10 @@ until the current frame has at least 100 µs left and is at least 20 µs old. Th
 wait is at most about 120 µs, and most starts don't wait at all. The slowest
 start measured under heavy network load took 38 µs, so 100 µs leaves room.
 
+The USB audio driver has the same guard for other applications. It is off here
+(`CONFIG_UAC2_USB_START_GUARD=n`), because the wrapper also
+[handles late audio](bug-usb-audio-stall.md#fix).
+
 If espressif/usb gets its own fix, remove the wrapper, its linker argument in
 `app-esp32/build.rs` and the HAL include in `app-esp32/usb_host_bindings.h`.
 

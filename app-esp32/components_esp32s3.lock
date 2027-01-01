@@ -1,13 +1,13 @@
 dependencies:
   averyy/usb_host_uac2:
-    component_hash: f2ead366bf800cf4f6cf2a866cdefff17c7ded82b5fe0f3daf87b356a829e454
+    component_hash: e493af9df1e281fd8fe25277d71356ec7a2f4684d70201b0668173f8a82b02f9
     dependencies:
     - name: espressif/usb
       registry_url: https://components.espressif.com
       require: private
       rules:
       - if: idf_version >=6.0
-      version: ^1.6.0
+      version: ^1.7.0
     - name: idf
       require: private
       version: '>=5.4'
@@ -16,7 +16,8 @@ dependencies:
       type: service
     targets:
     - esp32s3
-    version: 0.3.1
+    - esp32p4
+    version: 0.4.0
   espressif/usb:
     component_hash: aea02ec226fdd661ab7fed4e760436e5409773f23a70a42127df97508040a379
     dependencies:
@@ -53,6 +54,6 @@ direct_dependencies:
 - espressif/usb
 - idf
 - joltwallet/littlefs
-manifest_hash: 00db8c8f5e782eee92ba441b5c0ec433dfc89bcc6894f443395be98e85077845
+manifest_hash: 81403d03b1ebe7fe9fae847a1c4768a15300f3d5669db5c90da4314dfecd2be8
 target: esp32s3
 version: 3.0.0

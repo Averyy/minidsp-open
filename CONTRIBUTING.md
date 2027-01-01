@@ -66,7 +66,7 @@ cargo run --bin minidsp -- probe
    tools/esp-cargo build --release
    ```
 
-The first build takes a while: esp-idf-sys downloads ESP-IDF v6.0.3 (set in `app-esp32/.cargo/config.toml`), its build tools, and the components with the versions in `app-esp32/components_esp32s3.lock`, among them the USB audio driver `averyy/usb_host_uac2` 0.3.1. You don't need your own copy of ESP-IDF or the driver.
+The first build takes a while: esp-idf-sys downloads ESP-IDF v6.0.3 (set in `app-esp32/.cargo/config.toml`), its build tools, and the components with the versions in `app-esp32/components_esp32s3.lock`, among them the USB audio driver `averyy/usb_host_uac2` 0.4.0. You don't need your own copy of ESP-IDF or the driver.
 
 `tools/esp-cargo` reads `~/export-esp.sh`, which espup writes (`ESP_EXPORT_SCRIPT` names another file). It clears the variables of an activated ESP-IDF environment (`. export.sh`), because they override the pinned version. So don't call `cargo` directly in such a shell.
 

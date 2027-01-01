@@ -1,6 +1,6 @@
 # Next steps
 
-The order of the open work after v0.3.0. Details are in the linked files, and
+The order of the open work after v0.3.1. Details are in the linked files, and
 [PROGRESS.md](../PROGRESS.md#open-work) lists every open item.
 
 ## Without hardware

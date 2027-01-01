@@ -4,10 +4,13 @@ In the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A rel
 
 ## Unreleased
 
+## [0.3.1] - 2027-01-01
+
 ### Fixed
 
 - Board: a 2x4 HD that a computer had used at 192 kHz froze when it was plugged into the board, until its power was cut ([details](docs/bug-usb-clock-freeze.md)).
 - Board: its USB port stayed off if an error switched it off while a MiniDSP was being connected. The board now waits for the connection first. If the port stays off for another reason, the board restarts by itself after about a minute.
+- Board: after every 16th connection or restart of the MiniDSP, the first playback began about 5 s late ([cause](https://github.com/Averyy/esp-uac2-host/blob/main/docs/bug-usb-address-16.md)).
 
 ## [0.3.0] - 2026-12-31
 
@@ -229,6 +232,7 @@ Development milestones, not released.
 - 2026-04-14: sweeps and `/sync`, discovery beacons, bass management routes, the board's status light.
 - 2026-04-07: protocol and device tables, CLI, HTTP and WebSocket API, TCP bridge, the board's firmware with WiFi setup and ezBEQ.
 
+[0.3.1]: https://github.com/Averyy/minidsp-open/releases/tag/v0.3.1
 [0.3.0]: https://github.com/Averyy/minidsp-open/releases/tag/v0.3.0
 [0.2.1]: https://github.com/Averyy/minidsp-open/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Averyy/minidsp-open/releases/tag/v0.2.0

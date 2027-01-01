@@ -19,7 +19,7 @@ const aliases = {
   'setup-empty':'setup-without-networks', 'setup-networks':'setup-with-networks'
 };
 const networks = [['Listening Room','strong'],['Cedar & Pine','strong'],['Studio Guest','fair',true],['Upstairs','weak']];
-const release = '0.3.0';
+const release = '0.3.1';
 const escape = s => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 
 async function page(name, empty, message = 'The board couldn’t save this network. Check the network name and try again.') {
