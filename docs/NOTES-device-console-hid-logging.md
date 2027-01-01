@@ -5,6 +5,16 @@ it, and what the unit doesn't report. Read it before you change an encoder, a re
 parser or a readback rule. The layout of each command is in
 [PROJECT.md](../PROJECT.md#opcodes).
 
+## Getting Device Console
+
+Open these in a browser, because the links check for one:
+
+- macOS: <https://phpstack-793508-3229840.cloudwaysapps.com/deviceconsole/latest-macmx>
+- Windows: <https://phpstack-793508-3229840.cloudwaysapps.com/deviceconsole/latest-win>
+
+`curl` can read the update feed, which names the newest file next to it:
+`https://phpstack-793508-3229840.cloudwaysapps.com/deviceconsole/production-mode/ionic_electron/latest-mac.yml`
+
 ## The recording
 
 | What | Where |
