@@ -180,7 +180,7 @@ of `master` when the build starts.
 
 Boards download the published copy from GitHub Pages
 (`https://averyy.github.io/minidsp-open`). `.github/workflows/catalogue-sync.yml`
-runs every four hours and rebuilds when the upstream catalogue revision or the
+runs once a day and rebuilds when the upstream catalogue revision or the
 repo commit differs from the deployed manifest's `catalogue_version` and
 `repo_build_stamp`. Scheduled runs need the `CATALOGUE_PAGES_ENABLED` repository
 variable set to `true`; a manual run always goes.

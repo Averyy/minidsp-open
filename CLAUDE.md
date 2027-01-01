@@ -18,7 +18,7 @@ Controls MiniDSP processors: CLI, HTTP API and bridges for Linux, macOS and Wind
 - Board: `tools/esp-cargo build --release`, never plain `cargo`
 - Install on a board: `tools/ota-push.sh --board http://BOARD:5380` over WiFi, `tools/flash-esp32.sh --port PORT` over USB for a new board, partition table or bootloader
 - MiniDSP takes no commands: `tools/recover-minidsp.sh --board http://BOARD:5380`
-- Before every push: all checks listed in `CONTRIBUTING.md` under "Pull requests". CI runs only some of them.
+- Before every push: all checks listed in `CONTRIBUTING.md` under "Pull requests". A push starts no CI.
 
 ## Traps
 

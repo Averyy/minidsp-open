@@ -2,7 +2,7 @@ name: Catalogue Sync
 
 on:
   schedule:
-    - cron: '0 */4 * * *'  # Every 4 hours
+    - cron: '17 8 * * *'
   workflow_dispatch: {}     # Manual trigger
 
 permissions:
@@ -16,10 +16,10 @@ jobs:
   build:
     # Scheduled runs wait until GitHub Pages is enabled for the repository and
     # the CATALOGUE_PAGES_ENABLED repository variable is set to true; without
-    # Pages, configure-pages fails every four hours. Manual runs always go.
+    # Pages, configure-pages fails every day. Manual runs always go.
     if: vars.CATALOGUE_PAGES_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
       pages: read
@@ -77,7 +77,7 @@ jobs:
     needs: build
     if: needs.build.outputs.updated == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write

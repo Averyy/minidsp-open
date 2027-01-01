@@ -115,7 +115,7 @@ tools/esp-cargo clippy --release --locked
 tools/esp-cargo build --release --locked --features dev-updater-override
 ```
 
-CI runs all but the `tools/esp-cargo` commands on Linux, and `cargo test` on Windows too. It skips changes that touch only documents. The firmware job runs only when the CI workflow is started by hand (`gh workflow run ci.yml --ref BRANCH`), and in a release. CI never uses a Mac: before a merge or a release, the maintainer runs `cargo test --workspace --locked --no-fail-fast` on one.
+CI runs these for a pull request, except for the `tools/esp-cargo` commands: all of them on Linux, and `cargo test` on Windows too. A push to `main` or a change that touches only documents starts nothing. The firmware job runs only when the CI workflow is started by hand (`gh workflow run ci.yml --ref BRANCH`). A release runs the tests on Linux and Windows again and builds the firmware. CI never uses a Mac: before a merge or a release, the maintainer runs `cargo test --workspace --locked --no-fail-fast` on one.
 
 ## Releases
 
