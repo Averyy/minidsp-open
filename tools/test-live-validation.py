@@ -1217,6 +1217,28 @@ class LiveValidationTests(unittest.TestCase):
             live.run_esp32_specific_suite(harness, target)
         self.assertIn("entries=2", harness.results[-1].detail)
 
+    def test_film_list_is_waited_for_while_the_board_updates_it(self):
+        original = self.device.handle_request
+        answers, updating = [], True
+
+        def handle(method, path, payload):
+            if path == "/database.json":
+                return self.device.response(*answers.pop(0))
+            if path == "/debug/updater":
+                return self.device.response(200, {"isUpdating": updating})
+            return original(method, path, payload)
+
+        self.device.handle_request = handle
+        _, target = self.harness(kind="esp32")
+        missing = (503, {"error": "the film list is being updated"})
+        with patch.dict(live.CATALOGUE_CACHE, clear=True), patch.object(live.time, "sleep"):
+            answers[:] = [missing, missing, (200, [{"title": "new"}])]
+            self.assertEqual(live.read_catalogue_entries(target), [{"title": "new"}])
+            live.CATALOGUE_CACHE.clear()
+            answers[:], updating = [missing, missing], False
+            with self.assertRaisesRegex(live.StepFailed, "returned 503"):
+                live.read_catalogue_entries(target)
+
     def test_get_snapshot_that_answers_between_the_concurrent_requests_skips(self):
         harness, target = self.harness("--allow-destructive", kind="esp32")
         artifacts = live.start_destructive_snapshot_guard(harness, target, self.root)

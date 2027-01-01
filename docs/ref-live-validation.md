@@ -83,6 +83,8 @@ short, changing preset and back brings the saved gains back.
 
 The board's film check reads the slot's input and output PEQ before and after
 the load. After the clear, every band the load changed must be bypassed or flat.
+After a restart the board may first replace its film list, which takes about two
+minutes. `/database.json` answers 503 until then, and the suite waits for it.
 
 Checks that change volume, mute, preset, source, gains or measurement mode put
 the old value back even when they fail.

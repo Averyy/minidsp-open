@@ -57,6 +57,7 @@ DEFAULT_EZBEQ_SLOT = 2
 DEFAULT_TCP_PORT = 5333
 DEFAULT_TIMEOUT = 15.0
 CATALOGUE_TIMEOUT = 45.0
+CATALOGUE_UPDATE_TIMEOUT = 600.0
 CATALOGUE_CACHE: dict[str, list[dict[str, Any]]] = {}
 
 
@@ -815,12 +816,23 @@ def read_catalogue_entries(target: Target, *, refresh: bool = False) -> list[dic
     cached = None if refresh else CATALOGUE_CACHE.get(target.base_url)
     if cached is not None:
         return cached
-    resp = http_request(
-        "GET",
-        target.path("/database.json"),
-        headers={"Accept": "application/json"},
-        timeout=CATALOGUE_TIMEOUT,
-    )
+
+    def fetch() -> HttpResponse:
+        return http_request(
+            "GET",
+            target.path("/database.json"),
+            headers={"Accept": "application/json"},
+            timeout=CATALOGUE_TIMEOUT,
+        )
+
+    resp = fetch()
+    deadline = time.monotonic() + CATALOGUE_UPDATE_TIMEOUT
+    while resp.status == 503 and time.monotonic() < deadline:
+        time.sleep(5.0)
+        _, updater = http_json("GET", target.path("/debug/updater"))
+        resp = fetch()
+        if not (isinstance(updater, dict) and updater.get("isUpdating")):
+            break
     assert_true(resp.status == 200, f"{target.label}: GET /database.json returned {resp.status}")
     data = json.loads(resp.text)
     assert_true(isinstance(data, list), f"{target.label}: /database.json did not return a JSON list")
